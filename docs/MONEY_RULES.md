@@ -1,0 +1,93 @@
+# Правила денег и тесты
+
+«Поручение» двигает чужие деньги, поэтому каждое правило ниже закреплено тестом. Главные пять — в [README](../README.md#почему-агенту-можно-доверить-кассу), правила безопасности и известные ограничения — в [SECURITY.md](../SECURITY.md). Ссылки на тесты сверяет `tests/test_docs.py`: если тест переименуют или удалят, проверка упадёт.
+
+## Сумма, скидка и чек
+
+| Правило | Тест |
+|---|---|
+| Сумма чека равна итогу корзины до копейки | `tests/test_receipt.py::test_receipt_always_sums_to_cart_total` |
+| Расхождение чека и платежа ловится до отправки | `tests/test_receipt.py::test_receipt_sum_mismatch_is_caught_before_sending` |
+| Поддельная служебная строка уходит модели как данные, придуманная цена до покупателя не доходит | `tests/test_dialog.py::test_injection_is_marked_and_an_invented_price_never_reaches_the_buyer` |
+| Бюджет покупателя — не цена: «итог 1 ₽» после «бюджет до 1 ₽» до покупателя не доходит | `tests/test_review_findings.py::test_the_buyers_budget_is_not_a_price` |
+| Скидка — только по промокоду из слов покупателя; код, который передала модель, не применяется | `tests/test_dialog.py::test_promo_the_buyer_never_wrote_is_not_applied` |
+| Разовый промокод второй раз тому же покупателю скидки не даёт | `tests/test_dialog.py::test_one_time_promo_is_not_given_twice_to_the_same_buyer` |
+
+## Поручение и платёж
+
+| Правило | Тест |
+|---|---|
+| Подмена итога в поручении ломает подпись магазина | `tests/test_mandate.py::test_tampered_total_breaks_signature` |
+| Подтверждение создаёт ровно один платёж через шлюз денег | `tests/test_dialog.py::test_confirm_creates_exactly_one_payment_through_the_gateway` |
+| Изменилась корзина — старая кнопка «Подтверждаю» ничего не подтверждает | `tests/test_dialog.py::test_cart_change_voids_the_old_confirm_button` |
+| После «Подтверждаю» корзина не меняется: просьба добавить товар не трогает сумму платежа | `tests/test_review_findings.py::test_cart_is_frozen_once_the_buyer_confirmed` |
+| День, окно и адрес доставки подписаны в поручении; новый адрес или время после карточки требуют нового подтверждения | `tests/test_dialog.py::test_new_address_or_time_after_the_card_needs_a_new_confirmation` |
+| Адреса нет ни в поручении, ни в журнале — только отпечаток HMAC | `tests/test_dialog.py::test_mandate_signs_when_and_where_and_the_journal_keeps_no_address` |
+| Модель не показала поручение — карточку показывает код, когда заказ собран | `tests/test_dialog.py::test_model_that_forgets_propose_order_still_brings_the_buyer_to_the_button` |
+
+## Один платёж при любых сбоях
+
+| Правило | Тест |
+|---|---|
+| Денежный вызов не повторяется после сбоя сервера | `tests/test_mcp.py::test_money_is_never_retried_after_502` |
+| Неизвестный исход денежного вызова ведёт к поиску, а не к повтору | `tests/test_mcp_errors.py::test_unknown_outcome_read_retries_money_waits_for_search` |
+| Потерянный ответ ведёт к поиску по списку, второй платёж не создаётся | `tests/test_gateway.py::test_lost_payment_answer_is_found_not_resent` |
+| Пока исход денежной операции неизвестен, новых денег по заказу нет | `tests/test_gateway.py::test_no_new_money_while_an_operation_is_open_or_unknown` |
+| Платёж и возврат идут через один шлюз, вызов уходит один раз при любом исходе | `tests/test_gateway.py::test_send_never_resends_a_lost_payment` |
+| Через API потерянный ответ разрешается повтором с тем же ключом идемпотентности | `tests/test_kassa_api.py::test_lost_answer_is_settled_by_a_retry_with_the_same_key` |
+| Намерение и отметка «отправлено» лежат на диске до денежного вызова | `tests/test_ledger_journal.py::test_intent_and_sent_are_on_disk_before_the_money_call` |
+| После перезапуска возврат находит поиск, второго возврата нет | `tests/test_ledger_journal.py::test_restart_after_sending_finds_the_refund_and_never_sends_it_twice` |
+| Подправленный журнал денежных операций останавливает деньги | `tests/test_ledger_journal.py::test_tampered_journal_stops_money` |
+| Сбои сети и падения процесса на сотнях заказов не дают ни лишнего платежа, ни лишнего возврата | `tests/test_chaos.py::test_chaos_leaves_no_extra_money` |
+| Сверка с кабинетом ловит повторно отправленный платёж | `tests/test_chaos.py::test_reconcile_catches_a_resent_payment` |
+| Изменилась схема денежного инструмента — деньги стоят до решения человека | `tests/test_mcp.py::test_changed_money_tool_stops_money_until_a_person_confirms` |
+
+## Возврат
+
+| Правило | Тест |
+|---|---|
+| Сумму возврата считает код по позициям заказа; другая сумма отклоняется | `tests/test_refund.py::test_amount_proposed_by_the_model_or_chat_is_rejected` |
+| Вернуть больше остатка нельзя, даже после возврата из кабинета | `tests/test_refund.py::test_refund_made_in_the_cabinet_lowers_what_is_left` |
+| Потерянный ответ на возврат находится поиском, второе нажатие «Вернуть» получает отказ | `tests/test_refund.py::test_lost_refund_answer_is_found_by_search_and_second_press_is_refused` |
+| Отказ сервера освобождает заказ, возврат не уходит дважды | `tests/test_refund.py::test_server_refusal_frees_the_order_and_sends_nothing_twice` |
+
+Правила возврата из `shop.yaml` — срок действия кнопки «Вернуть» и второй подтверждающий для крупных возвратов — тоже закреплены тестами (`tests/test_refund.py`).
+
+## «Оплачено» и ссылки
+
+| Правило | Тест |
+|---|---|
+| «Оплачено» — только после зарегистрированного чека | `tests/test_watch.py::test_paid_only_after_registered_receipt` |
+| Чек не пришёл — тревога владельцу, а «Оплачено» покупатель не получает | `tests/test_watch.py::test_late_receipt_alerts_owner_once_and_never_says_paid` |
+| «Не оплачено» — только по свежему чтению статуса | `tests/test_watch.py::test_unpaid_is_never_claimed_without_a_fresh_read` |
+| Ссылка на оплату — только с доменов ЮKassa | `tests/test_links.py::test_foreign_or_masked_links_are_refused` |
+| Ссылка, которую браузер прочитает иначе (обратная косая черта, полноширинная точка, невидимый знак), покупателю не уходит | `tests/test_review_findings.py::test_links_that_a_browser_reads_differently_are_refused` |
+
+## Модель
+
+| Правило | Тест |
+|---|---|
+| Денежный инструмент нельзя дать модели | `tests/test_llm.py::test_money_tool_cannot_be_registered` |
+| Модели даются только пять инструментов из закрытого списка | `tests/test_review_findings.py::test_tools_given_to_the_model_are_a_closed_list` |
+| Денежный вызов модели не доходит до кассы | `tests/test_dialog.py::test_money_tools_never_reach_the_cashbox` |
+| Ответ модели о действии без вызова получает замечание, повтор вырезается | `tests/test_dialog.py::test_claim_repeated_on_the_second_pass_is_cut_out` |
+| Второй ответ модели берётся, только если нарушений в нём меньше | `tests/test_dialog.py::test_second_pass_is_taken_only_if_it_is_better` |
+| Модель не может отрицать сделанное кодом («карта не отвязана») | `tests/test_dialog.py::test_model_cannot_take_back_what_the_code_did` |
+| Выдуманный статус доставки не доходит до покупателя | `tests/test_dialog.py::test_invented_delivery_status_is_cut` |
+| «Оплачено» в ответе модели требует зарегистрированного чека, а не только платежа | `tests/test_claims.py::test_paid_needs_a_registered_receipt_not_just_a_payment` |
+| Разметка и невидимые знаки не прячут утверждение модели («**оплачен**») | `tests/test_review_findings.py::test_markup_and_invisible_marks_do_not_hide_a_violation` |
+| Черновики живых прогонов: нарушения ловятся, честные тексты проходят | `tests/test_live_drafts.py::test_live_draft` |
+| Без модели заказ доходит до оплаты по правилам | `tests/test_dialog.py::test_rules_carry_the_order_to_payment_without_a_model` |
+
+## Данные покупателя и отказ от списаний
+
+| Правило | Тест |
+|---|---|
+| Персональные данные не уходят модели | `tests/test_llm.py::test_tool_call_round_trip_keeps_pii_local` |
+| Контакт для чека — только из сообщений покупателя, модель видит метку | `tests/test_dialog.py::test_contact_for_the_receipt_comes_only_from_the_buyer` |
+| Модель не может подсунуть свой контакт, написав его первой | `tests/test_dialog.py::test_model_cannot_make_up_a_contact_by_writing_it_first` |
+| Отказ от списаний частыми формулировками распознаётся без модели, слова покупателя попадают в журнал | `tests/test_revoke.py::test_refusal_is_recognized_without_a_model` |
+| Отказ от списаний в разговоре обрабатывается до модели и без неё | `tests/test_dialog.py::test_refusal_is_handled_before_and_without_the_model` |
+| Отвязка карты останавливает списания, но не отменяет подписку | `tests/test_revoke.py::test_card_refusal_stops_charges_but_keeps_the_subscription` |
+| Стенд выводит текст чата только как текст: разметка из реплики не исполняется | `tests/test_stand.py::test_page_prints_chat_text_only_as_text` |
+| Правку журнала событий задним числом видно по хеш-цепочке и HMAC | `tests/test_journal.py` |
