@@ -1,0 +1,13 @@
+{
+  "name": "poruchenie-pay-test",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Робот-покупатель для тестового магазина ЮKassa: платит ссылку ЮKassa тестовой картой",
+  "license": "UNLICENSED",
+  "scripts": {
+    "pay": "node pay_test.cjs"
+  },
+  "dependencies": {
+    "playwright": "1.63.0"
+  }
+}

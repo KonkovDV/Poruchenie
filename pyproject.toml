@@ -1,0 +1,72 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "poruchenie"
+version = "0.1.0"
+description = "ИИ-продавец для магазинов на ЮKassa: разговор ведёт модель, сумму, доступ к данным и возвраты решает код"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  # 50.0.0 закрывает PYSEC-2026-3552; 49.0.0 — PYSEC-2026-3553/3554; 48.0.1 — GHSA-537c-gmf6-5ccf.
+  "cryptography>=50.0.0",
+  "PyYAML>=6.0.1",
+]
+
+[project.optional-dependencies]
+# Линтер и проверка типов закреплены точно: новая версия с новыми правилами не должна ронять CI
+# в ночь сдачи. Обновлять — отдельным коммитом, вместе с исправлениями, которых она потребует.
+dev = [
+  "pytest>=8,<10",
+  "hypothesis>=6.100,<7",
+  "ruff==0.17.6",
+  "mypy==2.4.1",
+  "types-PyYAML>=6.0.12",
+]
+
+[project.scripts]
+poruchenie = "poruchenie.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["poruchenie*"]
+
+[tool.setuptools.package-data]
+poruchenie = ["py.typed"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = [
+  "E", "W", "F", "I", "B", "UP", "SIM", "C4", "RET", "PTH", "RUF",
+  "S",    # bandit: безопасность
+  "BLE",  # не ловить Exception без причины
+  "T20",  # без print в коде
+  "DTZ",  # время только с часовым поясом
+  "ERA",  # без закомментированного кода
+  "N", "PL",
+]
+ignore = [
+  "RUF001", "RUF002", "RUF003",  # кириллица в строках и комментариях — норма для проекта
+  "PLR0913",                     # денежные функции принимают явные аргументы
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "PLR2004", "S105", "S106", "PLC0415"]
+"scripts/**" = ["T201", "INP001"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "scripts"
+strict = true
+warn_unreachable = true
+
+[tool.pytest.ini_options]
+addopts = "-q --strict-markers"
+testpaths = ["tests"]
+pythonpath = [".", "scripts"]

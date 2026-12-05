@@ -1,0 +1,674 @@
+"""Симулятор сервера MCP ЮKassa: девять инструментов по живому снимку `tools/list` тестового сервера.
+
+Шлюз, циклы и оценка проверяются без сети и без тестового магазина, но на том поведении, которое
+сервер показал вживую 05.12.2026:
+
+- платёж `pending`, пока тест не оплатит его крючком `pay`; отказ банка оставляет его `pending`;
+  неоплаченный платёж отменяется через `payment_ttl` (вживую около 62 минут);
+- чек регистрируется через `receipt_delay` (вживую 20–25 с), списки отстают на `list_lag` (3 с; вживую 19 с);
+- защиты от дублей нет: два одинаковых `create_refund` дают два возврата;
+- сохранённый способ оплаты — это id первого платежа, автоплатёж по нему проходит сразу;
+- чек обязателен, сумма его позиций равна сумме платежа или возврата;
+- страницы — по `cursor`, ответ отдаёт `next_cursor`.
+
+Аргументы проверяются по живой схеме строго: лишний ключ — ошибка схемы. Живой сервер лишний ключ
+молча игнорирует (так `next_cursor` превращается в первую страницу), поэтому строгий симулятор ловит
+то, что живой спрячет. `strict=False` повторяет живое поведение.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from typing import Any, Final, Literal, Protocol
+
+from poruchenie.mcp import NotSentError, UnknownOutcomeError
+from poruchenie.mcp_schema import load_snapshot, validate_arguments
+from poruchenie.money import CURRENCY, KOPECK, format_amount
+
+SUPPORTED_VERSIONS: Final = ("2025-11-25", "2025-06-18")
+PAYMENT_TTL: Final = timedelta(minutes=62)
+RECEIPT_DELAY: Final = timedelta(seconds=23)
+# Вживую список отстал на 19 с (docs/MCP_FACTS.md, строка 4). По умолчанию у симулятора 3 с, чтобы
+# тесты не крутили часы ради каждой записи; живые 19 с проверяет
+# tests/test_gateway.py::test_lost_payment_is_found_at_live_list_lag.
+LIST_LAG: Final = timedelta(seconds=3)
+DEFAULT_LIMIT: Final = 10
+_AMOUNT: Final = re.compile(r"^\d{1,12}(\.\d{1,2})?$")
+
+ApiError = tuple[str, str, str]  # код, описание, поле — три текста в content, как у живого сервера
+
+# Дословно из журнала живого прогона 05.12.
+NO_RECEIPT: Final[ApiError] = ("invalid_request", "Receipt is missing or illegal", "receipt")
+BAD_AMOUNT: Final[ApiError] = (
+    "invalid_request",
+    "Error in the payment amount. Specify the amount in correct format. For example, 100.00",
+    "amount.value",
+)
+BAD_CURRENCY: Final[ApiError] = (
+    "invalid_request",
+    "Incorrect currency of payment. The value of the amount.currency parameter doesn't correspond with the "
+    "settings of your store. Specify another currency value in the request or contact the YooMoney manager "
+    "to change the settings",
+    "amount.currency",
+)
+BAD_RECEIPT_SUM: Final[ApiError] = (
+    "invalid_request",
+    "Invalid parameter's value (for example, the value is illegal or its format is incorrect). "
+    "Send the value in accordance with the documentation.",
+    "receipt.items.amount",
+)
+BAD_REFUND_RECEIPT: Final[ApiError] = (
+    "invalid_request",
+    "An error occurred during the creation of receipt: no reason provided. Check if the receipt details "
+    "you have specified are correct and try sending the request again",
+    "receipt",
+)
+METHOD_NOT_SAVED: Final[ApiError] = (
+    "invalid_request",
+    "This payment_method is not saved. Specify it with the saved=true value",
+    "payment_method_id",
+)
+REFUND_NOT_PAID: Final[ApiError] = (
+    "invalid_request",
+    "You can't make a refund since the payment from customer hasn't been received yet. Wait until the "
+    "payment status changes to succeeded and repeat your request for making the refund. If you are making "
+    "a two-stage payment, wait until the payment status changes to waiting_for_capture "
+    "and cancel the payment",
+    "payment_id",
+)
+FULLY_REFUNDED: Final[ApiError] = (
+    "invalid_request",
+    "Payment is already completely refunded. You can not return it.",
+    "amount.value",
+)
+PAYMENT_NOT_FOUND: Final[ApiError] = (
+    "not_found",
+    "Incorrect payment_id. Payment doesn't exist or access denied. "
+    "Specify the payment ID created in your store.",
+    "payment_id",
+)
+# Ниже текстов в журнале нет: у возврата сверх остатка вживую записаны только код и поле.
+OVER_REFUND: Final[ApiError] = (
+    "invalid_request",
+    "Refund amount exceeds the amount available for refund",
+    "amount.value",
+)
+REFUND_NOT_FOUND: Final[ApiError] = ("not_found", "Incorrect refund_id. Refund doesn't exist.", "refund_id")
+INVOICE_NOT_FOUND: Final[ApiError] = (
+    "not_found",
+    "Incorrect invoice_id. Invoice doesn't exist.",
+    "invoice_id",
+)
+BAD_CURSOR: Final[ApiError] = ("invalid_request", "Incorrect cursor value", "cursor")
+
+Args = dict[str, Any]
+View = dict[str, Any]
+
+
+class Clock(Protocol):
+    def now(self) -> datetime: ...
+
+
+@dataclass
+class FakeClock:
+    """Часы симулятора: время двигает тест."""
+
+    moment: datetime = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+
+    def now(self) -> datetime:
+        return self.moment
+
+    def advance(self, seconds: float) -> None:
+        self.moment += timedelta(seconds=seconds)
+
+
+class WallClock:
+    """Настоящие часы для живой кассы: `advance` ждёт по-настоящему."""
+
+    def now(self) -> datetime:
+        return datetime.now(UTC)
+
+    def advance(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+
+class SimulatorError(ValueError):
+    """Крючок теста вызван не к месту: платёж уже оплачен, отменён или не существует."""
+
+
+class _Refused(Exception):  # noqa: N818 — внутренний сигнал ошибки ЮKassa, наружу уходит текстами
+    def __init__(self, error: ApiError) -> None:
+        self.error = error
+        super().__init__(error[1])
+
+
+@dataclass
+class _Payment:
+    id: str
+    amount: Decimal
+    created: datetime
+    receipt: Mapping[str, Any]
+    description: str | None = None
+    save: str | None = None
+    method_id: str | None = None
+    method_type: str | None = None
+    invoice_id: str | None = None
+    status: str = "pending"
+    declines: int = 0
+
+
+@dataclass
+class _Refund:
+    id: str
+    payment_id: str
+    amount: Decimal
+    created: datetime
+    description: str | None = None
+    status: str = "succeeded"
+
+
+@dataclass
+class _Receipt:
+    id: str
+    kind: str
+    payment_id: str
+    refund_id: str | None
+    data: Mapping[str, Any]
+    created: datetime
+
+
+@dataclass
+class _Invoice:
+    id: str
+    amount: Decimal
+    created: datetime
+    expires: datetime
+    receipt: Mapping[str, Any]
+    description: str | None = None
+    paid_by: str | None = None
+    status: str = "pending"
+
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _money(amount: Decimal) -> View:
+    return {"value": format_amount(amount), "currency": CURRENCY}
+
+
+def _rpc_result(request_id: object, result: Mapping[str, Any]) -> View:
+    return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+def _rpc_error(request_id: object, code: int, message: str) -> View:
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+
+
+def _texts(texts: Iterable[str], *, error: bool) -> View:
+    return {"content": [{"type": "text", "text": text} for text in texts], "isError": error}
+
+
+def _in_range(moment: datetime, args: Args) -> bool:
+    low, high = args.get("created_at_gte"), args.get("created_at_lte")
+    return (low is None or moment >= datetime.fromisoformat(low)) and (
+        high is None or moment <= datetime.fromisoformat(high)
+    )
+
+
+class McpSimulator:
+    """Сервер MCP ЮKassa в том же процессе: JSON-RPC на входе, ответы и ошибки — как у живого."""
+
+    def __init__(
+        self,
+        clock: Clock | None = None,
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        versions: tuple[str, ...] = SUPPORTED_VERSIONS,
+        payment_ttl: timedelta = PAYMENT_TTL,
+        receipt_delay: timedelta = RECEIPT_DELAY,
+        list_lag: timedelta = LIST_LAG,
+        strict: bool = True,
+        structured: bool = True,
+    ) -> None:
+        self.clock: Clock = clock or FakeClock()
+        self.tools: list[dict[str, Any]] = [
+            copy.deepcopy(dict(tool)) for tool in (load_snapshot() if tools is None else tools)
+        ]
+        self.versions = versions
+        self.payment_ttl = payment_ttl
+        self.receipt_delay = receipt_delay
+        self.list_lag = list_lag
+        self.strict = strict
+        self.structured = structured
+        # Сбой страниц: ignore — курсор не понят, снова первая страница; stuck — next_cursor не двигается.
+        self.cursor_fault: Literal["none", "ignore", "stuck"] = "none"
+        self.calls: list[tuple[str, Args]] = []
+        self._payments: dict[str, _Payment] = {}
+        self._refunds: dict[str, _Refund] = {}
+        self._receipts: dict[str, _Receipt] = {}
+        self._invoices: dict[str, _Invoice] = {}
+        self._methods: dict[str, bool] = {}  # сохранённый способ оплаты → банк отклоняет автоплатёж
+        self._seq = 0
+        self._handlers: dict[str, Callable[[Args], View]] = {
+            "create_payment": self._create_payment,
+            "get_payment": self._get_payment,
+            "get_payments": self._get_payments,
+            "create_invoice": self._create_invoice,
+            "get_invoice": self._get_invoice,
+            "create_refund": self._create_refund,
+            "get_refund": self._get_refund,
+            "get_refunds": self._get_refunds,
+            "get_receipts": self._get_receipts,
+        }
+
+    # --- протокол -------------------------------------------------------------------------------
+
+    def handle(self, message: Mapping[str, Any]) -> View | None:
+        """Один запрос JSON-RPC; на уведомление ответа нет."""
+        if "id" not in message:
+            return None
+        request_id, method = message["id"], message.get("method")
+        params = message.get("params")
+        params = params if isinstance(params, dict) else {}
+        if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
+            return _rpc_error(request_id, -32600, "Invalid Request")
+        if method == "tools/call":
+            return self._tools_call(request_id, params)
+        simple: dict[str, Callable[[Args], View]] = {
+            "initialize": self._initialize,
+            "ping": lambda _: {},
+            "tools/list": lambda _: {"tools": copy.deepcopy(self.tools)},
+        }
+        handler = simple.get(method)
+        if handler is None:
+            return _rpc_error(request_id, -32601, f"Method not found: {method}")
+        return _rpc_result(request_id, handler(params))
+
+    def _initialize(self, params: Args) -> View:
+        asked = params.get("protocolVersion")
+        return {
+            "protocolVersion": asked if asked in self.versions else self.versions[0],
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "yookassa-mcp-simulator", "version": "2026-12-05"},
+        }
+
+    def _tools_call(self, request_id: object, params: Args) -> View:
+        name, args = params.get("name"), params.get("arguments", {})
+        self.calls.append((str(name), copy.deepcopy(args) if isinstance(args, dict) else {}))
+        tool = next((t for t in self.tools if t.get("name") == name), None)
+        if tool is None or name not in self._handlers:
+            return _rpc_error(request_id, -32602, f"Unknown tool: {name}")
+        issues = validate_arguments(tool.get("inputSchema", {}), args, strict=self.strict)
+        if issues:
+            listed = ", ".join(issue.server_text() for issue in issues)
+            text = (
+                f"Tool ({name}) input validation failed: "
+                f"Validation failed: JSON schema validation errors: [{listed}]"
+            )
+            return _rpc_result(request_id, _texts([text], error=True))
+        self._settle()
+        try:
+            data = self._handlers[str(name)](args)
+        except _Refused as refused:
+            return _rpc_result(request_id, _texts(refused.error, error=True))
+        result = _texts([json.dumps(data, ensure_ascii=False, separators=(",", ":"))], error=False)
+        if self.structured:
+            result["structuredContent"] = data
+        return _rpc_result(request_id, result)
+
+    # --- крючки тестов: что делают покупатель и банк ---------------------------------------------
+
+    def pay(self, payment_id: str, *, save_method: bool = False, method_type: str = "bank_card") -> None:
+        """Покупатель оплатил на странице ЮKassa; `save_method` — галочка «сохранить» при `optional`."""
+        payment = self._pending(payment_id)
+        self._succeed(payment, method_type)
+        if payment.save == "required" or (payment.save == "optional" and save_method):
+            self._methods[payment.id] = False
+            payment.method_id = payment.id
+
+    def decline(self, payment_id: str) -> None:
+        """Банк отказал: покупатель видит «Не сработало», а платёж остаётся `pending` и причины не отдаёт."""
+        self._pending(payment_id).declines += 1
+
+    def decline_autopay(self, payment_method_id: str) -> None:
+        """Банк отклоняет автоплатежи по этому способу: `create_payment` сразу вернёт `canceled`."""
+        if payment_method_id not in self._methods:
+            raise SimulatorError(f"способ оплаты {payment_method_id} не сохранён")
+        self._methods[payment_method_id] = True
+
+    def open_invoice(self, invoice_id: str) -> str:
+        """«К оплате» на странице счёта: каждое нажатие создаёт новый платёж без description."""
+        self._settle()
+        invoice = self._invoices.get(invoice_id)
+        if invoice is None or invoice.status != "pending":
+            raise SimulatorError(f"счёт {invoice_id} не ждёт оплаты")
+        payment = _Payment(
+            self._new_id("", "000f-5001-9000"), invoice.amount, self.clock.now(), invoice.receipt
+        )
+        payment.invoice_id = invoice.id
+        self._payments[payment.id] = payment
+        return payment.id
+
+    # --- правда сервера: для сверки в тестах и хаос-прогоне, без задержки списков и страниц ------
+
+    def truth_payments(self) -> list[View]:
+        """Все платежи, как их видит кабинет ЮKassa."""
+        self._settle()
+        return [self._payment_view(payment) for payment in self._payments.values()]
+
+    def truth_refunds(self) -> list[View]:
+        """Все возвраты, как их видит кабинет ЮKassa."""
+        return [self._refund_view(refund) for refund in self._refunds.values()]
+
+    def receipt_registered(self, payment_id: str) -> bool:
+        """Чек прихода по платежу зарегистрирован к текущему моменту."""
+        now = self.clock.now()
+        return any(
+            receipt.kind == "payment"
+            and receipt.payment_id == payment_id
+            and now >= receipt.created + self.receipt_delay
+            for receipt in self._receipts.values()
+        )
+
+    def _pending(self, payment_id: str) -> _Payment:
+        self._settle()
+        payment = self._payments.get(payment_id)
+        if payment is None or payment.status != "pending":
+            raise SimulatorError(f"платёж {payment_id} не ждёт оплаты")
+        return payment
+
+    # --- состояние ------------------------------------------------------------------------------
+
+    def _new_id(self, prefix: str, middle: str) -> str:
+        self._seq += 1
+        return f"{prefix}{self._seq:08x}-{middle}-{self._seq:012x}"
+
+    def _settle(self) -> None:
+        """Что случилось само по часам: неоплаченные платежи и просроченные счета отменены."""
+        now = self.clock.now()
+        for payment in self._payments.values():
+            if payment.status == "pending" and now >= payment.created + self.payment_ttl:
+                payment.status = "canceled"
+        for invoice in self._invoices.values():
+            if invoice.status == "pending" and now >= invoice.expires:
+                invoice.status = "canceled"
+
+    def _succeed(self, payment: _Payment, method_type: str = "bank_card") -> None:
+        payment.status, payment.method_type = "succeeded", method_type
+        self._add_receipt("payment", payment.id, None, payment.receipt)
+        invoice = self._invoices.get(payment.invoice_id or "")
+        if invoice is not None:
+            invoice.status, invoice.paid_by = "succeeded", payment.id
+
+    def _add_receipt(
+        self, kind: str, payment_id: str, refund_id: str | None, data: Mapping[str, Any]
+    ) -> None:
+        receipt_id = self._new_id("ra-", "0002-0050-0b45")
+        self._receipts[receipt_id] = _Receipt(receipt_id, kind, payment_id, refund_id, data, self.clock.now())
+
+    @staticmethod
+    def _amount(amount: Mapping[str, Any]) -> Decimal:
+        """Сумма как у живого сервера: «10» принимает и приводит к «10.00», «10,00», «0.00» и USD — нет."""
+        value = amount.get("value")
+        if not isinstance(value, str) or not _AMOUNT.match(value) or Decimal(value) <= 0:
+            raise _Refused(BAD_AMOUNT)
+        if amount.get("currency") != CURRENCY:
+            raise _Refused(BAD_CURRENCY)
+        return Decimal(value).quantize(KOPECK)
+
+    @staticmethod
+    def _receipt_total(receipt: Mapping[str, Any]) -> Decimal | None:
+        total = Decimal(0)
+        for item in receipt.get("items", []):
+            try:
+                total += Decimal(str(item["amount"]["value"])) * Decimal(str(item["quantity"]))
+            except (KeyError, TypeError, InvalidOperation):
+                return None
+        return total
+
+    def _visible(self, created: datetime) -> bool:
+        """Списки отстают: запись видна через `list_lag` после создания."""
+        return created <= self.clock.now() - self.list_lag
+
+    def _page(self, rows: list[tuple[datetime, View]], args: Args) -> View:
+        """Страница по `cursor`: курсор — id первой записи следующей страницы, как у живого сервера."""
+        rows.sort(key=lambda row: (row[0], row[1]["id"]), reverse=True)
+        views = [view for _, view in rows]
+        ids = [view["id"] for view in views]
+        cursor, limit = args.get("cursor"), args.get("limit", DEFAULT_LIMIT)
+        start = 0
+        if cursor is not None and self.cursor_fault != "ignore":
+            if cursor not in ids:
+                raise _Refused(BAD_CURSOR)
+            start = ids.index(cursor)
+        page: View = {"items": views[start : start + limit]}
+        if start + limit < len(views):
+            page["next_cursor"] = cursor if self.cursor_fault == "stuck" and cursor else ids[start + limit]
+        return page
+
+    # --- представления --------------------------------------------------------------------------
+
+    def _payment_view(self, payment: _Payment) -> View:
+        view: View = {"id": payment.id, "status": payment.status, "amount": _money(payment.amount)}
+        if payment.status == "pending":
+            view["confirmation_url"] = (
+                f"https://yoomoney.ru/checkout/payments/v2/contract?orderId={payment.id}"
+            )
+        if payment.description is not None:
+            view["description"] = payment.description
+        if payment.method_id is not None:
+            view["payment_method_id"] = payment.method_id
+        view["created_at"] = _iso(payment.created)
+        return view
+
+    def _refund_view(self, refund: _Refund) -> View:
+        view: View = {
+            "id": refund.id,
+            "payment_id": refund.payment_id,
+            "status": refund.status,
+            "amount": _money(refund.amount),
+            "created_at": _iso(refund.created),
+        }
+        if refund.description is not None:
+            view["description"] = refund.description
+        return view
+
+    def _receipt_view(self, receipt: _Receipt) -> View:
+        registered = receipt.created + self.receipt_delay
+        done = self.clock.now() >= registered
+        view: View = {"id": receipt.id, "type": receipt.kind, "payment_id": receipt.payment_id}
+        if receipt.refund_id is not None:
+            view["refund_id"] = receipt.refund_id
+        view["status"] = "succeeded" if done else "pending"
+        if done:
+            number = int(receipt.id[3:11], 16)
+            view["fiscal_document_number"] = str(290551000 + number)
+            view["fiscal_storage_number"] = "9286000100001341"
+            view["fiscal_attribute"] = str(756525000 + number)
+            view["registered_at"] = _iso(registered.replace(microsecond=0))
+        # Живой сервер отдаёт количество числом с точкой: 1.0.
+        view["items"] = [
+            {**item, "quantity": float(item["quantity"])} for item in receipt.data.get("items", [])
+        ]
+        if "tax_system_code" in receipt.data:
+            view["tax_system_code"] = receipt.data["tax_system_code"]
+        return view
+
+    def _invoice_view(self, invoice: _Invoice) -> View:
+        view: View = {"id": invoice.id, "status": invoice.status, "amount": _money(invoice.amount)}
+        if invoice.status == "pending":
+            view["url"] = f"https://yookassa.ru/my/i/{invoice.id[3:15]}/a"
+            view["expires_at"] = _iso(invoice.expires)
+        if invoice.description is not None:
+            view["description"] = invoice.description
+        if invoice.paid_by is not None:
+            view["payment_details"] = {
+                "id": invoice.paid_by,
+                "status": self._payments[invoice.paid_by].status,
+            }
+        return view
+
+    # --- инструменты ----------------------------------------------------------------------------
+
+    def _create_payment(self, args: Args) -> View:
+        amount = self._amount(args["amount"])
+        receipt = args.get("receipt")
+        if receipt is None:
+            raise _Refused(NO_RECEIPT)
+        if self._receipt_total(receipt) != amount:
+            raise _Refused(BAD_RECEIPT_SUM)
+        method_id = args.get("payment_method_id")
+        if method_id is not None and method_id not in self._methods:
+            raise _Refused(METHOD_NOT_SAVED)
+        payment = _Payment(self._new_id("", "000f-5001-9000"), amount, self.clock.now(), receipt)
+        payment.description, payment.save = args.get("description"), args.get("save_payment_method")
+        self._payments[payment.id] = payment
+        if method_id is not None:  # автоплатёж — сразу, без страницы оплаты
+            payment.method_id = method_id
+            if self._methods[method_id]:
+                payment.status = "canceled"
+            else:
+                self._succeed(payment)
+        return self._payment_view(payment)
+
+    def _get_payment(self, args: Args) -> View:
+        payment = self._payments.get(args["id"])
+        if payment is None:
+            raise _Refused(PAYMENT_NOT_FOUND)
+        return self._payment_view(payment)
+
+    def _get_payments(self, args: Args) -> View:
+        rows = [
+            (payment.created, self._payment_view(payment))
+            for payment in self._payments.values()
+            if self._visible(payment.created)
+            and _in_range(payment.created, args)
+            and args.get("status") in (None, payment.status)
+            and args.get("payment_method") in (None, payment.method_type)
+        ]
+        return self._page(rows, args)
+
+    def _create_refund(self, args: Args) -> View:
+        payment = self._payments.get(args["payment_id"])
+        if payment is None:
+            raise _Refused(PAYMENT_NOT_FOUND)
+        if payment.status != "succeeded":
+            raise _Refused(REFUND_NOT_PAID)
+        amount = self._amount(args["amount"])
+        receipt = args.get("receipt")
+        if receipt is None:
+            raise _Refused(NO_RECEIPT)
+        refunded = sum(
+            (
+                r.amount
+                for r in self._refunds.values()
+                if r.payment_id == payment.id and r.status != "canceled"
+            ),
+            Decimal(0),
+        )
+        if refunded >= payment.amount:
+            raise _Refused(FULLY_REFUNDED)
+        if amount > payment.amount - refunded:
+            raise _Refused(OVER_REFUND)
+        if self._receipt_total(receipt) != amount:
+            raise _Refused(BAD_REFUND_RECEIPT)
+        # Ключа идемпотентности нет: каждый вызов — новый возврат, как 05.12 вживую.
+        refund = _Refund(self._new_id("", "0015-5001-9000"), payment.id, amount, self.clock.now())
+        refund.description = args.get("description")
+        self._refunds[refund.id] = refund
+        self._add_receipt("refund", payment.id, refund.id, receipt)
+        return self._refund_view(refund)
+
+    def _get_refund(self, args: Args) -> View:
+        refund = self._refunds.get(args["id"])
+        if refund is None:
+            raise _Refused(REFUND_NOT_FOUND)
+        return self._refund_view(refund)
+
+    def _get_refunds(self, args: Args) -> View:
+        rows = [
+            (refund.created, self._refund_view(refund))
+            for refund in self._refunds.values()
+            if self._visible(refund.created)
+            and _in_range(refund.created, args)
+            and args.get("payment_id") in (None, refund.payment_id)
+            and args.get("status") in (None, refund.status)
+        ]
+        return self._page(rows, args)
+
+    def _get_receipts(self, args: Args) -> View:
+        rows = [
+            (receipt.created, self._receipt_view(receipt))
+            for receipt in self._receipts.values()
+            if _in_range(receipt.created, args)
+            and args.get("payment_id") in (None, receipt.payment_id)
+            and args.get("refund_id") in (None, receipt.refund_id)
+        ]
+        return self._page([row for row in rows if args.get("status") in (None, row[1]["status"])], args)
+
+    def _create_invoice(self, args: Args) -> View:
+        amount = self._amount(args["amount"])
+        receipt = args.get("receipt")
+        if receipt is None:
+            raise _Refused(NO_RECEIPT)
+        if self._receipt_total(receipt) != amount:
+            raise _Refused(BAD_RECEIPT_SUM)
+        now = self.clock.now()
+        invoice = _Invoice(
+            self._new_id("in-", "0000-0050-4ae0"),
+            amount,
+            now,
+            datetime.fromisoformat(args["expires_at"]),
+            receipt,
+            args.get("description"),
+        )
+        self._invoices[invoice.id] = invoice
+        return self._invoice_view(invoice)
+
+    def _get_invoice(self, args: Args) -> View:
+        invoice = self._invoices.get(args["id"])
+        if invoice is None:
+            raise _Refused(INVOICE_NOT_FOUND)
+        return self._invoice_view(invoice)
+
+
+class SimulatorTransport:
+    """Транспорт без сети: сообщение проходит через JSON туда и обратно, как по проводу.
+
+    Крючок `lose_answer` повторяет самый опасный сбой живой сети: сервер выполнил вызов,
+    а ответ до клиента не дошёл.
+    """
+
+    def __init__(self, simulator: McpSimulator) -> None:
+        self.simulator = simulator
+        self.protocol_version: str | None = None
+        self._lose: dict[str, int] = {}
+
+    def set_protocol_version(self, version: str) -> None:
+        self.protocol_version = version
+
+    def lose_answer(self, tool: str, times: int = 1) -> None:
+        """Следующие `times` вызовов `tool` сервер выполнит, а ответы на них потеряются."""
+        self._lose[tool] = self._lose.get(tool, 0) + times
+
+    def exchange(self, message: Mapping[str, Any]) -> dict[str, Any] | None:
+        try:
+            wire = json.dumps(message, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise NotSentError("local_schema", f"сообщение не сводится к JSON: {exc}") from exc
+        reply = self.simulator.handle(json.loads(wire))
+        params = message.get("params")
+        called = message.get("method") == "tools/call" and isinstance(params, dict)
+        tool = params.get("name") if called and isinstance(params, dict) else None
+        if isinstance(tool, str) and self._lose.get(tool, 0) > 0:
+            self._lose[tool] -= 1
+            raise UnknownOutcomeError("network", "connection_lost", "ответ потерян: сервер вызов выполнил")
+        return None if reply is None else dict(json.loads(json.dumps(reply, ensure_ascii=False)))

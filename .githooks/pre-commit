@@ -1,0 +1,4 @@
+#!/bin/sh
+# Коммит только без секретов в индексе.
+set -e
+python3 scripts/scan_secrets.py --staged

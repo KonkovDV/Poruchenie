@@ -1,0 +1,435 @@
+"""Неизвестный исход денежной операции: один поиск вместо повторной отправки.
+
+У сервера MCP ЮKassa нет ключа идемпотентности, а тайм-аут не значит, что операции нет: платёж
+мог создаться, а ответ потеряться. Повторная отправка в таком случае — второе списание или второй
+возврат. Поэтому операцию с неизвестным исходом код не отправляет снова никогда.
+
+До вызова записывается намерение: код поручения в описании, сумма и время отправки. После потери
+ответа — поиск без записи: платёж ищется в `get_payments` в окне вокруг отправки, возврат —
+в `get_refunds(payment_id)`. Решение по найденному:
+
+- ровно один кандидат — это наша операция, принимаем её;
+- два и больше — решает владелец, ему уходит список;
+- ни одного, пока не прошло окно задержки списка, — ждём и ищем снова;
+- ни одного после окна — владелец решает, создавать ли заново.
+
+Счёт с неизвестным исходом найти нельзя (списка счетов у сервера нет), поэтому он сразу уходит
+владельцу. Пока у заказа есть операция в пути, с неизвестным исходом или на решении у владельца,
+новые денежные операции по нему запрещены: второе нажатие «вернуть деньги» получает отказ, а не
+второй возврат. Платёж по поручению создаётся один раз: поручение одноразовое, и это помнит журнал,
+а не память процесса, — после перезапуска второй платёж по тому же поручению тоже получает отказ.
+
+Все денежные вызовы агента — платёж, возврат, счёт — идут через `send`: операция начинается
+в `Ledger.begin`, вызов уходит один раз, ответ или поиск закрывают её.
+
+Состояния операции: `intent → sent → ok | unknown | failed`; `unknown → ok | escalated`;
+`escalated → ok | failed` — только решением владельца. `failed` значит, что операции точно нет:
+сервер отказал или запрос не ушёл; заказ после этого снова свободен.
+
+С журналом каждый шаг сначала записывается и фиксируется на диске и только потом происходит:
+намерение и отметка «отправлено» лежат в журнале раньше, чем денежный вызов уходит на сервер.
+После перезапуска процесса `Ledger.restore` проверяет цепочку журнала и восстанавливает операции.
+Операция, которая застыла на намерении, на сервер не уходила и становится `failed`. Застывшая
+на «отправлено» могла дойти до сервера: она получает неизвестный исход, и новых денег по заказу
+нет, пока её не найдёт поиск или не решит владелец. Сломанный журнал останавливает деньги.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from typing import Any, Literal, cast, get_args
+
+from poruchenie.canonical import JsonValue
+from poruchenie.journal import Journal
+from poruchenie.mcp import Caller, Outcome, fetch_all
+
+Kind = Literal["payment", "refund", "invoice"]
+State = Literal["intent", "sent", "ok", "unknown", "escalated", "failed"]
+Verdict = Literal["accept", "wait", "owner"]
+SendStatus = Literal["created", "refused", "lost"]
+
+LIST_LAG_WINDOW = timedelta(seconds=90)  # в живой пробе платёж появился в списке через 19 с
+CLOCK_SKEW = timedelta(minutes=2)  # часы сервера и наши могут расходиться
+# Заказ занят, пока операция в пути, с неизвестным исходом или ждёт решения владельца.
+OPEN_STATES = frozenset({"intent", "sent", "unknown", "escalated"})
+MONEY = "money."  # префикс записей журнала о денежных операциях
+TOOLS: dict[str, str] = {"payment": "create_payment", "refund": "create_refund", "invoice": "create_invoice"}
+
+Row = Mapping[str, Any]
+
+
+class GatewayError(RuntimeError):
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(f"{code}: {detail}")
+        self.code = code
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class Intent:
+    """Что отправляем: вид операции, код поручения в описании, сумма, время отправки."""
+
+    kind: Kind
+    marker: str
+    amount: Decimal
+    sent_at: datetime
+    payment_id: str | None = None  # у возврата — платёж, по которому он
+    positions: tuple[str, ...] = ()  # у возврата — какие позиции заказа он возвращает
+    approved_by: tuple[str, ...] = ()  # у возврата — кто из людей его подтвердил
+    note: str = ""  # у возврата после срока магазина — почему всё же возвращаем, целиком
+
+    def __post_init__(self) -> None:
+        if not self.marker:
+            raise GatewayError("NO_MARKER", "без кода поручения операцию потом не найти")
+        if self.kind == "refund" and not self.payment_id:
+            raise GatewayError("NO_PAYMENT", "возврату нужен идентификатор платежа")
+
+
+@dataclass(frozen=True)
+class Resolution:
+    verdict: Verdict
+    found: str | None
+    candidates: tuple[str, ...]
+    reason: str
+
+
+@dataclass
+class Operation:
+    order: str
+    intent: Intent
+    state: State = "intent"
+    object_id: str | None = None
+    key: str = ""  # номер операции в журнале: «заказ/порядковый номер»
+
+
+def _broken(detail: str) -> GatewayError:
+    return GatewayError("JOURNAL_BROKEN", f"журнал денежных операций не читается, деньги стоят: {detail}")
+
+
+def _state(raw: str) -> State:
+    if raw not in get_args(State):
+        raise _broken(f"неизвестное состояние {raw}")
+    return cast("State", raw)
+
+
+def _intent_record(intent: Intent) -> dict[str, JsonValue]:
+    return {
+        "kind": intent.kind,
+        "marker": intent.marker,
+        "amount": str(intent.amount),
+        "sent_at": intent.sent_at.isoformat(),
+        "payment_id": intent.payment_id,
+        "positions": list(intent.positions),
+        "approved_by": list(intent.approved_by),
+        "note": intent.note,
+    }
+
+
+def _intent_from(payload: Mapping[str, Any]) -> Intent:
+    try:
+        kind = str(payload["kind"])
+        if kind not in get_args(Kind):
+            raise _broken(f"неизвестный вид операции {kind}")
+        payment_id = payload.get("payment_id")
+        return Intent(
+            cast("Kind", kind),
+            str(payload["marker"]),
+            Decimal(str(payload["amount"])),
+            datetime.fromisoformat(str(payload["sent_at"])),
+            None if payment_id is None else str(payment_id),
+            tuple(str(position) for position in payload.get("positions") or ()),
+            tuple(str(person) for person in payload.get("approved_by") or ()),
+            str(payload.get("note") or ""),
+        )
+    except (KeyError, InvalidOperation, ValueError) as exc:
+        raise _broken(f"намерение не читается: {exc}") from exc
+
+
+def _amount(row: Row) -> Decimal | None:
+    """Сумма строки списка; испорченная сумма — None: такая строка ни с чем не совпадёт."""
+    amount = row.get("amount")
+    if not isinstance(amount, Mapping):
+        return None
+    try:
+        value = Decimal(str(amount.get("value")))
+    except InvalidOperation:
+        return None
+    return value if value.is_finite() else None
+
+
+def _created(row: Row) -> datetime | None:
+    """Время создания из списка; без часового пояса или испорченное — None, а не падение поиска."""
+    raw = row.get("created_at")
+    if not isinstance(raw, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _window(intent: Intent) -> tuple[datetime, datetime]:
+    return intent.sent_at - CLOCK_SKEW, intent.sent_at + LIST_LAG_WINDOW + CLOCK_SKEW
+
+
+def search_arguments(intent: Intent) -> tuple[str, dict[str, str]]:
+    """Какой список читать и с какими фильтрами; у счёта списка нет."""
+    if intent.kind == "payment":
+        low, high = _window(intent)
+        return "get_payments", {"created_at_gte": _iso(low), "created_at_lte": _iso(high)}
+    if intent.kind == "refund" and intent.payment_id:
+        return "get_refunds", {"payment_id": intent.payment_id}
+    raise GatewayError("NO_SEARCH", "списка счетов у сервера нет: исход счёта узнаёт владелец")
+
+
+def _matches(intent: Intent, row: Row, known: frozenset[str]) -> bool:
+    if str(row.get("id")) in known or _amount(row) != intent.amount:
+        return False
+    created = _created(row)
+    low, high = _window(intent)
+    if created is None or not low <= created <= high:
+        return False
+    if intent.kind == "refund":
+        # Описание есть — в нём должен быть код поручения: возврат той же суммы, сделанный
+        # вручную в кабинете, не примем за свой. Описания нет — сверка по платежу и сумме.
+        description = row.get("description")
+        marked = description is None or intent.marker in str(description)
+        return str(row.get("payment_id")) == intent.payment_id and marked
+    return intent.marker in str(row.get("description", ""))
+
+
+def resolve(
+    intent: Intent,
+    rows: Iterable[Row],
+    *,
+    now: datetime,
+    complete: bool = True,
+    known: frozenset[str] = frozenset(),
+) -> Resolution:
+    """Решение по результату поиска; `known` — объекты, уже записанные в журнал заказа."""
+    if intent.kind == "invoice":
+        return Resolution("owner", None, (), "счёт найти нельзя: списка счетов у сервера нет")
+    found = tuple(str(r.get("id")) for r in rows if _matches(intent, r, known))
+    if len(found) == 1:
+        return Resolution("accept", found[0], found, "найдена ровно одна операция с той же суммой и кодом")
+    if found:
+        return Resolution("owner", None, found, "найдено несколько подходящих операций — решает владелец")
+    if now - intent.sent_at < LIST_LAG_WINDOW:
+        return Resolution("wait", None, (), "список ещё может отставать — ищем снова, повтора нет")
+    tail = "" if complete else "; список прочитан не целиком"
+    return Resolution("owner", None, (), "операция не найдена после окна задержки списка" + tail)
+
+
+@dataclass
+class Ledger:
+    """Денежные операции заказов: одна в работе на заказ, с неизвестным исходом — новых нет.
+
+    С журналом (`journal` и часы `clock`) каждый шаг пишется в журнал до того, как случится.
+    """
+
+    operations: dict[str, list[Operation]] = field(default_factory=dict)
+    journal: Journal | None = None
+    clock: Callable[[], datetime] | None = None
+
+    def __post_init__(self) -> None:
+        if self.journal is not None and self.clock is None:
+            raise GatewayError("NO_CLOCK", "журналу операций нужны часы: время приходит параметром")
+
+    @classmethod
+    def restore(cls, journal: Journal, clock: Callable[[], datetime]) -> Ledger:
+        """Операции из журнала после перезапуска процесса; журнал сначала проверяется целиком."""
+        problems = journal.verify()
+        if problems:
+            raise _broken("; ".join(problems[:3]))
+        ledger = cls(journal=journal, clock=clock)
+        by_key: dict[str, Operation] = {}
+        for entry in journal.entries():
+            if not entry.kind.startswith(MONEY):
+                continue
+            state = _state(entry.kind.removeprefix(MONEY))
+            key = str(entry.payload.get("op", ""))
+            if state == "intent":
+                operation = Operation(entry.ref, _intent_from(entry.payload), key=key)
+                ledger.operations.setdefault(entry.ref, []).append(operation)
+                by_key[key] = operation
+                continue
+            known = by_key.get(key)
+            if known is None:
+                raise _broken(f"запись {entry.seq}: операция {key} без намерения")
+            known.state = state
+            if entry.payload.get("object_id") is not None:
+                known.object_id = str(entry.payload["object_id"])
+        for operation in by_key.values():
+            ledger.recover(operation)
+        return ledger
+
+    def recover(self, operation: Operation) -> None:
+        """Операция, застывшая при перезапуске: без «отправлено» вызова не было, с ним — исход неизвестен."""
+        if operation.state == "intent":
+            self._move(
+                operation, "intent", "failed", note={"reason": "перезапуск до отправки: вызова не было"}
+            )
+        elif operation.state == "sent":
+            note: dict[str, JsonValue] = {"reason": "перезапуск после отправки: ответа в журнале нет"}
+            self._move(operation, "sent", "unknown", note=note)
+
+    def busy(self, order: str) -> bool:
+        return any(op.state in OPEN_STATES for op in self.operations.get(order, []))
+
+    def known(self, order: str) -> frozenset[str]:
+        return frozenset(op.object_id for op in self.operations.get(order, []) if op.object_id)
+
+    def of(self, order: str) -> tuple[Operation, ...]:
+        """Операции заказа в порядке начала."""
+        return tuple(self.operations.get(order, []))
+
+    def begin(self, order: str, intent: Intent) -> Operation:
+        if self.busy(order):
+            raise GatewayError(
+                "ORDER_BUSY", "по заказу есть операция в пути, с неизвестным исходом или на решении владельца"
+            )
+        if intent.kind == "payment" and any(
+            op.intent.kind == "payment" and op.state == "ok" for op in self.operations.get(order, [])
+        ):
+            raise GatewayError(
+                "PAYMENT_EXISTS",
+                "по этому поручению платёж уже создан: поручение одноразовое, второго не будет",
+            )
+        started = self.operations.get(order, [])
+        operation = Operation(order, intent, key=f"{order}/{len(started) + 1}")
+        self._record(operation, "intent", _intent_record(intent))
+        self.operations.setdefault(order, []).append(operation)
+        return operation
+
+    def sent(self, operation: Operation) -> None:
+        self._move(operation, "intent", "sent")
+
+    def done(self, operation: Operation, object_id: str) -> None:
+        self._move(operation, "sent", "ok", object_id=object_id)
+
+    def lost(self, operation: Operation) -> None:
+        self._move(operation, "sent", "unknown")
+
+    def failed(self, operation: Operation, reason: str = "") -> None:
+        """Операции точно нет: сервер отказал или запрос не ушёл. Заказ снова свободен."""
+        self._move(operation, "sent", "failed", note={"reason": reason} if reason else None)
+
+    def decide(self, operation: Operation, object_id: str | None) -> None:
+        """Решение владельца по операции, которую поиск не разрешил: это она — или её не было."""
+        if operation.state != "escalated":
+            raise GatewayError("BAD_STATE", f"решает владелец только эскалацию, а не {operation.state}")
+        target: State = "failed" if object_id is None else "ok"
+        self._move(operation, "escalated", target, object_id=object_id, note={"by": "owner"})
+
+    def apply(self, operation: Operation, resolution: Resolution) -> None:
+        if operation.state != "unknown":
+            raise GatewayError(
+                "BAD_STATE", f"разрешать можно только неизвестный исход, а не {operation.state}"
+            )
+        note: dict[str, JsonValue] = {"reason": resolution.reason, "candidates": list(resolution.candidates)}
+        if resolution.verdict == "accept":
+            self._move(operation, "unknown", "ok", object_id=resolution.found, note=note)
+        elif resolution.verdict == "owner":
+            self._move(operation, "unknown", "escalated", note=note)
+
+    def _move(
+        self,
+        operation: Operation,
+        source: State,
+        target: State,
+        *,
+        object_id: str | None = None,
+        note: dict[str, JsonValue] | None = None,
+    ) -> None:
+        """Переход: сначала запись в журнал, потом новое состояние."""
+        if operation.state != source:
+            raise GatewayError("BAD_STATE", f"переход {operation.state} → {target} невозможен")
+        payload: dict[str, JsonValue] = dict(note or {})
+        if object_id is not None:
+            payload["object_id"] = object_id
+        self._record(operation, target, payload)
+        operation.state = target
+        if object_id is not None:
+            operation.object_id = object_id
+
+    def _record(self, operation: Operation, state: State, payload: dict[str, JsonValue]) -> None:
+        """Запись шага в журнал и фиксация на диске; без журнала шаг живёт только в памяти."""
+        if self.journal is None or self.clock is None:
+            return
+        self.journal.append(
+            MONEY + state, operation.order, {"op": operation.key, **payload}, now=self.clock()
+        )
+        self.journal.commit()
+
+
+def settle(caller: Caller, ledger: Ledger, operation: Operation, *, now: datetime) -> Resolution:
+    """Один поиск без записи по операции с неизвестным исходом и решение по нему."""
+    intent = operation.intent
+    if intent.kind == "invoice":
+        resolution = resolve(intent, (), now=now)
+    else:
+        tool, filters = search_arguments(intent)
+        listing = fetch_all(caller, tool, filters)
+        known = ledger.known(operation.order)
+        resolution = resolve(intent, listing.items, now=now, complete=listing.complete, known=known)
+    ledger.apply(operation, resolution)
+    return resolution
+
+
+@dataclass(frozen=True)
+class Sent:
+    """Чем кончился денежный вызов через шлюз.
+
+    `created` — ответ с идентификатором; `refused` — операции точно нет; `lost` — ответ потерян,
+    и уже был один поиск без записи, его решение — в `resolution`.
+    """
+
+    status: SendStatus
+    operation: Operation
+    outcome: Outcome
+    resolution: Resolution | None = None
+
+    @property
+    def object_id(self) -> str | None:
+        """Идентификатор операции — из ответа сервера или найденный поиском."""
+        return self.operation.object_id if self.operation.state == "ok" else None
+
+
+def refusal(outcome: Outcome) -> str:
+    """Почему сервер не провёл операцию: код, поле и сообщение ЮKassa."""
+    error = outcome.error
+    if error is None:
+        return f"исход {outcome.status}"
+    field_ = f" ({error.field})" if error.field else ""
+    return f"{error.code}{field_} — {error.message}"
+
+
+def send(
+    caller: Caller, ledger: Ledger, operation: Operation, arguments: Mapping[str, Any], *, now: datetime
+) -> Sent:
+    """Денежный вызов по начатой операции — ровно один раз.
+
+    Отметка «отправлено» ложится в журнал до вызова. Ответ с идентификатором — операция состоялась;
+    отказ сервера или неотправленный запрос — операции точно нет, заказ снова свободен; всё остальное —
+    неизвестный исход и один поиск без записи. Повторной отправки нет ни в одной ветке.
+    """
+    tool = TOOLS[operation.intent.kind]
+    ledger.sent(operation)
+    outcome = caller.call(tool, arguments)
+    created = outcome.result.get("id") if outcome.ok and outcome.result is not None else None
+    if created:
+        ledger.done(operation, str(created))
+        return Sent("created", operation, outcome)
+    if outcome.status in ("refused", "not_sent"):
+        ledger.failed(operation, f"отказ сервера: {refusal(outcome)}")
+        return Sent("refused", operation, outcome)
+    ledger.lost(operation)
+    return Sent("lost", operation, outcome, settle(caller, ledger, operation, now=now))

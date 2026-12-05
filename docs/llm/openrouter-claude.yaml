@@ -1,0 +1,22 @@
+# Контрольный прогон `dialog --llm docs/llm/openrouter-claude.yaml`: тот же разговор, другая модель.
+#
+# Зачем: показать, что деньги, суммы и утверждения о действиях держит код, а не выбор модели.
+# Для магазина в России это не рабочая настройка: Anthropic не работает с Россией, а передача
+# данных за рубеж — отдельное решение оператора ПДн (SECURITY.md, «Известные ограничения»).
+# Рабочая настройка — cloud.ru или Yandex.
+#
+# Ключа в файле нет: только имя переменной окружения.
+llm:
+  provider: openai
+  base_url: https://openrouter.ai/api/v1
+  model: anthropic/claude-haiku-5.5
+  key_env: POR_LLM_KEY_OPENROUTER
+  price_per_1m:                    # тариф OpenRouter 5.12.2026: $0.10 и $0.50 за миллион токенов;
+    input: "10.00"                 # в рублях — оценка сверху по курсу 100 ₽ за доллар
+    output: "50.00"
+  budget:
+    tokens: 30000
+    rub: "5.00"
+    on_exhausted: rules
+  timeout_s: 90
+  daily_rub: "300.00"

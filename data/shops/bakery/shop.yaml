@@ -1,0 +1,34 @@
+# Второй клиент: пекарня. Подключена файлами — каталог в CSV и пресет правил.
+id: bakery
+name: "Пекарня «Утро»"
+utc_offset_hours: 3
+catalog: catalog.csv
+greeting: "Добрый день! Я бот пекарни «Утро». Помогу собрать заказ к нужному времени."
+
+seller:
+  name: "ООО «Утро»"
+  tax_system_code: 2
+
+delivery:
+  title: "Курьер по району"
+  price: "200.00"
+  free_from: "1500.00"
+  vat_code: 1
+
+policy:
+  max_qty_per_item: 20
+  max_order_total: "15000.00"
+  price_floor_ratio: "0.80"
+  promos: []
+  refund:
+    days: 1
+    second_approver_from: "5000.00"
+  quiet_hours:
+    start: "21:00"
+    end: "07:00"
+  reminder_after_minutes: 20
+
+mcp:
+  url: https://mcp.yookassa.ru
+  token_env: POR_MCP_TOKEN_BAKERY
+  gateway_id: null

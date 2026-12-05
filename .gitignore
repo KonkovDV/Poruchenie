@@ -1,0 +1,33 @@
+# Секреты и рабочие данные не попадают в репозиторий
+.env
+.env.*
+!.env.example
+*.db
+*.db-journal
+*.sqlite3
+*.pem
+*.key
+secrets/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+htmlcov/
+
+# Редакторы и системы
+.idea/
+.vscode/
+.DS_Store
+
+# Робот-покупатель: зависимости Node ставятся в scripts/ командой npm ci
+node_modules/

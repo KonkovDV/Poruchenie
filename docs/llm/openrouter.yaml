@@ -1,0 +1,22 @@
+# Раздел llm для живого прогона `dialog --model --llm docs/llm/openrouter.yaml`.
+#
+# Модель — та же, что стоит по умолчанию для cloud.ru в коде (poruchenie/llm.py, CLOUDRU_MODEL),
+# но через OpenRouter: ключа cloud.ru у нас пока нет. Для магазина в России
+# рабочая настройка — раздел llm в shop.yaml (cloud.ru или Yandex): ПДн маскируются в любом
+# случае, но трансграничная передача — отдельное решение оператора ПДн (SECURITY.md, «Известные ограничения»).
+#
+# Ключа в файле нет и быть не может: только имя переменной окружения.
+llm:
+  provider: openai                 # OpenAI-совместимый API
+  base_url: https://openrouter.ai/api/v1
+  model: qwen/qwen3-235b-a22b-2507
+  key_env: POR_LLM_KEY_OPENROUTER
+  price_per_1m:                    # тариф OpenRouter 5.12.2026: $0.14 и $0.80 за миллион токенов;
+    input: "14.00"                 # в рублях — оценка сверху по курсу 100 ₽ за доллар
+    output: "80.00"
+  budget:
+    tokens: 30000
+    rub: "5.00"
+    on_exhausted: rules            # бюджет разговора кончился — разговор ведут правила
+  timeout_s: 60
+  daily_rub: "300.00"

@@ -1,0 +1,408 @@
+"""Магазин как данные: каталог, доставка, правила и подключение к MCP ЮKassa.
+
+Новый магазин подключается файлами, а не программистом: `shop.yaml` с правилами и каталог
+в CSV. Ошибки конфигурации собираются все сразу, с файлом и строкой, — владелец видит
+список того, что исправить. Правила магазина могут только ужесточать потолки платформы.
+"""
+
+from __future__ import annotations
+
+import csv
+import re
+import urllib.parse
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import time
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+
+from poruchenie.money import MoneyError, parse_amount
+
+Kind = Literal["commodity", "service"]
+KINDS: tuple[Kind, ...] = ("commodity", "service")
+# Коды ставок НДС из справочника ЮKassa для чека (vat_code).
+VAT_CODES = frozenset(range(1, 13))
+SKU_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,47}$")
+SHOP_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
+ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
+# Боевой сервер: семь инструментов, без create_refund и get_receipts.
+DEFAULT_MCP_URL = "https://mcp.yookassa.ru"
+MCP_HOST = "mcp.yookassa.ru"
+# Путь — пусто, «/» или одно слово: тестовый адрес сервера ЮKassa выдаёт магазину сама.
+MCP_PATH_RE = re.compile(r"(?:/[a-z0-9-]{1,32})?/?")
+CATALOG_COLUMNS = ("sku", "title", "price", "kind", "vat_code", "stock", "tags", "description")
+
+
+def token_env_for(shop_id: str) -> str:
+    """Имя переменной с токеном MCP магазина: POR_MCP_TOKEN_ и id магазина, flowers → …_FLOWERS."""
+    return "POR_MCP_TOKEN_" + shop_id.upper().replace("-", "_")
+
+
+def mcp_url_problem(url: str) -> str | None:
+    """Почему адрес не годится для токена MCP ЮKassa; None — годится.
+
+    Сравнивается разобранный хост, а не начало строки: `https://mcp.yookassa.ru.evil.example`
+    и `https://mcp.yookassa.ru@evil.example` начинаются «правильно», но токен ушёл бы чужому
+    серверу. Допустим ровно хост `mcp.yookassa.ru` по https, без логина, порта, запроса и якоря;
+    путь — корень или одно слово (так устроен тестовый адрес, который выдаёт ЮKassa).
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return "адрес не разбирается"
+    login = parts.username is not None or parts.password is not None or "@" in parts.netloc
+    checks = (
+        (parts.scheme != "https", "только https"),
+        (login, "в адресе не должно быть логина и пароля"),
+        (parts.hostname != MCP_HOST, f"хост должен быть ровно {MCP_HOST}, а не {parts.hostname or 'пусто'}"),
+        (port is not None, "порт указывать нельзя"),
+        (
+            not MCP_PATH_RE.fullmatch(parts.path) or bool(parts.query) or bool(parts.fragment),
+            "путь — / или одно слово из латиницы, цифр и дефиса, без параметров",
+        ),
+    )
+    return next((why for bad, why in checks if bad), None)
+
+
+@dataclass(frozen=True)
+class PlatformLimits:
+    """Потолки платформы. Магазин может их только ужесточить (правило P10)."""
+
+    max_qty_per_item: int = 20
+    max_order_total: Decimal = Decimal("100000.00")
+    min_price_floor_ratio: Decimal = Decimal("0.50")
+    max_promo_percent: Decimal = Decimal(50)
+    min_reminder_minutes: int = 10
+    max_reminder_minutes: int = 55  # неоплаченный платёж сервер отменяет примерно через 62 минуты
+
+
+PLATFORM = PlatformLimits()
+
+
+class ShopConfigError(ValueError):
+    """Конфигурация магазина не прошла проверку; `problems` — что исправить, по пунктам."""
+
+    def __init__(self, problems: list[str]) -> None:
+        self.problems = problems
+        super().__init__("конфигурация магазина: " + "; ".join(problems))
+
+
+@dataclass(frozen=True)
+class Product:
+    sku: str
+    title: str
+    price: Decimal
+    kind: Kind
+    vat_code: int
+    stock: int | None  # None — без учёта остатков
+    tags: tuple[str, ...] = ()
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class Delivery:
+    title: str
+    price: Decimal
+    free_from: Decimal | None
+    vat_code: int
+
+
+@dataclass(frozen=True)
+class Promo:
+    code: str
+    percent: Decimal
+    once: bool = False  # один раз на покупателя: после оплаченного заказа с ним скидки нет
+
+
+@dataclass(frozen=True)
+class RefundPolicy:
+    days: int
+    second_approver_from: Decimal  # с этой суммы возврат подтверждают двое
+
+
+@dataclass(frozen=True)
+class Policy:
+    max_qty_per_item: int
+    max_order_total: Decimal
+    price_floor_ratio: Decimal
+    promos: Mapping[str, Promo]
+    refund: RefundPolicy
+    quiet_start: time
+    quiet_end: time
+    reminder_after_minutes: int
+
+    def in_quiet_hours(self, moment: time) -> bool:
+        if self.quiet_start <= self.quiet_end:
+            return self.quiet_start <= moment < self.quiet_end
+        return moment >= self.quiet_start or moment < self.quiet_end
+
+
+@dataclass(frozen=True)
+class Seller:
+    name: str
+    tax_system_code: int  # система налогообложения для чека (1–6 по справочнику ЮKassa)
+
+
+@dataclass(frozen=True)
+class McpSettings:
+    url: str
+    token_env: str  # имя переменной окружения; сам токен в конфигурации не хранится
+    gateway_id: str | None = None
+
+
+@dataclass(frozen=True)
+class Shop:
+    id: str
+    name: str
+    utc_offset_hours: int
+    seller: Seller
+    catalog: Mapping[str, Product]
+    delivery: Delivery
+    policy: Policy
+    mcp: McpSettings
+    greeting: str = ""
+    extra: Mapping[str, Any] = field(default_factory=dict)
+    llm: Mapping[str, Any] = field(default_factory=dict)  # раздел llm: провайдер, тариф, бюджет; ключа нет
+
+    def product(self, sku: str) -> Product | None:
+        return self.catalog.get(sku)
+
+
+class _Problems:
+    def __init__(self) -> None:
+        self.items: list[str] = []
+
+    def add(self, where: str, what: str) -> None:
+        self.items.append(f"{where}: {what}")
+
+
+def _amount(raw: object, where: str, problems: _Problems, *, allow_zero: bool = False) -> Decimal:
+    try:
+        return parse_amount(str(raw), allow_zero=allow_zero)
+    except MoneyError as exc:
+        problems.add(where, f"{exc}; пишите сумму с точкой, например 1990.00")
+        return Decimal("0.00")
+
+
+def _int(raw: object, where: str, problems: _Problems, lo: int, hi: int) -> int:
+    try:
+        value = int(str(raw))
+    except ValueError:
+        problems.add(where, f"нужно целое число от {lo} до {hi}, а не «{raw}»")
+        return lo
+    if not lo <= value <= hi:
+        problems.add(where, f"нужно число от {lo} до {hi}, а не {value}")
+    return value
+
+
+def _time(raw: object, where: str, problems: _Problems) -> time:
+    try:
+        return time.fromisoformat(str(raw))
+    except ValueError:
+        problems.add(where, f"время пишется как ЧЧ:ММ, а не «{raw}»")
+        return time(0, 0)
+
+
+def load_catalog(path: Path, problems: _Problems) -> dict[str, Product]:
+    products: dict[str, Product] = {}
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        missing = [c for c in CATALOG_COLUMNS[:5] if c not in (reader.fieldnames or [])]
+        if missing:
+            problems.add(path.name, f"нет столбцов {', '.join(missing)}; нужны: {', '.join(CATALOG_COLUMNS)}")
+            return products
+        for number, row in enumerate(reader, start=2):
+            where = f"{path.name}, строка {number}"
+            sku = (row.get("sku") or "").strip()
+            if not SKU_RE.match(sku):
+                problems.add(where, f"артикул «{sku}»: латиница в нижнем регистре, цифры и дефис")
+                continue
+            if sku in products:
+                problems.add(where, f"артикул «{sku}» уже есть выше")
+                continue
+            kind = (row.get("kind") or "").strip()
+            if kind not in KINDS:
+                problems.add(where, f"вид «{kind}»: commodity — товар, service — услуга")
+            stock_raw = (row.get("stock") or "").strip()
+            title = (row.get("title") or "").strip()
+            if not title:
+                problems.add(where, "нет названия")
+            products[sku] = Product(
+                sku=sku,
+                title=title,
+                price=_amount(row.get("price"), where, problems),
+                kind="service" if kind == "service" else "commodity",
+                vat_code=_vat(row.get("vat_code"), where, problems),
+                stock=None if stock_raw == "" else _int(stock_raw, where, problems, 0, 1_000_000),
+                tags=tuple(t.strip().lower() for t in (row.get("tags") or "").split(",") if t.strip()),
+                description=(row.get("description") or "").strip(),
+            )
+    if not products and not problems.items:
+        problems.add(path.name, "в каталоге нет ни одной позиции")
+    return products
+
+
+def _vat(raw: object, where: str, problems: _Problems) -> int:
+    code = _int(raw, where, problems, 1, 12)
+    if code not in VAT_CODES:
+        problems.add(where, f"код ставки НДС {code} не из справочника ЮKassa (1–12)")
+    return code
+
+
+def _ratio(raw: object, where: str, problems: _Problems) -> Decimal:
+    try:
+        value = Decimal(str(raw))
+    except InvalidOperation:
+        problems.add(where, f"нужна доля от 0 до 1, например 0.70, а не «{raw}»")
+        return Decimal(1)
+    return value
+
+
+def build_shop(data: Mapping[str, Any], catalog: dict[str, Product], problems: _Problems) -> Shop:
+    shop_id = str(data.get("id", ""))
+    if not SHOP_ID_RE.match(shop_id):
+        problems.add("shop.yaml, id", f"«{shop_id}»: латиница в нижнем регистре, цифры и дефис, с буквы")
+    policy_raw = data.get("policy") or {}
+    delivery_raw = data.get("delivery") or {}
+    seller_raw = data.get("seller") or {}
+    mcp_raw = data.get("mcp") or {}
+    refund_raw = policy_raw.get("refund") or {}
+    quiet_raw = policy_raw.get("quiet_hours") or {"start": "22:00", "end": "09:00"}
+
+    max_qty = _int(
+        policy_raw.get("max_qty_per_item", 10),
+        "policy.max_qty_per_item",
+        problems,
+        1,
+        PLATFORM.max_qty_per_item,
+    )
+    max_total = _amount(policy_raw.get("max_order_total", "30000.00"), "policy.max_order_total", problems)
+    if max_total > PLATFORM.max_order_total:
+        problems.add("policy.max_order_total", f"больше потолка платформы {PLATFORM.max_order_total}")
+    floor = _ratio(policy_raw.get("price_floor_ratio", "0.70"), "policy.price_floor_ratio", problems)
+    if not PLATFORM.min_price_floor_ratio <= floor <= 1:
+        problems.add("policy.price_floor_ratio", f"доля от {PLATFORM.min_price_floor_ratio} до 1")
+
+    promos: dict[str, Promo] = {}
+    for i, promo in enumerate(policy_raw.get("promos") or []):
+        where = f"policy.promos[{i}]"
+        code = str(promo.get("code", "")).strip().upper()
+        percent = _ratio(promo.get("percent", 0), where, problems)
+        if not code:
+            problems.add(where, "нет кода промокода")
+        if not Decimal(0) < percent <= PLATFORM.max_promo_percent:
+            problems.add(where, f"скидка от 1 до {PLATFORM.max_promo_percent} процентов")
+        if code in promos:
+            problems.add(where, f"промокод {code} уже есть выше")
+        once = promo.get("once", False)
+        if not isinstance(once, bool):
+            problems.add(f"{where}.once", "true или false")
+        promos[code] = Promo(code, percent, once is True)
+
+    reminder = _int(
+        policy_raw.get("reminder_after_minutes", 30),
+        "policy.reminder_after_minutes",
+        problems,
+        PLATFORM.min_reminder_minutes,
+        PLATFORM.max_reminder_minutes,
+    )
+    policy = Policy(
+        max_qty_per_item=max_qty,
+        max_order_total=max_total,
+        price_floor_ratio=floor,
+        promos=promos,
+        refund=RefundPolicy(
+            days=_int(refund_raw.get("days", 14), "policy.refund.days", problems, 0, 365),
+            second_approver_from=_amount(
+                refund_raw.get("second_approver_from", "10000.00"),
+                "policy.refund.second_approver_from",
+                problems,
+            ),
+        ),
+        quiet_start=_time(quiet_raw.get("start"), "policy.quiet_hours.start", problems),
+        quiet_end=_time(quiet_raw.get("end"), "policy.quiet_hours.end", problems),
+        reminder_after_minutes=reminder,
+    )
+    free_from_raw = delivery_raw.get("free_from")
+    delivery = Delivery(
+        title=str(delivery_raw.get("title", "Доставка")),
+        price=_amount(delivery_raw.get("price", "0.00"), "delivery.price", problems, allow_zero=True),
+        free_from=None
+        if free_from_raw in (None, "")
+        else _amount(free_from_raw, "delivery.free_from", problems),
+        vat_code=_vat(delivery_raw.get("vat_code", 1), "delivery.vat_code", problems),
+    )
+    token_env = str(mcp_raw.get("token_env", ""))
+    own_env = token_env_for(shop_id)
+    if not ENV_NAME_RE.match(token_env):
+        problems.add("mcp.token_env", f"имя переменной окружения с токеном магазина: {own_env}")
+    elif SHOP_ID_RE.match(shop_id) and token_env != own_env:
+        problems.add(
+            "mcp.token_env",
+            f"токен этого магазина — только в {own_env}: у интегратора на одной машине много магазинов, "
+            "и чужой shop.yaml не должен брать чужой токен",
+        )
+    url = str(mcp_raw.get("url", DEFAULT_MCP_URL))
+    if (why := mcp_url_problem(url)) is not None:
+        problems.add(
+            "mcp.url",
+            f"сервер MCP ЮKassa: https://mcp.yookassa.ru или тестовый адрес на том же хосте ({why})",
+        )
+    if "token" in mcp_raw:
+        problems.add(
+            "mcp.token", "токен в файле хранить нельзя: только в переменной окружения из mcp.token_env"
+        )
+    gateway = mcp_raw.get("gateway_id")
+    return Shop(
+        id=shop_id,
+        name=str(data.get("name", shop_id)),
+        utc_offset_hours=_int(data.get("utc_offset_hours", 3), "utc_offset_hours", problems, -12, 14),
+        seller=Seller(
+            name=str(seller_raw.get("name", "")),
+            tax_system_code=_int(
+                seller_raw.get("tax_system_code", 1), "seller.tax_system_code", problems, 1, 6
+            ),
+        ),
+        catalog=catalog,
+        delivery=delivery,
+        policy=policy,
+        mcp=McpSettings(
+            url=url, token_env=token_env, gateway_id=None if gateway in (None, "") else str(gateway)
+        ),
+        greeting=str(data.get("greeting", "")),
+        llm=dict(data.get("llm") or {}),
+    )
+
+
+def load_shop(directory: Path) -> Shop:
+    """Загружает магазин из папки с `shop.yaml` и каталогом. Все ошибки — одним исключением."""
+    problems = _Problems()
+    config_path = directory / "shop.yaml"
+    try:
+        data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        raise ShopConfigError([f"{config_path.name}: не читается ({exc.__class__.__name__})"]) from exc
+    if not isinstance(data, dict):
+        raise ShopConfigError([f"{config_path.name}: ожидался словарь настроек"])
+    catalog_path = directory / str(data.get("catalog", "catalog.csv"))
+    if catalog_path.resolve().parent != directory.resolve():
+        raise ShopConfigError(["shop.yaml, catalog: каталог должен лежать в папке магазина"])
+    catalog = load_catalog(catalog_path, problems) if catalog_path.is_file() else {}
+    if not catalog_path.is_file():
+        problems.add("shop.yaml, catalog", f"файл {catalog_path.name} не найден")
+    shop = build_shop(data, catalog, problems)
+    if problems.items:
+        raise ShopConfigError(problems.items)
+    return shop
+
+
+def load_shops(root: Path) -> dict[str, Shop]:
+    shops = {}
+    for directory in sorted(p for p in root.iterdir() if (p / "shop.yaml").is_file()):
+        shop = load_shop(directory)
+        shops[shop.id] = shop
+    return shops

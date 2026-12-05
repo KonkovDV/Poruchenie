@@ -1,0 +1,464 @@
+"""Хаос-прогон: сотни и тысячи покупок и возвратов при сбоях сети и падениях процесса.
+
+    python -m poruchenie chaos [--orders 1000] [--seed 7]
+
+Между клиентом MCP и симулятором сервера ЮKassa стоит транспорт со сбоями. На каждом вызове
+инструмента он с заданной вероятностью не отправляет запрос, отвечает 429 или 502 до выполнения,
+отвечает 500 или теряет ответ после выполнения. Агент ведёт заказы как обычно: платёж через шлюз
+денег, оплата покупателем, наблюдение до «Оплачено», возврат по кнопке владельца — бывает, двойным
+нажатием, бывает, с падением процесса сразу после денежного вызова и подъёмом из журнала. Если поиск
+не разрешил исход, владелец смотрит в кабинет ЮKassa и решает сам.
+
+В конце прогон сверяет свою картину с правдой сервера — состоянием симулятора без задержек списков:
+
+- у заказа не больше одного платежа;
+- каждый платёж и каждый возврат на сервере принадлежит ровно одной операции журнала;
+- ни одна позиция заказа не возвращена дважды, возвраты по платежу не больше платежа;
+- «Оплачено» сказано только при зарегистрированном чеке;
+- открытых операций не осталось, а шлюз, поднятый из журнала, совпадает с живым.
+"""
+
+from __future__ import annotations
+
+import random
+import re
+import secrets
+import sqlite3
+from collections import Counter, defaultdict
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from poruchenie.gateway import OPEN_STATES, GatewayError, Intent, Ledger, Operation, send, settle
+from poruchenie.journal import Journal
+from poruchenie.mandate import new_mandate_id
+from poruchenie.mcp import HttpRefusedError, McpClient, NotSentError, Outcome, UnknownOutcomeError
+from poruchenie.mcp_schema import MONEY_TOOLS
+from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport
+from poruchenie.pricing import CartItem, PricedCart, PricingError, price_cart
+from poruchenie.receipt import Customer, payment_arguments
+from poruchenie.refund import Approval, RefundResult, Selection, refund
+from poruchenie.shop import Shop, load_shop
+from poruchenie.watch import PaymentWatch, run_once
+
+SHOP_DIR = Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers"
+BUYER = Customer(email="buyer@example.com")
+# Возврат подтверждают двое: в прогоне бывают заказы дороже порога второго подтверждающего.
+APPROVAL = Approval(("владелец", "управляющий"))
+SEARCH_EVERY = 5  # с между поисками после потерянного ответа
+ATTEMPTS = 4  # столько раз агент или владелец пробуют снова, если операции точно не было
+WATCH_STEPS = 5000  # предохранитель: наблюдение за одним платежом не бесконечно
+MARKER = re.compile(r"M-[0-9A-F]{10}")
+SECOND_PRESS_REFUSALS = frozenset({"ORDER_BUSY", "ALREADY_REFUNDED", "OVER_REFUND"})
+
+Say = Callable[[str], None]
+
+
+@dataclass(frozen=True)
+class Faults:
+    """Вероятности сбоев на одном вызове инструмента."""
+
+    not_sent: float = 0.02  # запрос не ушёл: операции точно нет
+    throttled: float = 0.03  # 429 до выполнения
+    failed_before: float = 0.03  # 502: сервер вызов не выполнил, но клиент этого не знает
+    failed_after: float = 0.03  # 500: сервер вызов выполнил, ответа по существу нет
+    lost: float = 0.05  # сервер вызов выполнил, ответ потерян в сети
+
+
+@dataclass(frozen=True)
+class Mix:
+    """Как ведут себя люди и процесс: оплата, возвраты, двойные нажатия, падения."""
+
+    pay: float = 0.9  # покупатель оплатил ссылку
+    refund: float = 0.4  # владелец вернул деньги по оплаченному заказу
+    double_press: float = 0.3  # владелец нажал «Вернуть» дважды
+    second_refund: float = 0.3  # потом вернул ещё одну позицию
+    crash: float = 0.08  # процесс упал сразу после денежного вызова
+
+
+class Crash(Exception):  # noqa: N818 — так в прогоне выглядит падение процесса
+    """Процесс упал сразу после денежного вызова: ответ сервера записать не успели."""
+
+
+class CrashAfterMoney:
+    """Вызов, после которого процесс падает: сервер деньги провёл, а агент об этом не узнал."""
+
+    def __init__(self, client: McpClient) -> None:
+        self.client = client
+
+    def call(self, tool: str, arguments: Mapping[str, Any]) -> Outcome:
+        outcome = self.client.call(tool, arguments)
+        if tool in MONEY_TOOLS:
+            raise Crash(tool)
+        return outcome
+
+
+class ChaosTransport:
+    """Сбои живой сети поверх симулятора; что выполнено на самом деле, знает только симулятор."""
+
+    def __init__(self, simulator: McpSimulator, faults: Faults, rng: random.Random) -> None:
+        self.inner = SimulatorTransport(simulator)
+        self.faults = faults
+        self.rng = rng
+        self.counts: Counter[str] = Counter()
+
+    def set_protocol_version(self, version: str) -> None:
+        self.inner.set_protocol_version(version)
+
+    def exchange(self, message: Mapping[str, Any]) -> dict[str, Any] | None:
+        if message.get("method") != "tools/call":
+            return self.inner.exchange(message)
+        self.counts["calls"] += 1
+        faults, roll = self.faults, self.rng.random()
+        if (roll := roll - faults.not_sent) < 0:
+            self.counts["not_sent"] += 1
+            raise NotSentError("network", "соединение не установлено: запрос не ушёл")
+        if (roll := roll - faults.throttled) < 0:
+            self.counts["throttled"] += 1
+            raise HttpRefusedError(429, "HTTP 429 Too Many Requests", retry_after=1.0)
+        if (roll := roll - faults.failed_before) < 0:
+            self.counts["failed_before"] += 1
+            raise UnknownOutcomeError("http", "http_502", "HTTP 502: запрос ушёл, ответа по существу нет")
+        reply = self.inner.exchange(message)
+        if (roll := roll - faults.failed_after) < 0:
+            self.counts["failed_after"] += 1
+            raise UnknownOutcomeError("http", "http_500", "HTTP 500: запрос ушёл, ответа по существу нет")
+        if roll - faults.lost < 0:
+            self.counts["lost"] += 1
+            raise UnknownOutcomeError("network", "connection_lost", "ответ потерян: сервер вызов выполнил")
+        return reply
+
+
+@dataclass
+class ChaosReport:
+    """Что случилось за прогон и что не сошлось с правдой сервера."""
+
+    orders: int
+    seed: int
+    payments: int = 0
+    said_paid: int = 0
+    refunds: int = 0
+    second_press_refused: int = 0
+    restarts: int = 0
+    found_by_search: int = 0
+    owner_decisions: int = 0
+    faults: Counter[str] = field(default_factory=Counter)
+    problems: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+@dataclass
+class _Order:
+    marker: str
+    cart: PricedCart
+    payment_id: str | None = None
+
+
+class _Run:
+    """Один прогон: часы, сервер со сбоями, клиент, журнал на SQLite и шлюз денег."""
+
+    def __init__(self, orders: int, seed: int, faults: Faults, mix: Mix) -> None:
+        self.rng = random.Random(seed)  # noqa: S311 — сбои воспроизводимы по зерну, криптография не нужна
+        self.mix = mix
+        self.clock = FakeClock()
+        self.simulator = McpSimulator(self.clock)
+        self.transport = ChaosTransport(self.simulator, faults, self.rng)
+        self.client = McpClient(self.transport, sleep=self.clock.advance)
+        self.client.connect()
+        self.journal = Journal(sqlite3.connect(":memory:"), secrets.token_bytes(32))
+        self.ledger = Ledger(journal=self.journal, clock=self.clock.now)
+        self.shop: Shop = load_shop(SHOP_DIR)
+        self.skus = sorted(sku for sku, product in self.shop.catalog.items() if product.stock != 0)
+        self.report = ChaosReport(orders, seed)
+
+    # --- заказ ---------------------------------------------------------------------------------
+
+    def order(self) -> None:
+        order = _Order(new_mandate_id(), self._cart())
+        order.payment_id = self._pay(order)
+        if order.payment_id is None or self.rng.random() >= self.mix.pay:
+            return
+        if not self._watch(order):
+            return
+        if self.rng.random() < self.mix.refund:
+            self._refund(order, self._selection(order.cart))
+            if self.rng.random() < self.mix.second_refund:
+                self._refund(order, self._selection(order.cart))
+
+    def _cart(self) -> PricedCart:
+        delivery = self.rng.random() < 0.7  # noqa: PLR2004 — семь заказов из десяти с доставкой
+        try:
+            items = [CartItem(sku, 1) for sku in self.rng.sample(self.skus, k=2)]
+            return price_cart(self.shop, items, delivery=delivery)
+        except PricingError:
+            return price_cart(self.shop, [CartItem(self.rng.choice(self.skus), 1)], delivery=delivery)
+
+    def _selection(self, cart: PricedCart) -> Selection:
+        roll = self.rng.random()
+        if roll < 0.3:  # noqa: PLR2004
+            return Selection.whole(cart)
+        if roll < 0.6 and cart.delivery is not None:  # noqa: PLR2004
+            return Selection(delivery=True)
+        return Selection(frozenset({self.rng.choice(cart.lines).sku}))
+
+    def _caller(self) -> McpClient | CrashAfterMoney:
+        return CrashAfterMoney(self.client) if self.rng.random() < self.mix.crash else self.client
+
+    # --- платёж --------------------------------------------------------------------------------
+
+    def _pay(self, order: _Order) -> str | None:
+        """Платёж через шлюз: отказ — операции точно нет, можно снова; иначе поиск или владелец."""
+        args = payment_arguments(order.marker, order.cart, BUYER, self.shop)
+        for _ in range(ATTEMPTS):
+            operation = self.ledger.begin(
+                order.marker, Intent("payment", order.marker, order.cart.total, self.clock.now())
+            )
+            try:
+                sent = send(self._caller(), self.ledger, operation, args, now=self.clock.now())
+            except Crash:
+                found = self._resolve(self._restart(order.marker))
+            else:
+                if sent.status == "created":
+                    self.report.payments += 1
+                    return sent.object_id
+                if sent.status == "refused":
+                    self.clock.advance(1)
+                    continue
+                found = self._resolve(operation)
+            if found is not None:
+                self.report.payments += 1
+                return found
+        return None
+
+    # --- наблюдение за оплатой -----------------------------------------------------------------
+
+    def _read_payment(self, payment_id: str) -> str | None:
+        outcome = self.client.call("get_payment", {"id": payment_id})
+        result = outcome.result or {}
+        return str(result["status"]) if outcome.ok and "status" in result else None
+
+    def _read_receipt(self, payment_id: str) -> str | None:
+        outcome = self.client.call("get_receipts", {"payment_id": payment_id})
+        if not outcome.ok or outcome.result is None:
+            return None
+        items = outcome.result.get("items") or []
+        statuses = [str(row.get("status")) for row in items if row.get("type") == "payment"]
+        return statuses[0] if statuses else None
+
+    def _watch(self, order: _Order) -> bool:
+        """Покупатель платит, агент сам следит; «Оплачено» сверяется с правдой сервера."""
+        assert order.payment_id is not None  # noqa: S101 — наблюдаем только созданный платёж
+        start = self.clock.now()
+        pay_at = start + timedelta(seconds=self.rng.uniform(5, 90))
+        policy, offset = self.shop.policy, self.shop.utc_offset_hours
+        watch = PaymentWatch(order.payment_id, order.marker, start, policy, offset)
+        paid = False
+        for _ in range(WATCH_STEPS):
+            if not paid and self.clock.now() >= pay_at:
+                self.simulator.pay(order.payment_id)
+                paid = True
+            for message in run_once(watch, self.clock.now(), self._read_payment, self._read_receipt):
+                if message.kind == "paid":
+                    self.report.said_paid += 1
+                    if not self.simulator.receipt_registered(order.payment_id):
+                        self.report.problems.append(f"{order.marker}: «Оплачено» без чека")
+            if watch.done:
+                return watch.stage == "paid"
+            target = watch.next_check(self.clock.now())
+            if not paid:
+                target = min(target, pay_at)
+            self.clock.advance(max((target - self.clock.now()).total_seconds(), 1.0))
+        self.report.problems.append(f"{order.marker}: наблюдение за оплатой не закончилось")
+        return False
+
+    # --- возврат -------------------------------------------------------------------------------
+
+    def _press(self, order: _Order, selection: Selection, *, crash: bool = True) -> RefundResult:
+        """Нажатие «Вернуть»; бывает, процесс падает сразу после денежного вызова."""
+        assert order.payment_id is not None  # noqa: S101 — возврат только по созданному платежу
+        caller = self._caller() if crash else self.client
+        try:
+            return refund(
+                caller,
+                self.ledger,
+                order=order.marker,
+                payment_id=order.payment_id,
+                cart=order.cart,
+                selection=selection,
+                customer=BUYER,
+                shop=self.shop,
+                reason="хаос-прогон",
+                approval=APPROVAL,
+                now=self.clock.now(),
+            )
+        except Crash:
+            operation = self._restart(order.marker)
+            return RefundResult(
+                "searching", operation.intent.amount, "после перезапуска", operation=operation
+            )
+
+    def _refund(self, order: _Order, selection: Selection) -> None:
+        double = self.rng.random() < self.mix.double_press
+        for attempt in range(ATTEMPTS):
+            result = self._press(order, selection)
+            if double and attempt == 0 and result.status in ("searching", "done"):
+                second = self._press(order, selection, crash=False)
+                if second.status == "refused" and second.code in SECOND_PRESS_REFUSALS:
+                    self.report.second_press_refused += 1
+                else:
+                    self.report.problems.append(f"{order.marker}: второе нажатие «Вернуть» — {second.status}")
+            if result.status in ("searching", "owner") and result.operation is not None:
+                if self._resolve(result.operation) is not None:
+                    self.report.refunds += 1
+                    return
+            elif result.status == "done":
+                self.report.refunds += 1
+                return
+            elif result.code in SECOND_PRESS_REFUSALS:
+                return  # позиции уже вернули или возвращать нечего: деньги не двигались
+            self.clock.advance(1)
+
+    # --- неизвестный исход ---------------------------------------------------------------------
+
+    def _restart(self, order: str) -> Operation:
+        """Процесс поднялся заново: шлюз — из журнала, операция на «отправлено» ждёт поиска."""
+        self.report.restarts += 1
+        self.ledger = Ledger.restore(self.journal, self.clock.now)
+        operation = self.ledger.of(order)[-1]
+        if operation.state != "unknown":
+            self.report.problems.append(f"{operation.key}: после перезапуска {operation.state}, а не unknown")
+        return operation
+
+    def _resolve(self, operation: Operation) -> str | None:
+        """Поиск, пока список может отставать; не нашли — владелец решает по кабинету ЮKassa."""
+        while operation.state == "unknown":  # окно задержки списка конечно: дальше решает владелец
+            self.clock.advance(SEARCH_EVERY)
+            settle(self.client, self.ledger, operation, now=self.clock.now())
+        if operation.state == "ok":
+            self.report.found_by_search += 1
+            return operation.object_id
+        return self._owner(operation) if operation.state == "escalated" else None
+
+    def _owner(self, operation: Operation) -> str | None:
+        """Владелец открывает кабинет ЮKassa: это наша операция — или её не было."""
+        self.report.owner_decisions += 1
+        found = self._cabinet(operation)
+        if len(found) > 1:
+            self.report.problems.append(f"{operation.key}: в кабинете несколько операций: {', '.join(found)}")
+        choice = found[0] if found else None
+        self.ledger.decide(operation, choice)
+        return choice
+
+    def _cabinet(self, operation: Operation) -> list[str]:
+        intent = operation.intent
+        claimed = {op.object_id for ops in self.ledger.operations.values() for op in ops if op.object_id}
+        if intent.kind == "payment":
+            rows = self.simulator.truth_payments()
+            return [
+                str(row["id"])
+                for row in rows
+                if intent.marker in str(row.get("description", "")) and row["id"] not in claimed
+            ]
+        return [
+            str(row["id"])
+            for row in self.simulator.truth_refunds()
+            if row["payment_id"] == intent.payment_id
+            and Decimal(str(row["amount"]["value"])) == intent.amount
+            and row["id"] not in claimed
+        ]
+
+    def verify(self) -> None:
+        self.report.problems += reconcile(self.simulator, self.ledger, self.journal, self.clock)
+        self.report.faults = self.transport.counts
+
+
+def reconcile(simulator: McpSimulator, ledger: Ledger, journal: Journal, clock: FakeClock) -> list[str]:
+    """Сверка шлюза с правдой сервера; пустой список — деньги сошлись до копейки и до операции."""
+    problems: list[str] = []
+    payments, refunds = simulator.truth_payments(), simulator.truth_refunds()
+    operations = [op for ops in ledger.operations.values() for op in ops]
+    claimed = Counter(op.object_id for op in operations if op.state == "ok")
+    markers = (MARKER.search(str(row.get("description"))) for row in payments)
+    per_order = Counter(match.group() for match in markers if match)
+    problems += [f"{marker}: платежей на сервере {n}" for marker, n in per_order.items() if n > 1]
+    problems += [
+        f"{row['id']} на сервере: операций в журнале {claimed[row['id']]}"
+        for row in [*payments, *refunds]
+        if claimed[row["id"]] != 1
+    ]
+    positions: dict[str, list[str]] = defaultdict(list)
+    for op in operations:
+        if op.intent.kind == "refund" and op.state == "ok" and op.intent.payment_id:
+            positions[op.intent.payment_id] += op.intent.positions
+    problems += [
+        f"{payment_id}: позиция возвращена дважды: {sorted(taken)}"
+        for payment_id, taken in positions.items()
+        if len(taken) != len(set(taken))
+    ]
+    refunded: dict[str, Decimal] = defaultdict(Decimal)
+    for row in refunds:
+        refunded[str(row["payment_id"])] += Decimal(str(row["amount"]["value"]))
+    problems += [
+        f"{row['id']}: возвратов больше платежа"
+        for row in payments
+        if refunded[str(row["id"])] > Decimal(str(row["amount"]["value"]))
+    ]
+    problems += [f"{op.key}: осталась открытой ({op.state})" for op in operations if op.state in OPEN_STATES]
+    restored = Ledger.restore(journal, clock.now)
+    live = {op.key: (op.state, op.object_id) for op in operations}
+    again = {op.key: (op.state, op.object_id) for ops in restored.operations.values() for op in ops}
+    if live != again:
+        problems.append("шлюз, поднятый из журнала, не совпадает с живым")
+    return problems
+
+
+def run_chaos(orders: int, seed: int, *, faults: Faults | None = None, mix: Mix | None = None) -> ChaosReport:
+    """Проводит `orders` заказов при сбоях и сверяет итог с правдой сервера."""
+    run = _Run(orders, seed, faults or Faults(), mix or Mix())
+    for _ in range(orders):
+        try:
+            run.order()
+        except GatewayError as exc:
+            run.report.problems.append(f"шлюз остановил деньги: {exc}")
+            break
+    run.verify()
+    return run.report
+
+
+def render(report: ChaosReport) -> list[str]:
+    faults = report.faults
+    total = sum(count for kind, count in faults.items() if kind != "calls")
+    lines = [
+        f"Хаос-прогон: {report.orders} заказов, зерно {report.seed}.",
+        f"Вызовов MCP: {faults['calls']}, сбоев: {total} — запрос не ушёл {faults['not_sent']}, "
+        f"429 — {faults['throttled']}, 502 до выполнения — {faults['failed_before']}, "
+        f"500 после выполнения — {faults['failed_after']}, ответ потерян — {faults['lost']}.",
+        f"Платежей: {report.payments}; «Оплачено» после зарегистрированного чека: {report.said_paid}.",
+        f"Возвратов: {report.refunds}; "
+        f"второе нажатие «Вернуть» получило отказ: {report.second_press_refused}.",
+        f"Падений процесса сразу после денежного вызова: {report.restarts}; неясный исход разрешил поиск: "
+        f"{report.found_by_search}; решил владелец по кабинету: {report.owner_decisions}.",
+    ]
+    if report.ok:
+        lines.append(
+            "Сверка с сервером: двойных платежей 0, лишних возвратов 0, позиций, возвращённых дважды, 0, "
+            "«Оплачено» без чека 0, открытых операций 0; шлюз из журнала совпал с живым."
+        )
+    else:
+        lines.append(f"Сверка с сервером: расхождений {len(report.problems)}:")
+        lines += [f"  — {problem}" for problem in report.problems[:20]]
+    return lines
+
+
+def run_chaos_command(say: Say, *, orders: int, seed: int) -> int:
+    """Хаос-прогон из командной строки: 0 — расхождений с сервером нет."""
+    report = run_chaos(orders, seed)
+    for line in render(report):
+        say(line)
+    return 0 if report.ok else 1

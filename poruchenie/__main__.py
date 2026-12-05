@@ -1,0 +1,332 @@
+"""Командная строка «Поручения».
+
+    python -m poruchenie check-shop data/shops/flowers    проверить магазин перед первым покупателем
+    python -m poruchenie demo [--live | --lose-answer]    покупка через MCP ЮKassa, симулятор или магазин
+                              [--journal FILE]           журнал в файле (ключ — в POR_JOURNAL_KEY)
+    python -m poruchenie journal verify FILE [--anchor N:HASH]   проверка журнала и его отпечатка
+    python -m poruchenie owner-report [--live] [--since H]  сводка владельцу: оплаты, чеки, возвраты;
+                                                          --live — тестовый магазин, только чтение списков
+    python -m poruchenie probe [--live] [--write FILE]    проба всех девяти инструментов MCP ЮKassa
+    python -m poruchenie chaos [--orders N] [--seed S]    хаос-прогон: сбои сети и падения процесса
+    python -m poruchenie dialog [--model | --llm FILE] [--html FILE] [--live] [--chat]
+                                                          разговор с агентом: модель, правила, чек;
+                                                          --chat — покупатель пишет сам
+
+Проверка читает каталог и правила, сверяет их с потолками платформы и собирает пробный
+заказ: корзину, чек и аргументы платежа — без обращения к ЮKassa. Токен MCP не выводится,
+только имя переменной окружения и есть ли она.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from poruchenie.money import format_amount
+from poruchenie.pricing import CartItem, PricingError, price_cart
+from poruchenie.receipt import Customer, ReceiptError, payment_arguments, receipt_total
+from poruchenie.shop import PLATFORM, Shop, ShopConfigError, load_shop
+
+DEMO_SHOP = Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers"
+# Демо-магазин и снимок tools/list лежат в data/ репозитория, а не в колесе пакета.
+NEEDS_DATA = frozenset({"demo", "dialog", "chaos", "owner-report", "probe"})
+NO_DATA = (
+    "нет каталога data/ рядом с пакетом: demo, dialog, chaos, owner-report и probe запускаются "
+    "из клона репозитория (pip install -e .). Свой магазин проверяет check-shop ПАПКА."
+)
+MAX_REPORT_HOURS = 24 * 31  # сводка за период до месяца
+TRIAL_MANDATE = "M-0000000000"
+TRIAL_BUYER = Customer(email="buyer@example.com")
+
+
+def _say(text: str) -> None:
+    sys.stdout.write(text + "\n")
+
+
+def _trial_order(shop: Shop) -> list[str]:
+    """Пробный заказ из самой дешёвой позиции в наличии: корзина → чек → аргументы платежа."""
+    in_stock = [p for p in shop.catalog.values() if p.stock is None or p.stock > 0]
+    if not in_stock:
+        return ["пробный заказ: в каталоге нет позиций в наличии"]
+    product = min(in_stock, key=lambda p: (p.price, p.sku))
+    try:
+        cart = price_cart(shop, [CartItem(product.sku, 1)])
+        args = payment_arguments(TRIAL_MANDATE, cart, TRIAL_BUYER, shop)
+    except (PricingError, ReceiptError) as exc:
+        return [f"пробный заказ не собрался: {exc}"]
+    receipt = args["receipt"]
+    items = receipt.get("items") if isinstance(receipt, dict) else None
+    if not isinstance(receipt, dict) or not isinstance(items, list):
+        return ["пробный заказ: чек не собрался"]
+    total = receipt_total(receipt)
+    return [
+        f"пробный заказ: «{product.title}», итог {format_amount(cart.total)} ₽, "
+        f"в чеке {len(items)} поз. на {format_amount(total)} ₽ — сходится",
+    ]
+
+
+def _model_line(shop: Shop) -> str | None:
+    """Строка о модели магазина; None — раздел llm задан с ошибкой (её текст уже напечатан)."""
+    from poruchenie.llm import LlmConfigError, load_llm_config  # noqa: PLC0415 — грузится по команде
+
+    if not shop.llm:
+        return "модель: раздел llm не задан — разговор ведут правила"
+    try:
+        config = load_llm_config(shop.llm)
+    except LlmConfigError as exc:
+        _say(f"{shop.id}: настройку модели нужно исправить")
+        _say(f"  — {exc}")
+        return None
+    provider, budget = config.provider, config.budget
+    key = "задан" if provider.key_env and os.environ.get(provider.key_env) else "не задан"
+    daily = f"{format_amount(config.daily_rub)} ₽" if config.daily_rub else "нет"
+    return (
+        f"модель: {provider.name}, {provider.model}; ключ в переменной {provider.key_env} — {key}; "
+        f"на разговор {budget.tokens} токенов и {format_amount(budget.rub)} ₽, дневной лимит {daily}"
+    )
+
+
+def check_shop(directory: Path) -> int:
+    """Печатает отчёт о магазине; 0 — можно принимать покупателей, 1 — есть что исправить."""
+    try:
+        shop = load_shop(directory)
+    except ShopConfigError as exc:
+        _say(f"{directory}: настройку нужно исправить")
+        for problem in exc.problems:
+            _say(f"  — {problem}")
+        return 1
+    model = _model_line(shop)
+    if model is None:
+        return 1
+    policy = shop.policy
+    token = "задана" if os.environ.get(shop.mcp.token_env) else "не задана"
+    _say(f"«{shop.name}» ({shop.id}): настройка в порядке")
+    _say(f"  каталог: {len(shop.catalog)} поз.; доставка {format_amount(shop.delivery.price)} ₽")
+    _say(
+        f"  потолки: до {policy.max_qty_per_item} шт. позиции (платформа {PLATFORM.max_qty_per_item}), "
+        f"заказ до {format_amount(policy.max_order_total)} ₽ "
+        f"(платформа {format_amount(PLATFORM.max_order_total)} ₽)"
+    )
+    promos = [f"{p.code}{' (один раз на покупателя)' if p.once else ''}" for p in policy.promos.values()]
+    _say(f"  промокоды: {', '.join(sorted(promos)) or 'нет'}")
+    _say(f"  тихие часы: {policy.quiet_start:%H:%M}–{policy.quiet_end:%H:%M}")
+    _say(f"  MCP ЮKassa: {shop.mcp.url}; токен в переменной {shop.mcp.token_env} — {token}")
+    gateway = shop.mcp.gateway_id or "не задан — платежи идут без субаккаунта"
+    _say(f"  субаккаунт (gateway_id): {gateway}")
+    _say(f"  приветствие: «{shop.greeting}»" if shop.greeting else "  приветствие: нет")
+    _say(f"  {model}")
+    for line in _trial_order(shop):
+        _say(f"  {line}")
+    return 0
+
+
+def run_probe_command(directory: Path, *, live: bool, write: Path | None) -> int:
+    """Проба MCP: симулятор без сети или живой сервер MCP ЮKassa; токен — только из окружения."""
+    from poruchenie.mcp import HttpTransport, McpClient  # noqa: PLC0415 — сеть грузится только по команде
+    from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport  # noqa: PLC0415
+    from poruchenie.probe import render_markdown, run_probe  # noqa: PLC0415
+
+    shop = load_shop(directory)
+    if live:
+        if not os.environ.get(shop.mcp.token_env):
+            _say(f"нужен токен MCP в переменной окружения {shop.mcp.token_env}")
+            return 2
+        client = McpClient(HttpTransport(shop.mcp.url, shop.mcp.token_env))
+        report = run_probe(client, shop, server=shop.mcp.url, now=lambda: datetime.now(UTC), wait=time.sleep)
+    else:
+        clock = FakeClock()
+        simulated = McpClient(SimulatorTransport(McpSimulator(clock)), sleep=lambda _: None)
+        server = "симулятор сервера MCP ЮKassa"
+        report = run_probe(simulated, shop, server=server, now=clock.now, wait=clock.advance)
+    text = render_markdown(report, utc_offset_hours=shop.utc_offset_hours)
+    if write is not None:
+        write.parent.mkdir(parents=True, exist_ok=True)
+        write.write_text(text, encoding="utf-8")
+        _say(f"отчёт записан: {write}")
+    else:
+        _say(text.rstrip("\n"))
+    return 0 if report.ok else 1
+
+
+def run_owner_live(directory: Path, *, hours: float) -> int:
+    """Сводка по тестовому магазину за `hours` часов: только чтения, ничего не создаёт и не меняет."""
+    from poruchenie.mcp import HttpTransport, McpClient  # noqa: PLC0415 — сеть грузится только по команде
+    from poruchenie.owner import ReadOnly, build_report, render  # noqa: PLC0415
+
+    shop = load_shop(directory)
+    if not os.environ.get(shop.mcp.token_env):
+        _say(f"нужен токен MCP в переменной окружения {shop.mcp.token_env}")
+        return 2
+    if not 0 < hours <= MAX_REPORT_HOURS:
+        _say(f"--since: от 0 до {MAX_REPORT_HOURS} часов")
+        return 2
+    client = McpClient(HttpTransport(shop.mcp.url, shop.mcp.token_env))
+    pinned = "совпадает со снимком" if client.connect().matches else "отличается от снимка"
+    now = datetime.now(UTC)
+    report = build_report(ReadOnly(client), since=now - timedelta(hours=hours), now=now)
+    _say(f"Сводка «{shop.name}» за {hours:g} ч, касса {shop.mcp.url}; tools/list {pinned}.")
+    for line in render(report):
+        _say(line)
+    return 1 if report.incomplete else 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Точка входа: недоступный сервер MCP — понятное сообщение и код 1, а не трассировка."""
+    from poruchenie.mcp import McpConnectError  # noqa: PLC0415 — клиент MCP грузится только по команде
+
+    try:
+        return _run(argv)
+    except McpConnectError as exc:
+        _say(f"сервер MCP недоступен: {exc}. Подключение — это чтение, его можно просто повторить.")
+        return 1
+
+
+def _demo(*, live: bool, lose_answer: bool, journal_path: Path | None = None) -> int:
+    from poruchenie.demo import run_demo  # noqa: PLC0415 — сценарий грузится только по команде
+    from poruchenie.gateway import GatewayError  # noqa: PLC0415
+    from poruchenie.journal import open_file  # noqa: PLC0415
+
+    if live and lose_answer:
+        _say("потерю ответа показывает симулятор: запустите без --live")
+        return 2
+    if live and not os.environ.get(load_shop(DEMO_SHOP).mcp.token_env):
+        _say(f"нужен токен MCP в переменной окружения {load_shop(DEMO_SHOP).mcp.token_env}")
+        return 2
+    if journal_path is None:
+        return run_demo(_say, live=live, lose_answer=lose_answer)
+    try:
+        journal = open_file(journal_path, os.environ)
+        return run_demo(_say, live=live, lose_answer=lose_answer, journal=journal, journal_path=journal_path)
+    except ValueError as exc:
+        _say(str(exc))
+        return 2
+    except GatewayError as exc:  # журнал сломан: деньги стоят, пока человек не разберётся
+        _say(exc.detail)
+        return 1
+
+
+def verify_journal(path: Path, anchor: str | None) -> int:
+    """Проверка журнала в файле: цепочка, HMAC и — с отпечатком — обрезка хвоста. 0 — цел."""
+    from poruchenie.journal import Head, open_file  # noqa: PLC0415
+
+    if not path.is_file():
+        _say(f"{path}: файла нет")
+        return 2
+    try:
+        head = Head.parse(anchor) if anchor else None
+        journal = open_file(path, os.environ)
+    except ValueError as exc:
+        _say(str(exc))
+        return 2
+    problems = journal.verify(anchor=head)
+    for problem in problems:
+        _say(f"  — {problem}")
+    if problems:
+        _say(f"{path}: журнал повреждён — деньги по нему не двигать, разбирается человек")
+        return 1
+    tail = "; отпечаток совпал" if head else "; без отпечатка обрезку хвоста не увидеть"
+    _say(f"{path}: цепочка и HMAC целы, последняя запись {journal.head()}{tail}")
+    return 0
+
+
+def _run(argv: Sequence[str] | None) -> int:
+    parser = argparse.ArgumentParser(prog="poruchenie", description="ИИ-продавец для магазинов ЮKassa")
+    commands = parser.add_subparsers(dest="command", required=True)
+    check = commands.add_parser("check-shop", help="проверить магазин перед первым покупателем")
+    check.add_argument("directories", nargs="+", type=Path, help="папка магазина с shop.yaml и каталогом")
+    demo = commands.add_parser("demo", help="покупка через MCP ЮKassa на симуляторе сервера")
+    demo.add_argument("--live", action="store_true", help="живая касса ЮKassa; платит человек")
+    demo.add_argument(
+        "--lose-answer",
+        action="store_true",
+        help="симулятор выполнит create_payment и потеряет ответ: платёж найдёт поиск, второго не будет",
+    )
+    demo.add_argument("--journal", type=Path, help="журнал в файле SQLite; ключ — в POR_JOURNAL_KEY")
+    journal = commands.add_parser("journal", help="журнал в файле: проверка цепочки, HMAC и отпечатка")
+    journal_commands = journal.add_subparsers(dest="journal_command", required=True)
+    verify = journal_commands.add_parser("verify", help="проверить журнал; с --anchor — и обрезку хвоста")
+    verify.add_argument("path", type=Path, help="файл журнала")
+    verify.add_argument("--anchor", help="отпечаток «номер:хеш», снятый раньше")
+    owner = commands.add_parser("owner-report", help="сводка владельцу через MCP: оплаты, чеки, возвраты")
+    owner.add_argument(
+        "--live",
+        action="store_true",
+        help="живая касса ЮKassa: только чтение списков, токен в окружении",
+    )
+    owner.add_argument(
+        "--since", type=float, default=24.0, help="за сколько часов с --live (по умолчанию 24)"
+    )
+    owner.add_argument("--shop", type=Path, default=DEMO_SHOP, help="папка магазина для --live")
+    probe = commands.add_parser("probe", help="проба всех девяти инструментов MCP ЮKassa")
+    probe.add_argument("--live", action="store_true", help="живой сервер MCP ЮKassa вместо симулятора")
+    probe.add_argument("--write", type=Path, help="записать отчёт в markdown, например docs/MCP_FACTS.md")
+    probe.add_argument("--shop", type=Path, default=DEMO_SHOP, help="папка магазина")
+    chaos = commands.add_parser("chaos", help="хаос-прогон: заказы и возвраты при сбоях сети и падениях")
+    chaos.add_argument("--orders", type=int, default=500, help="сколько заказов провести (по умолчанию 500)")
+    chaos.add_argument("--seed", type=int, default=7, help="зерно случайных сбоев: прогон воспроизводим")
+    dialog = commands.add_parser("dialog", help="разговор с агентом от реплики до чека: модель, правила, код")
+    dialog.add_argument(
+        "--model", action="store_true", help="модель из раздела llm в shop.yaml вместо сценария"
+    )
+    dialog.add_argument(
+        "--llm", type=Path, help="раздел llm из отдельного файла, например docs/llm/openrouter.yaml"
+    )
+    dialog.add_argument("--html", type=Path, help="страница-протокол разговора: чат и что сделал код")
+    dialog.add_argument("--live", action="store_true", help="касса — живая ЮKassa (токен MCP в окружении)")
+    dialog.add_argument(
+        "--chat",
+        action="store_true",
+        help="покупатель — вы: реплики с клавиатуры; без --llm отвечают правила",
+    )
+    args = parser.parse_args(argv)
+    if args.command in NEEDS_DATA and not DEMO_SHOP.is_dir():
+        _say(NO_DATA)
+        return 2
+    handlers: dict[str, Callable[[], int]] = {
+        "probe": lambda: run_probe_command(args.shop, live=args.live, write=args.write),
+        "demo": lambda: _demo(live=args.live, lose_answer=args.lose_answer, journal_path=args.journal),
+        "journal": lambda: verify_journal(args.path, args.anchor),
+        "chaos": lambda: _chaos(orders=max(args.orders, 1), seed=args.seed),
+        "dialog": lambda: _dialog(
+            real_model=args.model, llm_file=args.llm, html=args.html, live=args.live, chat=args.chat
+        ),
+        "owner-report": lambda: run_owner_live(args.shop, hours=args.since) if args.live else _owner_day(),
+    }
+    handler = handlers.get(args.command)
+    return handler() if handler is not None else max(check_shop(d) for d in args.directories)
+
+
+def _chaos(*, orders: int, seed: int) -> int:
+    from poruchenie.chaos import run_chaos_command  # noqa: PLC0415 — сценарий грузится только по команде
+
+    return run_chaos_command(_say, orders=orders, seed=seed)
+
+
+def _ask(prompt: str) -> str | None:
+    """Строка покупателя с клавиатуры; конец ввода (Ctrl+D) — None."""
+    try:
+        return input(prompt)
+    except EOFError:
+        return None
+
+
+def _dialog(*, real_model: bool, llm_file: Path | None, html: Path | None, live: bool, chat: bool) -> int:
+    from poruchenie.demo_dialog import run_dialog_command  # noqa: PLC0415 — сценарий грузится по команде
+
+    ask = _ask if chat else None
+    return run_dialog_command(_say, real_model=real_model, llm_file=llm_file, html=html, live=live, ask=ask)
+
+
+def _owner_day() -> int:
+    from poruchenie.demo import run_owner_day  # noqa: PLC0415 — сценарий грузится только по команде
+
+    return run_owner_day(_say)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

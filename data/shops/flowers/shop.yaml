@@ -1,0 +1,49 @@
+# Демо-магазин цветов. Токен MCP — только в переменной окружения из mcp.token_env.
+id: flowers
+name: "Цветы на Садовой"
+utc_offset_hours: 3
+catalog: catalog.csv
+greeting: "Здравствуйте! Я бот-продавец «Цветов на Садовой». Подберу букет и пришлю ссылку на оплату."
+
+seller:
+  name: "ИП Садовая А. В."
+  tax_system_code: 2        # УСН «доходы»
+
+delivery:
+  title: "Доставка по городу в выбранный интервал"
+  price: "350.00"
+  free_from: "5000.00"
+  vat_code: 1
+
+policy:
+  max_qty_per_item: 10
+  max_order_total: "30000.00"
+  price_floor_ratio: "0.70"
+  promos:
+    - code: ПЕРВЫЙ10
+      percent: 10
+      once: true               # на первый оплаченный заказ покупателя: второй раз скидки нет
+  refund:
+    days: 1                  # живые цветы: претензия в день доставки
+    second_approver_from: "10000.00"
+  quiet_hours:
+    start: "22:00"
+    end: "09:00"
+  reminder_after_minutes: 30
+
+llm:
+  provider: cloudru            # cloud.ru Foundation Models, OpenAI-совместимый API
+  key_env: POR_LLM_KEY_CLOUDRU # ключ — только в переменной окружения
+  price_per_1m:                # рубли за миллион токенов по тарифу провайдера
+    input: "50.00"
+    output: "150.00"
+  budget:
+    tokens: 30000
+    rub: "5.00"
+    on_exhausted: rules        # бюджет разговора кончился — разговор ведут правила
+  daily_rub: "300.00"          # дневной лимит магазина на модель
+
+mcp:
+  url: https://mcp.yookassa.ru
+  token_env: POR_MCP_TOKEN_FLOWERS
+  gateway_id: null

@@ -1,0 +1,79 @@
+"""Каноническая форма JSON для подписи поручений: подмножество RFC 8785 (JCS).
+
+Одни и те же данные всегда дают одни и те же байты: ключи отсортированы по кодовым единицам
+UTF-16, пробелов нет, строки экранированы как в JSON.stringify. Чем это уже полного RFC 8785:
+числа с плавающей точкой запрещены (суммы в поручении — строки "1234.50", каноническая форма
+чисел не нужна), целые — только в безопасном диапазоне, а одиночный суррогат в строке —
+ошибка с понятным текстом: I-JSON (RFC 7493), на котором стоит JCS, такие строки запрещает.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+
+JsonValue = None | bool | int | str | Sequence["JsonValue"] | Mapping[str, "JsonValue"]
+
+
+SURROGATES = range(0xD800, 0xE000)
+
+
+def _whole(value: str) -> str:
+    if any(ord(char) in SURROGATES for char in value):
+        raise ValueError("одиночный суррогат в строке: I-JSON (RFC 7493) такие строки запрещает")
+    return value
+
+
+def repair(text: str) -> str:
+    """Одиночные суррогаты — в U+FFFD: такие строки даёт json.loads на «\\ud83d» без пары.
+
+    Сообщение покупателя и ответ модели чинятся на входе в разговор: иначе подпись, журнал и
+    запрос к модели упали бы на строке, которую нельзя записать в UTF-8.
+    """
+    return "".join("\ufffd" if ord(char) in SURROGATES else char for char in text)
+
+
+def _utf16_key(key: str) -> bytes:
+    return _whole(key).encode("utf-16-be")
+
+
+def _text(value: str) -> str:
+    return json.dumps(_whole(value), ensure_ascii=False)
+
+
+def _encode(value: object, out: list[str]) -> None:
+    if value is None or isinstance(value, bool):
+        out.append(json.dumps(value))
+    elif isinstance(value, int):
+        if abs(value) > 2**53 - 1:
+            raise ValueError("целое вне безопасного диапазона JSON (I-JSON, RFC 7493)")
+        out.append(str(value))
+    elif isinstance(value, str):
+        out.append(_text(value))
+    elif isinstance(value, Mapping):
+        if not all(isinstance(k, str) for k in value):
+            raise TypeError("ключи объекта JSON должны быть строками")
+        out.append("{")
+        for i, (key, item) in enumerate(sorted(value.items(), key=lambda kv: _utf16_key(kv[0]))):
+            if i:
+                out.append(",")
+            out.append(_text(key))
+            out.append(":")
+            _encode(item, out)
+        out.append("}")
+    elif isinstance(value, list | tuple):
+        out.append("[")
+        for i, item in enumerate(value):
+            if i:
+                out.append(",")
+            _encode(item, out)
+        out.append("]")
+    else:
+        raise TypeError(f"в каноническом JSON нет типа {type(value).__name__}: суммы передаются строками")
+
+
+def canonical_json(value: JsonValue) -> bytes:
+    """Канонические байты значения (UTF-8)."""
+    out: list[str] = []
+    _encode(value, out)
+    return "".join(out).encode("utf-8")

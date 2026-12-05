@@ -1,0 +1,459 @@
+"""Наблюдение за оплатой после выдачи ссылки: «Оплачено» — только после чека.
+
+У сервера MCP ЮKassa нет `return_url`, поэтому об оплате узнаём только опросом `get_payment`:
+каждые 3 с первые две минуты, каждые 15 с до десятой минуты, дальше раз в минуту. Пришедшие
+деньги — ещё не конец: чек прихода ЮKassa регистрирует через 20–25 с после оплаты, а список
+`get_receipts` отстаёт ещё на 3–5 с. Поэтому покупатель получает два сообщения: «оплата получена,
+чек оформляется» и «Оплачено» — второе только после чека в статусе `succeeded`.
+
+Отказ банка платёж не отменяет: платёж остаётся `pending`, и по той же ссылке можно заплатить
+другой картой — об этом одно напоминание вне тихих часов магазина. Неоплаченный платёж сервер
+отменяет примерно через 62 минуты, поэтому через час покупателю предлагаем новую ссылку, а для неё
+нужно заново подтвердить поручение. «Не оплачено» говорим только по свежему чтению статуса.
+
+`Watchlist` ведёт все открытые платежи магазина одним циклом: агент сам опрашивает каждый
+платёж в свой срок и сам пишет покупателю и владельцу.
+
+Модуль без сети и без часов: статусы и время приходят параметрами.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone
+from typing import Literal
+
+from poruchenie.shop import PLATFORM, Policy
+
+Stage = Literal["link_issued", "waiting", "money_received", "paid", "canceled", "expired", "indeterminate"]
+Recipient = Literal["buyer", "owner"]
+Schedule = tuple[tuple[timedelta, timedelta], ...]  # фазы опроса: с какого момента и с каким шагом
+
+# Опрос get_payment от выдачи ссылки: узлы через 3 с до второй минуты, через 15 с до десятой,
+# дальше раз в минуту.
+PAYMENT_POLLS: Schedule = (
+    (timedelta(0), timedelta(seconds=3)),
+    (timedelta(minutes=2), timedelta(seconds=15)),
+    (timedelta(minutes=10), timedelta(minutes=1)),
+)
+# Опрос get_receipts от поступления денег: с 20-й секунды через 5 с, после пятой минуты раз в минуту.
+RECEIPT_POLLS: Schedule = (
+    (timedelta(seconds=20), timedelta(seconds=5)),
+    (timedelta(minutes=5), timedelta(minutes=1)),
+)
+RECEIPT_LATE = timedelta(minutes=5)  # чека всё нет — тревога владельцу
+RECEIPT_GIVE_UP = timedelta(minutes=30)  # чека так и нет — опрос прекращаем, разбирает владелец
+LINK_LIFETIME = timedelta(minutes=60)  # сервер отменяет неоплаченный платёж на 62–63-й минуте
+CANCEL_WAIT = timedelta(minutes=70)  # к этому сроку ЮKassa должна была отменить неоплаченный платёж
+REMINDER_DEADLINE = timedelta(minutes=PLATFORM.max_reminder_minutes)  # позже — уже новая ссылка
+FRESH_READ = timedelta(minutes=2)  # «не оплачено» — только по статусу не старше двух минут
+MINUTE = timedelta(minutes=1)
+
+KNOWN_PAYMENT_STATUSES = frozenset({"pending", "waiting_for_capture", "succeeded", "canceled"})
+MONEY_STATUSES = frozenset({"waiting_for_capture", "succeeded"})
+UNPAID_STAGES: frozenset[Stage] = frozenset({"link_issued", "waiting"})
+STATUS_WORD = re.compile(r"[a-z_]{1,32}")  # незнакомый статус показываем владельцу, если он похож на слово
+
+MONEY_RECEIVED_TEXT = "Оплата получена, ЮKassa оформляет чек — пришлю его здесь же."
+PAID_TEXT = "Оплачено. Чек ЮKassa отправила на почту или телефон, указанные в заказе."
+REMINDER_TEXT = (
+    "Напоминаю об оплате: ссылка по-прежнему действует. "
+    "Если банк отклонил карту, по той же ссылке можно заплатить другой картой."
+)
+NEW_LINK_TEXT = (
+    "Если заказ ещё нужен, пришлю новую ссылку на ту же корзину — для неё нужно заново подтвердить поручение."
+)
+EXPIRED_TEXT = "Срок ссылки на оплату истёк. " + NEW_LINK_TEXT
+CANCELED_TEXT = "ЮKassa отменила платёж, деньги не списаны. " + NEW_LINK_TEXT
+
+
+@dataclass(frozen=True)
+class Message:
+    """Сообщение покупателю или владельцу магазина; `kind` — машинный вид сообщения."""
+
+    to: Recipient
+    kind: str
+    text: str
+
+
+class WatchError(ValueError):
+    """Наблюдение не может выполнить запрос; `code` — машинный код, `detail` — объяснение."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        self.code = code
+        self.detail = detail
+        super().__init__(f"{code}: {detail}")
+
+
+def _utc(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        raise WatchError("NAIVE_TIME", "момент без часового пояса нельзя сравнить со сроками платежа")
+    return moment.astimezone(UTC)
+
+
+def next_poll(schedule: Schedule, elapsed: timedelta) -> timedelta:
+    """Следующий узел сетки опроса строго после `elapsed`; до начала сетки — её первый узел.
+
+    Узлы считаются от начала отсчёта, а не от прошлого чтения: опоздавший опрос не сдвигает сетку.
+    """
+    start, step = schedule[0]
+    if elapsed < start:
+        return start
+    for phase_start, phase_step in schedule:
+        if phase_start <= elapsed:
+            start, step = phase_start, phase_step
+    return start + ((elapsed - start) // step + 1) * step
+
+
+class PaymentWatch:
+    """Наблюдение за одним платежом: от выдачи ссылки до чека, отмены или истечения срока.
+
+    Этапы: link_issued — ссылка выдана; waiting — платёж ждёт покупателя; money_received —
+    деньги пришли, ждём чек; paid — чек зарегистрирован; canceled — платёж отменила ЮKassa;
+    expired — прошёл час, покупателю предложена новая ссылка; indeterminate — исход не узнать,
+    разбирает владелец. После истечения срока старый платёж опрашиваем, пока ЮKassa его
+    не отменит: деньги могут прийти и в последние минуты жизни ссылки.
+
+    `observe_payment` и `observe_receipt` принимают прочитанный статус, `tick` — ход часов;
+    все три возвращают сообщения к отправке. Повтор того же статуса ничего не шлёт.
+    """
+
+    def __init__(
+        self, payment_id: str, mandate_id: str, started: datetime, policy: Policy, utc_offset_hours: int
+    ) -> None:
+        if not payment_id or not mandate_id:
+            raise WatchError("EMPTY_ID", "нужны идентификатор платежа и код поручения")
+        self._payment_id = payment_id
+        self._mandate_id = mandate_id
+        self._started = _utc(started)
+        self._policy = policy
+        self._zone = timezone(timedelta(hours=utc_offset_hours))
+        self._stage: Stage = "link_issued"
+        self._done = False
+        self._next_payment_read: datetime | None = self._started + next_poll(PAYMENT_POLLS, timedelta(0))
+        self._next_receipt_read: datetime | None = None
+        self._last_pending: datetime | None = None
+        self._money_at: datetime | None = None
+        self._reminder_at = self._reminder_slot(
+            self._started + timedelta(minutes=policy.reminder_after_minutes)
+        )
+        self._expire_at: datetime | None = self._started + LINK_LIFETIME
+        self._late_alerted = False
+        self._unknown_alerted = False
+
+    @property
+    def payment_id(self) -> str:
+        return self._payment_id
+
+    @property
+    def mandate_id(self) -> str:
+        return self._mandate_id
+
+    @property
+    def stage(self) -> Stage:
+        return self._stage
+
+    @property
+    def done(self) -> bool:
+        """Наблюдение закончено: читать и ждать больше нечего."""
+        return self._done
+
+    @property
+    def next_payment_read(self) -> datetime | None:
+        """Когда читать `get_payment`; None — платёж больше не опрашиваем."""
+        return self._next_payment_read
+
+    @property
+    def next_receipt_read(self) -> datetime | None:
+        """Когда читать `get_receipts`; None — чек не ждём."""
+        return self._next_receipt_read
+
+    def next_check(self, now: datetime) -> datetime:
+        """Когда проверить снова: ближайшее чтение или срок, но не раньше `now`."""
+        moment = _utc(now)
+        if self._done:
+            raise WatchError("FINISHED", "наблюдение закончено, проверять больше нечего")
+        due = [
+            m for m in (self._next_payment_read, self._next_receipt_read, *self._deadlines()) if m is not None
+        ]
+        return max(min(due), moment)
+
+    def observe_payment(self, status: str | None, now: datetime) -> list[Message]:
+        """Статус из `get_payment`; None — прочитать не удалось, ждём следующего опроса."""
+        moment = _utc(now)
+        if self._stage == "money_received":
+            return self._payment_after_money(status)
+        if self._done:
+            return []
+        self._next_payment_read = self._started + next_poll(PAYMENT_POLLS, moment - self._started)
+        return [] if status is None else self._on_payment(status, moment)
+
+    def observe_receipt(self, status: str | None, now: datetime) -> list[Message]:
+        """Статус чека прихода из `get_receipts(payment_id)`; None — чека в списке пока нет."""
+        moment = _utc(now)
+        if self._stage != "money_received" or self._money_at is None:
+            return []
+        self._next_receipt_read = self._money_at + next_poll(RECEIPT_POLLS, moment - self._money_at)
+        if status is None or status == "pending":
+            return []
+        if status == "succeeded":
+            self._stage = "paid"
+            self._finish()
+            return [Message("buyer", "paid", PAID_TEXT)]
+        if status == "canceled":
+            return self._give_up(
+                "ЮKassa не зарегистрировала чек: статус чека canceled. "
+                "Деньги получены, покупатель ждёт чек — проверьте чек в кабинете ЮKassa."
+            )
+        return self._unknown_status(status, "чека")
+
+    def tick(self, now: datetime) -> list[Message]:
+        """Ход часов: напоминание, истечение ссылки, тревоги о чеке и конец наблюдения."""
+        moment = _utc(now)
+        if self._done:
+            return []
+        if self._stage == "money_received":
+            return self._receipt_deadlines(moment)
+        messages: list[Message] = []
+        if self._stage in UNPAID_STAGES:
+            messages += self._maybe_remind(moment) + self._maybe_expire(moment)
+        if moment >= self._started + CANCEL_WAIT:
+            messages += self._give_up(self._unresolved_text())
+        return messages
+
+    # Реакции на статусы
+
+    def _on_payment(self, status: str, moment: datetime) -> list[Message]:
+        self._last_pending = moment if status == "pending" else None
+        if status == "pending":
+            if self._stage == "link_issued":
+                self._stage = "waiting"
+            return []
+        if status in MONEY_STATUSES:
+            return self._money_received(moment)
+        if status == "canceled":
+            return self._canceled()
+        return self._unknown_status(status, "платежа")
+
+    def _money_received(self, moment: datetime) -> list[Message]:
+        after_offer = self._stage == "expired"
+        self._stage = "money_received"
+        self._money_at = moment
+        self._next_payment_read = None
+        self._next_receipt_read = moment + next_poll(RECEIPT_POLLS, timedelta(0))
+        self._reminder_at = self._expire_at = None
+        messages = [Message("buyer", "money_received", MONEY_RECEIVED_TEXT)]
+        if after_offer:
+            messages.append(
+                self._owner(
+                    "paid_after_expiry",
+                    "деньги пришли по старой ссылке уже после того, как покупателю предложили новую. "
+                    "Если покупатель оплатит и новую ссылку, одну оплату нужно вернуть.",
+                )
+            )
+        return messages
+
+    def _canceled(self) -> list[Message]:
+        if self._stage == "expired":
+            self._finish()  # ЮKassa подтвердила отмену, новую ссылку покупателю уже предложили
+            return []
+        self._stage = "canceled"
+        self._finish()
+        return [Message("buyer", "offer_new_link", CANCELED_TEXT)]
+
+    def _payment_after_money(self, status: str | None) -> list[Message]:
+        """После денег платёж не опрашиваем; отмена здесь — противоречие, его разбирает владелец."""
+        if status == "canceled":
+            return self._give_up(
+                "ЮKassa отменила платёж уже после поступления денег. "
+                "Наблюдение остановлено: проверьте платёж в кабинете ЮKassa и напишите покупателю."
+            )
+        if status is None or status in KNOWN_PAYMENT_STATUSES:
+            return []
+        return self._unknown_status(status, "платежа")
+
+    def _unknown_status(self, status: str, subject: str) -> list[Message]:
+        if self._unknown_alerted:
+            return []
+        self._unknown_alerted = True
+        shown = f"«{status}»" if STATUS_WORD.fullmatch(status) else "без понятного названия"
+        return [
+            self._owner(
+                "unknown_status",
+                f"ЮKassa вернула незнакомый статус {subject} {shown}. "
+                "Наблюдение продолжается, покупателю об этом не пишем.",
+            )
+        ]
+
+    # Сроки
+
+    def _deadlines(self) -> list[datetime | None]:
+        if self._stage in UNPAID_STAGES:
+            return [self._reminder_at, self._expire_at, self._started + CANCEL_WAIT]
+        if self._stage == "expired":
+            return [self._started + CANCEL_WAIT]
+        if self._stage == "money_received" and self._money_at is not None:
+            late = None if self._late_alerted else self._money_at + RECEIPT_LATE
+            return [late, self._money_at + RECEIPT_GIVE_UP]
+        return []
+
+    def _known_unpaid(self, moment: datetime) -> bool:
+        """Платёж не оплачен по свежему чтению: без него «не оплачено» покупателю не пишем."""
+        return self._last_pending is not None and moment - self._last_pending <= FRESH_READ
+
+    def _maybe_remind(self, moment: datetime) -> list[Message]:
+        if self._reminder_at is None or moment < self._reminder_at:
+            return []
+        slot = self._reminder_slot(moment)
+        if slot is None or slot > moment:
+            self._reminder_at = slot  # тихие часы — ждём их конца; к концу ссылка истечёт — молчим
+            return []
+        if not self._known_unpaid(moment):
+            self._reminder_at = self._next_payment_read  # ждём свежего статуса
+            return []
+        self._reminder_at = None
+        return [Message("buyer", "reminder", REMINDER_TEXT)]
+
+    def _maybe_expire(self, moment: datetime) -> list[Message]:
+        if self._expire_at is None or moment < self._expire_at:
+            return []
+        if not self._known_unpaid(moment):
+            self._expire_at = self._next_payment_read  # ждём свежего статуса
+            return []
+        self._stage = "expired"
+        self._reminder_at = self._expire_at = None
+        return [Message("buyer", "offer_new_link", EXPIRED_TEXT)]
+
+    def _receipt_deadlines(self, moment: datetime) -> list[Message]:
+        if self._money_at is None:
+            return []
+        messages: list[Message] = []
+        if not self._late_alerted and moment >= self._money_at + RECEIPT_LATE:
+            self._late_alerted = True
+            paid_local = self._money_at.astimezone(self._zone)
+            messages.append(
+                self._owner(
+                    "receipt_late",
+                    f"деньги поступили в {paid_local:%H:%M}, а чек ЮKassa через "
+                    f"{RECEIPT_LATE // MINUTE} мин всё ещё не зарегистрирован. Покупателю сказано "
+                    "только, что оплата получена и чек оформляется. Проверьте чек в кабинете ЮKassa.",
+                )
+            )
+        if moment >= self._money_at + RECEIPT_GIVE_UP:
+            messages += self._give_up(
+                f"чек ЮKassa не зарегистрирован за {RECEIPT_GIVE_UP // MINUTE} мин после оплаты, "
+                "наблюдение остановлено. Деньги получены, покупатель ждёт чек — проверьте чек "
+                "в кабинете ЮKassa."
+            )
+        return messages
+
+    def _unresolved_text(self) -> str:
+        minutes = CANCEL_WAIT // MINUTE
+        if self._stage == "expired":
+            return (
+                f"через {minutes} мин после выдачи ссылки ЮKassa так и не подтвердила отмену "
+                "неоплаченного платежа — старая ссылка может ещё работать. Наблюдение остановлено: "
+                "если покупатель оплатит и её, и новую ссылку, одну оплату нужно вернуть."
+            )
+        return (
+            f"за {minutes} мин после выдачи ссылки не удалось узнать, оплачен ли платёж. "
+            "Наблюдение остановлено, новую ссылку покупателю не предлагали — проверьте платёж "
+            "в кабинете ЮKassa."
+        )
+
+    def _reminder_slot(self, due: datetime) -> datetime | None:
+        """Ближайший момент не раньше `due` вне тихих часов; None — это уже позже 55-й минуты."""
+        slot = self._quiet_end_after(due) if self._quiet(due) else due
+        return slot if slot - self._started <= REMINDER_DEADLINE else None
+
+    def _quiet(self, moment: datetime) -> bool:
+        return self._policy.in_quiet_hours(moment.astimezone(self._zone).time())
+
+    def _quiet_end_after(self, moment: datetime) -> datetime:
+        local = moment.astimezone(self._zone)
+        end = datetime.combine(local.date(), self._policy.quiet_end, tzinfo=self._zone)
+        if end <= local:
+            end += timedelta(days=1)
+        return end.astimezone(UTC)
+
+    # Служебное
+
+    def _owner(self, kind: str, text: str) -> Message:
+        return Message("owner", kind, f"Платёж {self._payment_id} (поручение {self._mandate_id}): {text}")
+
+    def _give_up(self, text: str) -> list[Message]:
+        self._stage = "indeterminate"
+        self._finish()
+        return [self._owner("indeterminate", text)]
+
+    def _finish(self) -> None:
+        self._done = True
+        self._next_payment_read = self._next_receipt_read = None
+        self._reminder_at = self._expire_at = None
+
+
+def run_once(
+    watch: PaymentWatch,
+    now: datetime,
+    read_payment: Callable[[str], str | None],
+    read_receipt: Callable[[str], str | None],
+) -> list[Message]:
+    """Делает чтения, которым подошёл срок, затем ход часов; возвращает сообщения к отправке.
+
+    `read_payment` возвращает статус из `get_payment`, `read_receipt` — статус чека прихода
+    из `get_receipts(payment_id)`; None — прочитать не удалось или чека пока нет. Чтение идёт
+    раньше часов: если деньги пришли в последний момент, напоминание и новая ссылка не уйдут.
+    """
+    moment = _utc(now)
+    messages: list[Message] = []
+    due = watch.next_payment_read
+    if due is not None and due <= moment:
+        messages += watch.observe_payment(read_payment(watch.payment_id), moment)
+    due = watch.next_receipt_read
+    if due is not None and due <= moment:
+        messages += watch.observe_receipt(read_receipt(watch.payment_id), moment)
+    return messages + watch.tick(moment)
+
+
+class Watchlist:
+    """Все открытые платежи магазина под одним циклом: агент следит за ними сам, без сотрудника.
+
+    Каждый платёж ведёт свой `PaymentWatch`; законченное наблюдение уходит из списка. `due` говорит,
+    когда снова проверить хотя бы один платёж, `run` делает все проверки, которым подошёл срок.
+    """
+
+    def __init__(self) -> None:
+        self._watches: dict[str, PaymentWatch] = {}
+
+    def add(self, watch: PaymentWatch) -> None:
+        if watch.payment_id in self._watches:
+            raise WatchError("ALREADY_WATCHED", f"платёж {watch.payment_id} уже под наблюдением")
+        self._watches[watch.payment_id] = watch
+
+    @property
+    def open(self) -> tuple[PaymentWatch, ...]:
+        """Платежи, за которыми ещё следим."""
+        return tuple(self._watches.values())
+
+    def due(self, now: datetime) -> datetime | None:
+        """Ближайшая проверка, но не раньше `now`; None — следить не за чем."""
+        moments = [watch.next_check(now) for watch in self._watches.values()]
+        return min(moments) if moments else None
+
+    def run(
+        self,
+        now: datetime,
+        read_payment: Callable[[str], str | None],
+        read_receipt: Callable[[str], str | None],
+    ) -> list[tuple[PaymentWatch, Message]]:
+        """Проверки, которым подошёл срок, по всем платежам; сообщения — вместе с наблюдением."""
+        moment = _utc(now)
+        sent: list[tuple[PaymentWatch, Message]] = []
+        for watch in list(self._watches.values()):
+            if watch.next_check(moment) <= moment:
+                sent += [(watch, message) for message in run_once(watch, moment, read_payment, read_receipt)]
+            if watch.done:
+                del self._watches[watch.payment_id]
+        return sent

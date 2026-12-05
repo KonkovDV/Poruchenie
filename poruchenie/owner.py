@@ -1,0 +1,234 @@
+"""Сводка владельцу по данным ЮKassa: что требует действия, без ручной сверки в кабинете.
+
+Агент сам читает платежи, чеки и возвраты через MCP (`get_payments`, `get_receipts`,
+`get_refunds`) по всем страницам и показывает владельцу итог дня и то, где нужен человек:
+оплачено, а чек не зарегистрирован; ссылка не оплачена и скоро истечёт; ссылка истекла —
+покупателю можно предложить новую; возврат ещё в работе. Если список прочитан не целиком,
+сводка так и говорит, а не делает вид, что всё сошлось.
+
+Расход модели сводка берёт из журнала разговоров (`dialog.turn`): сколько стоила модель
+за день и сколько это на один оплаченный заказ.
+
+Сводка только читает: `ReadOnly` пропускает к серверу три списка и останавливает любой другой
+инструмент до отправки. Поэтому `owner-report --live` можно ставить в расписание (cron).
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
+from typing import Any
+
+from poruchenie.journal import Journal
+from poruchenie.mcp import Caller, Outcome, fetch_all
+from poruchenie.money import KOPECK, ZERO, format_amount
+
+RECEIPT_GRACE = timedelta(minutes=10)  # чек регистрируется за 20–25 с; через 10 минут это уже сбой
+LINK_WARN = timedelta(minutes=45)  # неоплаченную ссылку сервер отменяет примерно через 62 минуты
+LIST_TOOLS = ("get_payments", "get_receipts", "get_refunds")
+# Платёж агента начинается с кода поручения (`mandate.new_mandate_id`). Списки отдают весь магазин: там и
+# платежи из кабинета, пробы и других программ — их покупателей агент не знает и ссылку им не предложит.
+AGENT_PAYMENT = re.compile(r"Поручение M-[0-9A-F]{10}\b")
+
+Row = Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class OwnerReport:
+    since: datetime
+    now: datetime
+    paid: tuple[Row, ...]
+    paid_total: Decimal
+    without_receipt: tuple[Row, ...]
+    links_expiring: tuple[Row, ...]
+    links_expired: tuple[Row, ...]
+    refunds_open: tuple[Row, ...]
+    refunded_total: Decimal
+    incomplete: tuple[str, ...]
+    unreadable: tuple[str, ...] = ()  # записи списков без суммы или времени: в сверку не входят
+
+
+class ReadOnly:
+    """Обёртка вызовов для сводки: только `get_payments`, `get_receipts`, `get_refunds`."""
+
+    def __init__(self, caller: Caller) -> None:
+        self.caller = caller
+
+    def call(self, tool: str, arguments: Mapping[str, Any]) -> Outcome:
+        if tool not in LIST_TOOLS:
+            raise PermissionError(f"сводка только читает списки, {tool} ей не разрешён")
+        return self.caller.call(tool, arguments)
+
+
+@dataclass(frozen=True)
+class ModelCost:
+    """Расход модели за период по журналу разговоров."""
+
+    rub: Decimal
+    answers: int  # ответов модели
+    dialogs: int
+
+
+ALARMS = {
+    "payment.link_rejected": "касса вернула ссылку, которую агент не отправил покупателю",
+}
+
+
+def alarms(journal: Journal, *, since: datetime) -> list[str]:
+    """Тревоги из журнала разговоров с `since`: что агент остановил и о чём должен узнать владелец."""
+    found = []
+    for entry in journal.entries():
+        if entry.kind in ALARMS and datetime.fromisoformat(entry.at) >= since:
+            payload = entry.payload
+            found.append(f"{ALARMS[entry.kind]}: платёж {payload.get('payment_id')} — {payload.get('why')}")
+    return found
+
+
+def model_cost(journal: Journal, *, since: datetime) -> ModelCost:
+    """Рубли модели с `since`: сумма по ходам разговоров, ответы модели и число разговоров."""
+    rub, answers, dialogs = ZERO, 0, set()
+    for entry in journal.entries():
+        if entry.kind != "dialog.turn" or datetime.fromisoformat(entry.at) < since:
+            continue
+        dialogs.add(entry.ref)
+        answers += entry.payload.get("by") == "model"
+        rub += Decimal(str(entry.payload.get("rub", "0")))
+    return ModelCost(rub, answers, len(dialogs))
+
+
+def _kopecks(rub: Decimal) -> str:
+    return format_amount(rub.quantize(KOPECK, rounding=ROUND_CEILING))
+
+
+def _at(row: Row) -> datetime | None:
+    """Время создания; без часового пояса или испорченное — None, а не падение сводки."""
+    try:
+        moment = datetime.fromisoformat(str(row.get("created_at", "")).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def _amount(row: Row) -> Decimal | None:
+    """Сумма записи; испорченная — None."""
+    amount = row.get("amount")
+    try:
+        value = Decimal(str(amount.get("value"))) if isinstance(amount, Mapping) else None
+    except InvalidOperation:
+        return None
+    return value if value is not None and value.is_finite() else None
+
+
+def _readable(row: Row) -> bool:
+    return _at(row) is not None and _amount(row) is not None
+
+
+def _sum(rows: tuple[Row, ...] | list[Row]) -> Decimal:
+    return sum((_amount(row) or ZERO for row in rows), start=ZERO)
+
+
+def _age(row: Row, now: datetime) -> timedelta:
+    moment = _at(row)
+    return now - moment if moment is not None else timedelta(0)
+
+
+def build_report(caller: Caller, *, since: datetime, now: datetime) -> OwnerReport:
+    """Читает три списка с `created_at_gte = since` и раскладывает записи по действиям владельца."""
+    window = {"created_at_gte": since.isoformat(timespec="seconds").replace("+00:00", "Z")}
+    listings = {tool: fetch_all(caller, tool, window) for tool in LIST_TOOLS}
+    broken = [
+        f"{tool} {row.get('id')}"
+        for tool in ("get_payments", "get_refunds")
+        for row in listings[tool].items
+        if not _readable(row)
+    ]
+    payments = [p for p in listings["get_payments"].items if _readable(p)]
+    receipted = {
+        str(r.get("payment_id"))
+        for r in listings["get_receipts"].items
+        if r.get("status") == "succeeded" and not r.get("refund_id")
+    }
+    paid = tuple(p for p in payments if p.get("status") in {"succeeded", "waiting_for_capture"})
+    pending = [p for p in payments if p.get("status") == "pending"]
+    refunds = [r for r in listings["get_refunds"].items if _readable(r)]
+    return OwnerReport(
+        since=since,
+        now=now,
+        paid=paid,
+        paid_total=_sum(paid),
+        without_receipt=tuple(
+            p for p in paid if str(p.get("id")) not in receipted and _age(p, now) > RECEIPT_GRACE
+        ),
+        links_expiring=tuple(p for p in pending if _age(p, now) > LINK_WARN),
+        links_expired=tuple(p for p in payments if p.get("status") == "canceled"),
+        refunds_open=tuple(r for r in refunds if r.get("status") == "pending"),
+        refunded_total=_sum([r for r in refunds if r.get("status") == "succeeded"]),
+        incomplete=tuple(tool for tool, listing in listings.items() if not listing.complete),
+        unreadable=tuple(broken),
+    )
+
+
+def _no_receipt(p: Row) -> str:
+    return f"чек не зарегистрирован: платёж {p.get('id')} на {format_amount(_sum([p]))} ₽ — проверьте кассу"
+
+
+def by_agent(p: Row) -> bool:
+    """Платёж создал агент: описание начинается с кода поручения."""
+    return AGENT_PAYMENT.match(str(p.get("description") or "")) is not None
+
+
+def _expiring(p: Row, now: datetime) -> str:
+    minutes = int(_age(p, now).total_seconds() // 60)
+    description = p.get("description") or ""
+    if not by_agent(p):
+        return f"ссылка не оплачена {minutes} мин: «{description}» — платёж не агента, напомнит магазин"
+    return f"ссылка не оплачена {minutes} мин: «{description}» — агент сам напомнит и предложит новую"
+
+
+def _expired(p: Row) -> str:
+    description = p.get("description") or ""
+    if not by_agent(p):
+        return f"ссылка истекла без оплаты: «{description}» — платёж не агента, новую ссылку он не предложит"
+    return f"ссылка истекла без оплаты: «{description}» — агент предложит новую после подтверждения"
+
+
+def render(report: OwnerReport, model: ModelCost | None = None, warnings: Sequence[str] = ()) -> list[str]:
+    """Сводка словами владельца: сначала итог и расход модели, потом то, где нужно действие."""
+    lines = [
+        f"Оплачено заказов: {len(report.paid)} на {format_amount(report.paid_total)} ₽; "
+        f"возвращено {format_amount(report.refunded_total)} ₽.",
+    ]
+    mine = [p for p in report.paid if by_agent(p)]
+    others = [p for p in report.paid if not by_agent(p)]
+    if others:  # списки отдают весь магазин: оборот агента не смешивается с чужим
+        lines.append(
+            f"Из них не по поручениям агента: {len(others)} на {format_amount(_sum(others))} ₽ — "
+            "платежи из кабинета, проб и других программ."
+        )
+    if model is not None:
+        paid = len(mine)
+        per_order = (
+            f"{_kopecks(model.rub / paid)} ₽ на оплаченный заказ" if paid else "оплаченных заказов нет"
+        )
+        lines.append(
+            f"Модель стоила {_kopecks(model.rub)} ₽ — {per_order} "
+            f"(разговоров: {model.dialogs}, ответов модели: {model.answers})."
+        )
+    actions = [
+        *warnings,
+        *(_no_receipt(p) for p in report.without_receipt),
+        *(_expiring(p, report.now) for p in report.links_expiring),
+        *(_expired(p) for p in report.links_expired),
+        *(f"возврат {r.get('id')} на {format_amount(_sum([r]))} ₽ ещё в работе" for r in report.refunds_open),
+        *(f"список {tool} прочитан не целиком — сверка неполная" for tool in report.incomplete),
+        *(
+            f"запись {row} без суммы или времени — в сверку не вошла, проверьте кабинет"
+            for row in report.unreadable
+        ),
+    ]
+    lines.append("Нужно внимание:" if actions else "Действий не требуется: оплаты, чеки и возвраты сходятся.")
+    lines += [f"  — {line}" for line in actions]
+    return lines

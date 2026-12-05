@@ -1,0 +1,173 @@
+from datetime import time
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from poruchenie.shop import (
+    DEFAULT_MCP_URL,
+    PLATFORM,
+    ShopConfigError,
+    load_shop,
+    load_shops,
+    mcp_url_problem,
+    token_env_for,
+)
+
+SHOPS = Path(__file__).resolve().parents[1] / "data" / "shops"
+
+
+def write_shop(tmp_path: Path, yaml_text: str, csv_text: str) -> Path:
+    (tmp_path / "shop.yaml").write_text(yaml_text, encoding="utf-8")
+    (tmp_path / "catalog.csv").write_text(csv_text, encoding="utf-8")
+    return tmp_path
+
+
+GOOD_YAML = """
+id: test-shop
+name: Тест
+seller: {name: ИП Тест, tax_system_code: 2}
+delivery: {price: "300.00", free_from: "3000.00", vat_code: 1}
+policy:
+  promos: [{code: test5, percent: 5}]
+mcp: {token_env: POR_MCP_TOKEN_TEST_SHOP}
+"""
+GOOD_CSV = "sku,title,price,kind,vat_code,stock,tags,description\nitem-1,Товар,100.00,commodity,1,5,a,b\n"
+
+
+def test_demo_shops_load() -> None:
+    shops = load_shops(SHOPS)
+    assert set(shops) == {"flowers", "bakery"}
+    flowers = shops["flowers"]
+    peony = flowers.product("peony-7")
+    assert peony is not None
+    assert peony.price == Decimal("2990.00")
+    assert flowers.product("card-text") is not None
+    assert flowers.catalog["card-text"].stock is None
+    assert flowers.policy.promos["ПЕРВЫЙ10"].percent == Decimal(10)
+    assert flowers.policy.promos["ПЕРВЫЙ10"].once  # «на первый заказ» — один раз на покупателя
+    assert flowers.mcp.url == "https://mcp.yookassa.ru"
+
+
+def test_good_minimal_shop_and_defaults(tmp_path: Path) -> None:
+    shop = load_shop(write_shop(tmp_path, GOOD_YAML, GOOD_CSV))
+    assert shop.policy.promos["TEST5"].percent == Decimal(5)
+    assert shop.policy.reminder_after_minutes == 30
+    assert shop.policy.in_quiet_hours(time(23, 30))
+    assert shop.policy.in_quiet_hours(time(8, 59))
+    assert not shop.policy.in_quiet_hours(time(9, 0))
+
+
+def test_promo_once_is_a_yes_or_no(tmp_path: Path) -> None:
+    assert not load_shop(write_shop(tmp_path, GOOD_YAML, GOOD_CSV)).policy.promos["TEST5"].once
+    vague = GOOD_YAML.replace("percent: 5}", 'percent: 5, once: "да"}')
+    with pytest.raises(ShopConfigError) as err:
+        load_shop(write_shop(tmp_path, vague, GOOD_CSV))
+    assert "policy.promos[0].once" in " | ".join(err.value.problems)
+
+
+def test_all_problems_are_reported_at_once(tmp_path: Path) -> None:
+    bad_csv = (
+        "sku,title,price,kind,vat_code,stock,tags,description\n"
+        "Bad SKU,Товар,100,commodity,1,,,\n"
+        "ok-1,Товар,12,5,commodity,1,,,\n"
+        "ok-2,,100.00,gift,99,,,\n"
+        "ok-2,Дубль,100.00,commodity,1,,,\n"
+    )
+    with pytest.raises(ShopConfigError) as err:
+        load_shop(write_shop(tmp_path, GOOD_YAML, bad_csv))
+    text = " | ".join(err.value.problems)
+    assert "строка 2: артикул «Bad SKU»" in text
+    assert "строка 3" in text
+    assert "строка 4: вид «gift»" in text
+    assert "нет названия" in text
+    assert "код ставки" in text or "нужно число от 1 до 12" in text
+    assert "строка 5: артикул «ok-2» уже есть выше" in text
+
+
+def test_policy_can_only_tighten_platform_limits(tmp_path: Path) -> None:
+    loose = GOOD_YAML.replace(
+        "policy:\n",
+        f'policy:\n  max_qty_per_item: {PLATFORM.max_qty_per_item + 1}\n  max_order_total: "500000.00"\n'
+        '  price_floor_ratio: "0.10"\n  reminder_after_minutes: 70\n',
+    )
+    with pytest.raises(ShopConfigError) as err:
+        load_shop(write_shop(tmp_path, loose, GOOD_CSV))
+    text = " | ".join(err.value.problems)
+    for field in ("max_qty_per_item", "max_order_total", "price_floor_ratio", "reminder_after_minutes"):
+        assert field in text
+
+
+def test_token_must_not_live_in_config(tmp_path: Path) -> None:
+    leaky = GOOD_YAML.replace(
+        "mcp: {token_env: POR_MCP_TOKEN_TEST_SHOP}", "mcp: {token_env: POR_MCP_TOKEN_TEST_SHOP, token: abc}"
+    )
+    with pytest.raises(ShopConfigError, match="токен в файле хранить нельзя"):
+        load_shop(write_shop(tmp_path, leaky, GOOD_CSV))
+
+
+def test_only_yookassa_mcp_hosts(tmp_path: Path) -> None:
+    evil = GOOD_YAML.replace(
+        "mcp: {token_env: POR_MCP_TOKEN_TEST_SHOP}",
+        "mcp: {token_env: POR_MCP_TOKEN_TEST_SHOP, url: 'https://evil.example/mcp'}",
+    )
+    with pytest.raises(ShopConfigError, match=r"mcp\.url"):
+        load_shop(write_shop(tmp_path, evil, GOOD_CSV))
+
+
+def test_catalog_outside_shop_folder_is_refused(tmp_path: Path) -> None:
+    shop_dir = tmp_path / "shop"
+    shop_dir.mkdir()
+    (tmp_path / "other.csv").write_text(GOOD_CSV, encoding="utf-8")
+    (shop_dir / "shop.yaml").write_text(GOOD_YAML + "catalog: ../other.csv\n", encoding="utf-8")
+    with pytest.raises(ShopConfigError, match="в папке магазина"):
+        load_shop(shop_dir)
+
+
+def test_missing_columns_are_named(tmp_path: Path) -> None:
+    with pytest.raises(ShopConfigError, match="нет столбцов price"):
+        load_shop(write_shop(tmp_path, GOOD_YAML, "sku,title\nitem,Товар\n"))
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://mcp.yookassa.ru.evil.example/mcp",
+        "https://mcp.yookassa.ru@evil.example/mcp",
+        "https://mcp.yookassa.ru:8443@evil.example/x",
+        "https://mcp.yookassa.ru:8443/mcp",
+        "http://mcp.yookassa.ru/mcp",
+        "https://mcp.yookassa.ru/mcp?redirect=https://evil.example",
+        "https://mcp.yookassa.ru/a/b",
+        "https://mcp.yookassa.ru/../evil",
+        "https://mcp.yookassa.ru/%2e%2e",
+        "https://evil.example/mcp.yookassa.ru",
+    ],
+)
+def test_mcp_url_is_checked_by_parsed_host_not_prefix(tmp_path: Path, url: str) -> None:
+    evil = GOOD_YAML.replace(
+        "mcp: {token_env: POR_MCP_TOKEN_TEST_SHOP}",
+        f"mcp: {{token_env: POR_MCP_TOKEN_TEST_SHOP, url: '{url}'}}",
+    )
+    with pytest.raises(ShopConfigError, match=r"mcp\.url"):
+        load_shop(write_shop(tmp_path, evil, GOOD_CSV))
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://mcp.yookassa.ru",
+        "https://mcp.yookassa.ru/",
+        "https://mcp.yookassa.ru/test-shop",
+        DEFAULT_MCP_URL,
+    ],
+)
+def test_official_mcp_urls_pass(url: str) -> None:
+    assert mcp_url_problem(url) is None
+
+
+def test_token_env_is_bound_to_the_shop(tmp_path: Path) -> None:
+    foreign = GOOD_YAML.replace("POR_MCP_TOKEN_TEST_SHOP", "POR_MCP_TOKEN_FLOWERS")
+    with pytest.raises(ShopConfigError, match="POR_MCP_TOKEN_TEST_SHOP"):
+        load_shop(write_shop(tmp_path, foreign, GOOD_CSV))
+    assert token_env_for("test-shop") == "POR_MCP_TOKEN_TEST_SHOP"

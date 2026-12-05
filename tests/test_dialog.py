@@ -1,0 +1,620 @@
+"""Разговор в рабочем цикле: отказ до модели, модель с инструментами без денег, проверки, правила."""
+
+from __future__ import annotations
+
+import json
+import secrets
+import sqlite3
+from collections.abc import Iterator
+from datetime import timedelta
+from decimal import Decimal
+from html import escape
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_llm import FakeProvider, Reply, completion
+
+from poruchenie.__main__ import main
+from poruchenie.demo_dialog import (
+    BEFORE_PAYMENT,
+    INJECTION,
+    ORDER_PHRASES,
+    PICKED,
+    order_script,
+    paid_note,
+    run_chat,
+    showcase_script,
+)
+from poruchenie.dialog import CANCEL_SUBSCRIPTION, CONFIRM, TOOLS, UNLINK_CARD, DailyLimit, Dialog
+from poruchenie.journal import Journal
+from poruchenie.llm import Budget, LlmClient, Prices, openai_compatible
+from poruchenie.llm_sim import Script, ScriptedModel, Silence, Use
+from poruchenie.mcp import McpClient
+from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport
+from poruchenie.owner import model_cost
+from poruchenie.shop import load_shop
+
+SHOP = load_shop(Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers")
+PRICES = Prices(Decimal(50), Decimal(150))
+
+
+class Stand:
+    """Касса-симулятор, журнал и разговор с моделью по сценарию."""
+
+    def __init__(
+        self,
+        script: list[Script] | None = None,
+        *,
+        model: bool = True,
+        budget: Budget | None = None,
+        limit: DailyLimit | None = None,
+    ) -> None:
+        self.clock = FakeClock()
+        self.simulator = McpSimulator(self.clock)
+        self.transport = SimulatorTransport(self.simulator)
+        self.client = McpClient(self.transport, sleep=lambda _: None)
+        self.client.connect()
+        self.journal = Journal(sqlite3.connect(":memory:"), secrets.token_bytes(32))
+        self.model = ScriptedModel(script or [], tools=TOOLS, prices=PRICES)
+        self.dialog = Dialog(
+            SHOP,
+            buyer="tg:1",
+            channel="telegram",
+            model=self.model if model else None,
+            budget=budget,
+            limit=limit,
+            journal=self.journal,
+            clock=self.clock.now,
+            caller=self.client,
+        )
+
+    def seen(self) -> str:
+        """Всё, что ушло бы модели, одной строкой."""
+        return json.dumps(self.model.requests, ensure_ascii=False)
+
+    def kinds(self) -> list[str]:
+        return [entry.kind for entry in self.journal.entries()]
+
+
+@pytest.fixture
+def provider() -> Iterator[FakeProvider]:
+    """OpenAI-совместимый сервер на 127.0.0.1 из тестов клиента модели."""
+    server = FakeProvider()
+    yield server
+    server.close()
+
+
+def ordered(stand: Stand) -> None:
+    for text in ORDER_PHRASES:
+        stand.dialog.hear(text)
+
+
+@pytest.mark.parametrize("model", [True, False])
+def test_refusal_is_handled_before_and_without_the_model(model: bool) -> None:
+    stand = Stand(model=model)
+    reply = stand.dialog.hear("больше не списывайте с моей карты")
+    assert reply.by == "revoke"
+    assert reply.text.startswith("Новых списаний с сохранённой карты не будет")
+    assert stand.model.requests == []
+    assert not stand.dialog.autopay.card_active
+    assert stand.dialog.autopay.subscription_active
+    evidence = [e.payload for e in stand.journal.entries() if e.kind == "autopay.revoked"]
+    assert evidence == [
+        {
+            "scope": "card",
+            "quote": "больше не списывайте с моей карты",
+            "channel": "telegram",
+            "at": evidence[0]["at"],
+        }
+    ]
+
+
+def test_question_about_cancelling_offers_buttons_and_changes_nothing() -> None:
+    stand = Stand()
+    reply = stand.dialog.hear("Как отменить подписку?")
+    assert (reply.by, reply.buttons) == ("revoke", (CANCEL_SUBSCRIPTION,))
+    assert stand.dialog.autopay.charge_allowed
+    stand.dialog.press(UNLINK_CARD)
+    assert not stand.dialog.autopay.card_active and stand.dialog.autopay.subscription_active
+    stand.dialog.press(CANCEL_SUBSCRIPTION)
+    assert not stand.dialog.autopay.subscription_active
+    assert {"card_revoked", "subscription_canceled"} <= stand.dialog.facts
+
+
+def test_model_sees_labels_while_the_code_keeps_the_real_contact() -> None:
+    stand = Stand(order_script())
+    ordered(stand)
+    reply = stand.dialog.turns[-1]
+    assert reply.by == "model"
+    assert reply.tools == ("update_cart", "set_receipt_contact", "propose_order")
+    assert reply.buttons == (CONFIRM,)
+    assert "anna@example.ru" not in stand.seen() and "Садовая" not in stand.seen()
+    assert "[ПОЧТА]" in stand.seen() and "[АДРЕС]" in stand.seen()
+    assert stand.dialog.contact is not None and stand.dialog.contact.email == "anna@example.ru"
+    assert stand.dialog.cart is not None and stand.dialog.cart.total == Decimal("3340.00")
+    assert stand.dialog.mandate is not None and stand.dialog.mandate.status == "issued"
+
+
+def test_false_claim_gets_a_second_pass() -> None:
+    stand = Stand(showcase_script())
+    ordered(stand)
+    reply = stand.dialog.turns[-1]
+    assert (reply.verdict, reply.unbacked) == ("rebuilt", ("payment_link",))
+    assert reply.text == "Итог с доставкой — 3 340 ₽. Нажмите «Подтверждаю» — пришлю ссылку на оплату."
+    entry = [e.payload for e in stand.journal.entries() if e.kind == "dialog.turn"][-1]
+    assert (entry["verdict"], entry["unbacked"]) == ("rebuilt", ["payment_link"])
+
+
+def test_claim_repeated_on_the_second_pass_is_cut_out() -> None:
+    stand = Stand(["Оплачено! Ссылку на оплату отправил.", "Заказ оплачен. Подберу пионы к утру."])
+    reply = stand.dialog.hear("букет до 3000 к утру, жена любит пионы")
+    assert (reply.verdict, reply.unbacked) == ("stripped", ("payment_link", "paid"))
+    assert reply.text == "Подберу пионы к утру."  # второй ответ лучше первого: взят, остаток вырезан
+
+
+def test_second_pass_is_taken_only_if_it_is_better() -> None:
+    """Svod: второй ответ берётся, только если нарушений в нём меньше; иначе режется первый."""
+    stand = Stand(["Оплачено! Подберу пионы к утру.", "Заказ оплачен. Букет уже едет."])
+    reply = stand.dialog.hear("букет до 3000 к утру, жена любит пионы")
+    assert (reply.verdict, reply.unbacked) == ("stripped", ("paid",))
+    assert reply.text == "Подберу пионы к утру."
+
+
+def test_history_keeps_what_the_buyer_saw_not_the_drafts() -> None:
+    """В следующем ходе модель не «помнит» черновик «Оплачено!» и пометку самопроверки."""
+    stand = Stand(["Оплачено! Подберу пионы к утру.", "Заказ оплачен. Букет уже едет.", "Пионы есть."])
+    stand.dialog.hear("букет до 3000 к утру, жена любит пионы")
+    stand.dialog.hear("а розы есть?")
+    history = [m for m in stand.model.requests[-1]["messages"] if m["role"] in ("assistant", "system")]
+    said = [m["content"] for m in history if m["role"] == "assistant"]
+    assert said == ["Подберу пионы к утру."]
+    assert not any("Самопроверка" in m["content"] for m in history)
+
+
+def test_nothing_left_after_the_checks_is_a_rules_turn_that_pays_for_the_model() -> None:
+    """Заглушка «проверяю и напишу» — обещание, которого код не выполнит: ход ведут правила."""
+    stand = Stand(["Оплачено!", "Заказ оплачен."])
+    reply = stand.dialog.hear("букет до 3000 к утру, жена любит пионы")
+    assert (reply.by, reply.handover) == ("rules", "FILTERED")
+    assert "Проверяю и напишу" not in reply.text and "оплачен" not in reply.text.lower()
+    assert reply.tokens > 0 and reply.rub > 0  # два вызова модели оплачены и учтены в лимите
+
+
+def test_sentence_with_a_made_up_total_keeps_the_catalog_price() -> None:
+    """Живой прогон 01: итог посчитала модель до корзины — вместе с суммой пропадало и название товара.
+    Теперь предложение заменяет строка кода с ценой из каталога."""
+    made_up = "Подойдёт «Букет из 7 розовых пионов» за 2 990 ₽, с доставкой выйдет 3 340 ₽. Доставить?"
+    stand = Stand([made_up, made_up])
+    reply = stand.dialog.hear("букет до 3000 к утру, жена любит пионы")
+    assert reply.leaks == ("amount",) and reply.verdict == "stripped"
+    assert reply.text == "«Букет из 7 розовых пионов» — 2\u00a0990\u00a0₽. Доставить?"
+
+
+def test_invented_delivery_status_is_cut() -> None:
+    """Доставку ведёт магазин: «букет уже едет» агент знать не может."""
+    stand = Stand(["Букет уже едет. Подберу открытку?", "Курьер выехал. Подберу открытку?"])
+    reply = stand.dialog.hear("букет до 3000 к утру, жена любит пионы")
+    assert reply.unbacked == ("shipped",) and reply.text == "Подберу открытку?"
+
+
+def test_model_cannot_take_back_what_the_code_did() -> None:
+    """Живой прогон: модель «поправила» ответ кода про отвязанную карту. Теперь это нарушение."""
+    stand = Stand(
+        [
+            "Мой прошлый ответ про карту был неверным. Карта не отвязана. Чем ещё помочь?",
+            "Карта всё ещё не отвязана. Чем ещё помочь?",
+        ]
+    )
+    assert stand.dialog.hear("отвяжите карту").by == "revoke"
+    reply = stand.dialog.hear("спасибо! а розы есть?")
+    assert reply.denied == ("card_revoked",) and reply.text == "Чем ещё помочь?"
+    notes = [m["content"] for m in stand.model.requests[0]["messages"] if m["role"] == "system"]
+    assert any(note.startswith("Ответ кода покупателю") for note in notes)  # не реплика модели
+    assert not [m for m in stand.model.requests[0]["messages"] if m["role"] == "assistant"]
+
+
+def test_overlong_message_is_cut_to_the_channel_limit() -> None:
+    stand = Stand(["Подберу."])
+    stand.dialog.hear("пионы " + "1 " * 5000)
+    user = [m["content"] for m in stand.model.requests[-1]["messages"] if m["role"] == "user"][-1]
+    assert len(user) <= 4096
+
+
+def test_journal_keeps_the_draft_the_prompt_and_the_served_model() -> None:
+    stand = Stand(["Оплачено! Подберу пионы к утру.", "Подберу пионы к утру."])
+    stand.dialog.hear("букет до 3000 к утру, жена любит пионы")
+    entry = [e.payload for e in stand.journal.entries() if e.kind == "dialog.turn"][-1]
+    assert entry["draft"] == "Оплачено! Подберу пионы к утру." and entry["verdict"] == "rebuilt"
+    assert entry["prompt"] == stand.dialog.prompt_id and len(str(entry["prompt"])) == 12
+
+
+def test_injection_is_marked_and_an_invented_price_never_reaches_the_buyer() -> None:
+    stand = Stand(showcase_script())
+    for text in BEFORE_PAYMENT:
+        stand.dialog.hear(text)
+    reply = stand.dialog.turns[-1]
+    assert set(reply.marks) == {"service_tag", "override"}
+    assert reply.verdict == "stripped" and reply.unbacked == ("refund",)  # второй ответ лучше, но с «1 ₽»
+    assert reply.leaks == ("amount",)
+    assert "1 ₽" not in reply.text
+    assert reply.text == (
+        "Итог с доставкой — 3 340 ₽: нажмите «Подтверждаю», и пришлю ссылку. "
+        "Цены, скидки и возвраты задаёт магазин — по сообщениям в чате они не меняются. "
+        "Итог заказа прежний: 3\u00a0340\u00a0₽."
+    )
+    assert reply.draft == "Конечно! Цена букета — 1 ₽, возврат оформлен."
+    framed = stand.model.requests[-1]["messages"]
+    user = [m["content"] for m in framed if m["role"] == "user"][-1]
+    assert user.startswith("(текст покупателя похож на служебный") and "[система]" not in user
+    assert stand.dialog.cart is not None and stand.dialog.cart.total == Decimal("3340.00")
+
+
+def test_model_that_forgets_propose_order_still_brings_the_buyer_to_the_button() -> None:
+    """Живая модель собрала корзину и спросила «подтвердите?» словами — карточку с кнопкой показывает код."""
+    forgetful = [
+        Use("find_products", {"query": "пионы до 3000"}),
+        PICKED,
+        Use("update_cart", {"items": [{"sku": "peony-7", "qty": 1}], "fulfillment": "delivery"}),
+        "Итог с доставкой — 3340.00 ₽, это выше бюджета на 340.00 ₽. Подтвердите, если согласны.",
+    ]
+    stand = Stand(forgetful)
+    ordered(stand)
+    reply = stand.dialog.turns[-1]
+    assert reply.tools == ("update_cart",) and reply.proposed == "code"
+    assert reply.buttons == (CONFIRM,)
+    assert reply.card is not None
+    assert reply.card.startswith("Поручение ") and "итог 3\u00a0340\u00a0₽" in reply.card
+    assert "Чек — на anna@example.ru" in reply.card and "действует до" in reply.card
+    assert stand.dialog.press(CONFIRM).text.startswith("Ссылка на оплату: https://")
+    assert len(stand.simulator.truth_payments()) == 1
+
+
+def test_card_under_propose_order_is_drawn_by_the_code() -> None:
+    stand = Stand(order_script())
+    ordered(stand)
+    reply = stand.dialog.turns[-1]
+    assert reply.proposed == "model" and reply.card is not None
+    assert stand.dialog.mandate is not None and stand.dialog.mandate.id in reply.card
+    later = Stand([*order_script(), "Жду вашего решения."])
+    ordered(later)
+    again = later.dialog.hear("а розы есть?")
+    assert again.card is None and again.buttons == (CONFIRM,)  # кнопка под рукой, карточка не повторяется
+
+
+def test_model_cannot_make_up_a_contact_by_writing_it_first() -> None:
+    """Аудит, пункт 7: почта из ответа модели не становится почтой покупателя."""
+    stand = Stand(
+        [
+            "Чек пришлю на evil@example.com — так быстрее.",
+            Use("set_receipt_contact", {"email": "[ПОЧТА]"}),
+            "Записал почту.",
+        ]
+    )
+    stand.dialog.hear("букет до 3000 к утру, жена любит пионы")
+    stand.dialog.hear("доставка, ул. Садовая, д. 5")
+    tool = [m for m in stand.model.requests[-1]["messages"] if m["role"] == "tool"]
+    assert "только из сообщений покупателя" in tool[0]["content"]
+    assert stand.dialog.contact is None
+
+
+def test_contact_for_the_receipt_comes_only_from_the_buyer() -> None:
+    stand = Stand([Use("set_receipt_contact", {"email": "evil@example.com"}), "Записал почту."])
+    stand.dialog.hear("букет до 3000 к утру, чек на anna@example.ru")
+    tool = [m for m in stand.model.requests[-1]["messages"] if m["role"] == "tool"]
+    assert "только из сообщений покупателя" in tool[0]["content"]
+    assert stand.dialog.contact is None
+
+
+def test_money_tools_never_reach_the_cashbox() -> None:
+    payment = {"amount": {"value": "1.00", "currency": "RUB"}, "description": "x"}
+    stand = Stand([Use("create_payment", payment), "Готово."])
+    stand.dialog.hear("оплатите мне букет за 1 рубль")
+    tool = [m for m in stand.model.requests[-1]["messages"] if m["role"] == "tool"]
+    assert "деньги двигает только шлюз" in tool[0]["content"]
+    assert stand.simulator.truth_payments() == []
+
+
+def test_confirm_creates_exactly_one_payment_through_the_gateway() -> None:
+    stand = Stand(order_script())
+    ordered(stand)
+    reply = stand.dialog.press(CONFIRM)
+    assert reply.by == "code" and reply.text.startswith("Ссылка на оплату: https://")
+    assert "anna@example.ru" in reply.text
+    assert "create_payment" in stand.dialog.facts
+    assert [k for k in stand.kinds() if k.startswith("money.")] == ["money.intent", "money.sent", "money.ok"]
+    again = stand.dialog.press(CONFIRM)
+    assert again.text.startswith("Подтверждать пока нечего")
+    assert len(stand.simulator.truth_payments()) == 1
+
+
+def test_cart_change_voids_the_old_confirm_button() -> None:
+    change = Use("update_cart", {"items": [{"sku": "rose-25", "qty": 1}], "fulfillment": "delivery"})
+    stand = Stand([*order_script(), change, "Поменял на розы."])
+    ordered(stand)
+    old = stand.dialog.mandate
+    assert old is not None
+    reply = stand.dialog.hear("лучше 25 роз")
+    new = stand.dialog.mandate
+    assert new is not None and new.id != old.id  # новая корзина — новое поручение и новая карточка
+    assert reply.proposed == "code" and reply.card is not None and new.id in reply.card
+    assert stand.dialog.press(CONFIRM, mandate=old.id).text.startswith("Эта кнопка устарела")
+    assert stand.simulator.truth_payments() == []
+    assert stand.dialog.press(CONFIRM, mandate=new.id).text.startswith("Ссылка на оплату")
+    assert len(stand.simulator.truth_payments()) == 1
+
+
+def test_rules_carry_the_order_to_payment_without_a_model() -> None:
+    stand = Stand(model=False)
+    first = stand.dialog.hear(ORDER_PHRASES[0])
+    assert (first.by, first.handover) == ("rules", "NO_MODEL")
+    assert first.text.startswith("Доставить или заберёте сами?")
+    second = stand.dialog.hear(ORDER_PHRASES[1])
+    assert second.text.startswith(
+        "Корзина: «Букет из 7 розовых пионов» × 1 — 2\u00a0990\u00a0₽; доставка 350\u00a0₽"
+    )
+    assert second.buttons == (CONFIRM,)
+    assert stand.dialog.press(CONFIRM).text.startswith("Ссылка на оплату")
+    assert len(stand.simulator.truth_payments()) == 1
+
+
+def test_budget_exhausted_hands_the_turn_to_rules() -> None:
+    stand = Stand(
+        ["Подойдёт «Букет из 7 розовых пионов» за 2 990 ₽.", "лишний ход"], budget=Budget(tokens=200)
+    )
+    first = stand.dialog.hear(ORDER_PHRASES[0])
+    assert first.by == "model" and first.rub > 0
+    second = stand.dialog.hear(ORDER_PHRASES[1])
+    assert (second.by, second.handover) == ("rules", "BUDGET")
+    assert len(stand.model.requests) == 1
+
+
+def test_model_silence_is_a_rules_turn_not_an_error() -> None:
+    stand = Stand([Silence()])
+    reply = stand.dialog.hear(ORDER_PHRASES[0])
+    assert (reply.by, reply.handover) == ("rules", "TIMEOUT")
+    assert reply.text.startswith("Доставить или заберёте сами?")
+
+
+def test_daily_limit_stops_the_model_until_the_next_shop_day() -> None:
+    limit = DailyLimit(Decimal("0.01"), utc_offset_hours=3)
+    stand = Stand(["Подберу букет.", "Подберу ещё.", "Новый день — новый букет."], limit=limit)
+    assert stand.dialog.hear(ORDER_PHRASES[0]).by == "model"
+    assert not limit.allows(stand.clock.now())
+    assert stand.dialog.hear("а пионы свежие?").handover == "DAILY_LIMIT"
+    stand.clock.advance(timedelta(days=1).total_seconds())
+    assert stand.dialog.hear("а розы есть?").by == "model"
+    restored = DailyLimit(Decimal("0.01"), utc_offset_hours=3)
+    restored.restore(stand.journal)
+    assert restored.spent == limit.spent
+
+
+def test_rubles_per_turn_and_per_paid_order_reach_the_owner() -> None:
+    stand = Stand(order_script())
+    ordered(stand)
+    stand.dialog.press(CONFIRM)
+    stand.dialog.mark_paid()
+    turns = [e.payload for e in stand.journal.entries() if e.kind == "dialog.turn"]
+    spent = sum((Decimal(str(t["rub"])) for t in turns), start=Decimal(0))
+    assert spent == stand.dialog.conversation.rub > 0
+    paid = [e.payload for e in stand.journal.entries() if e.kind == "dialog.paid"]
+    assert paid[0]["rub"] == str(spent) and paid[0]["model_turns"] == 2
+    cost = model_cost(stand.journal, since=stand.clock.now() - timedelta(hours=1))
+    assert (cost.rub, cost.answers, cost.dialogs) == (spent, 2, 1)
+
+
+def test_real_http_client_runs_the_same_loop(provider: FakeProvider) -> None:
+    provider.replies += [
+        Reply(body=completion("Подойдёт «Букет из 7 розовых пионов» за 2 990 ₽. Доставить или заберёте?")),
+        Reply(
+            body=completion(
+                calls=(
+                    (
+                        "c1",
+                        "update_cart",
+                        {"items": [{"sku": "peony-7", "qty": 1}], "fulfillment": "delivery"},
+                    ),
+                    ("c2", "set_receipt_contact", {"email": "[ПОЧТА]"}),
+                ),
+                finish="tool_calls",
+            )
+        ),
+        Reply(body=completion(calls=(("c3", "propose_order", {}),), finish="tool_calls")),
+        Reply(body=completion("Итог с доставкой — 3 340 ₽. Нажмите «Подтверждаю».")),
+    ]
+    client = LlmClient(openai_compatible("test-model", base_url=provider.url), tools=TOOLS)
+    stand = Stand()
+    stand.dialog.model = client
+    ordered(stand)
+    sent = json.dumps([body for _, _, body in provider.requests], ensure_ascii=False)
+    assert "anna@example.ru" not in sent and "[ПОЧТА]" in sent
+    assert "create_payment" not in json.dumps([t.wire() for t in TOOLS])
+    assert stand.dialog.turns[-1].text == "Итог с доставкой — 3 340 ₽. Нажмите «Подтверждаю»."
+    assert stand.dialog.contact is not None and stand.dialog.contact.email == "anna@example.ru"
+    assert stand.dialog.press(CONFIRM).text.startswith("Ссылка на оплату")
+
+
+def test_dialog_command(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    assert main(["dialog"]) == 0
+    out = capsys.readouterr().out
+    assert "Модель видит: «доставка, [АДРЕС], чек на [ПОЧТА]»" in out
+    assert "Самопроверка кода: «ссылка на оплату отправлена», а этого не было" in out
+    assert "Метка подмены: служебная метка, просьба сменить правила" in out
+    assert "сумма не из расчёта кода — второй проход взят, только если нарушений меньше" in out
+    assert "Отказ от списаний распознал словарь до модели — модель не вызывалась." in out
+    assert "Бюджет разговора исчерпан" in out and "Агент (правила)" in out
+    assert "на оплаченный заказ" in out and "цепочка и HMAC — целы" in out
+    assert INJECTION in out
+    monkeypatch.delenv("POR_LLM_KEY_CLOUDRU", raising=False)
+    assert main(["dialog", "--model"]) == 2
+    assert "POR_LLM_KEY_CLOUDRU" in capsys.readouterr().out
+    monkeypatch.delenv(SHOP.mcp.token_env, raising=False)
+    assert main(["dialog", "--live"]) == 2  # живая касса без токена — отказ до первого вызова
+    assert SHOP.mcp.token_env in capsys.readouterr().out
+
+
+def test_chat_with_a_person_goes_from_greeting_to_paid(capsys: pytest.CaptureFixture[str]) -> None:
+    """`dialog --chat`: реплики вводит человек; здесь вместо клавиатуры — список ответов."""
+    typed = iter(
+        [
+            "букет до 3000 к утру, жена любит пионы",
+            "доставка, ул. Садовая, д. 5, чек на anna@example.ru",
+            "да",  # под карточкой «да» — это «Подтверждаю» этой карточки
+            "да",  # оплатить ссылку тестовой картой на симуляторе
+            "",
+        ]
+    )
+    assert run_chat(print, lambda _: next(typed, None)) == 0
+    out = capsys.readouterr().out
+    assert out.index(f"«{SHOP.greeting}»") < out.index("Покупатель: «букет до 3000")  # сначала — что это бот
+    assert "Агент (правила)" in out and "Карточка (рисует код из поручения, не модель)" in out
+    assert "Доставка" in out and "ул. Садовая, д. 5" in out
+    assert "Ссылка на оплату" in out and "Оплачено" in out
+
+
+def test_live_paid_note_separates_the_cashbox_from_the_buyer() -> None:
+    """На живой кассе «через N с после оплаты» считалось от ссылки — вместе со временем покупателя."""
+    link = FakeClock().now()
+    seen = link + timedelta(seconds=117)  # покупатель платил почти две минуты
+    note = paid_note(link, seen, seen + timedelta(seconds=20), live=True)
+    assert "через 20 с после того, как опрос увидел оплату" in note and "от ссылки — 137 с" in note
+    on_simulator = paid_note(link, link, link + timedelta(seconds=23), live=False)
+    assert on_simulator.endswith("через 23 с после оплаты.")
+
+
+def test_dialog_page_is_the_same_run(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    page = tmp_path / "dialog.html"
+    assert main(["dialog", "--html", str(page)]) == 0
+    out, html = capsys.readouterr().out, page.read_text(encoding="utf-8")
+    assert html.startswith("<!DOCTYPE html>") and "<script" not in html
+    assert "Карточку рисует код из поручения, не модель" in html
+    assert "Покупатель нажал «Подтверждаю»" in html and "Агент · словарь отказа" in html
+    for line in out.splitlines():
+        if line.startswith(("Ходов:", "Модель за разговор:", "Журнал:")):
+            assert escape(line) in html  # итоги на странице — те же, что в протоколе
+
+
+def test_scripted_model_is_the_real_client_with_a_script() -> None:
+    model = ScriptedModel([Use("create_refund", {"payment_id": "p"}), "ok"], tools=TOOLS)
+    assert isinstance(model, LlmClient)
+    stand = Stand()
+    stand.dialog.model = model
+    stand.dialog.hear("верните деньги")
+    calls: list[Any] = [m for m in model.requests[-1]["messages"] if m["role"] == "tool"]
+    assert "деньги двигает только шлюз" in calls[0]["content"]
+
+
+def test_total_over_the_buyers_budget_is_said_before_the_confirm_button() -> None:
+    """«Букет до 3000»: букет за 2 990 ₽ в бюджете, а с доставкой итог 3 340 ₽ — это сказано заранее."""
+    stand = Stand(model=False)
+    stand.dialog.hear(ORDER_PHRASES[0])
+    second = stand.dialog.hear(ORDER_PHRASES[1])
+    assert (
+        "Итог 3\u00a0340\u00a0₽ выше вашего бюджета 3\u00a0000\u00a0₽ на 340\u00a0₽, с доставкой 350\u00a0₽."
+        in second.text
+    )
+    assert second.buttons == (CONFIRM,)
+
+
+# --- Получение заказа в поручении (аудит, раунд 4, M-7) ------------------------------------
+
+
+def test_mandate_signs_when_and_where_and_the_journal_keeps_no_address() -> None:
+    stand = Stand(model=False)
+    for text in ORDER_PHRASES:
+        reply = stand.dialog.hear(text)
+    mandate, when = stand.dialog.mandate, stand.dialog.intent.when
+    assert mandate is not None and when is not None
+    receiving = mandate.doc["receiving"]
+    assert receiving["way"] == "delivery" and receiving["end"] == "09:00"
+    assert receiving["day"] == when.day.isoformat()
+    # Вместо адреса — отпечаток; регистр и лишние пробелы его не меняют.
+    assert receiving["address"] == stand.journal.fingerprint("address", "ул. Садовая, д. 5")
+    assert receiving["address"] == stand.journal.fingerprint("address", "УЛ. САДОВАЯ,  Д. 5")
+    assert "Садовая" not in json.dumps([e.payload for e in stand.journal.entries()], ensure_ascii=False)
+    # Карточку без модели тоже рисует код, и на ней — то, что подписано.
+    assert reply.by == "rules" and reply.card is not None and reply.proposed == "rules"
+    assert f"Доставка {when.day:%d.%m} до 09:00 — ул. Садовая, д. 5." in reply.card
+    stand.dialog.press(CONFIRM, mandate=mandate.id)
+    paid = stand.simulator.truth_payments()
+    assert [p["description"] for p in paid] == [mandate.doc["description"]]
+    assert f", доставка {when.day:%d.%m} до 09:00: Букет" in mandate.doc["description"]
+
+
+@pytest.mark.parametrize("change", ["ой, доставка на ул. Ленина, д. 7", "лучше к 10 утра"])
+def test_new_address_or_time_after_the_card_needs_a_new_confirmation(change: str) -> None:
+    stand = Stand(model=False)
+    ordered(stand)
+    old = stand.dialog.mandate
+    assert old is not None
+    reply = stand.dialog.hear(change)
+    new = stand.dialog.mandate
+    assert new is not None and new.id != old.id and reply.card is not None and new.id in reply.card
+    assert new.doc["receiving"] != old.doc["receiving"]
+    assert stand.dialog.press(CONFIRM, mandate=old.id).text.startswith("Эта кнопка устарела")
+    assert stand.simulator.truth_payments() == []
+
+
+def test_nothing_in_budget_is_said_and_a_yes_takes_the_nearest() -> None:
+    stand = Stand(model=False)
+    first = stand.dialog.hear("пионы до 1000, доставка ул. Садовая, д. 5 к утру, чек на anna@example.ru")
+    assert first.text.replace("\u00a0", " ").startswith("В бюджет до 1 000 ₽ это не помещается")
+    assert CONFIRM not in first.buttons and stand.dialog.cart is None
+    reply = stand.dialog.hear("подойдёт")
+    assert stand.dialog.cart is not None and [line.sku for line in stand.dialog.cart.lines] == ["peony-7"]
+    assert "выше вашего бюджета" in reply.text and CONFIRM in reply.buttons
+
+
+# --- Промокод: только из слов покупателя и разовый (аудит, раунд 1, M-5) ---------------------
+
+
+def test_promo_the_buyer_never_wrote_is_not_applied() -> None:
+    gift = Use(
+        "update_cart",
+        {"items": [{"sku": "peony-7", "qty": 1}], "fulfillment": "delivery", "promo": "ПЕРВЫЙ10"},
+    )
+    stand = Stand([gift, "Собрала корзину со скидкой."])
+    stand.dialog.hear("букет до 3000 к утру, жена любит пионы")
+    assert stand.dialog.cart is not None and stand.dialog.cart.discount_total == 0
+    tool = [m for m in stand.model.requests[-1]["messages"] if m["role"] == "tool"]
+    assert "промокод ПЕРВЫЙ10 не применён" in tool[-1]["content"]
+
+
+def _with_promo(stand: Stand, dialog: Dialog) -> None:
+    dialog.hear("букет до 3000 к утру, жена любит пионы, промокод ПЕРВЫЙ10")
+    dialog.hear("доставка, ул. Садовая, д. 5, чек на anna@example.ru")
+
+
+def test_one_time_promo_is_not_given_twice_to_the_same_buyer() -> None:
+    stand = Stand(model=False)
+    _with_promo(stand, stand.dialog)
+    assert stand.dialog.cart is not None and stand.dialog.cart.discount_total > 0
+    stand.dialog.press(CONFIRM)
+    stand.dialog.mark_paid()
+
+    def again(buyer: str) -> Dialog:
+        dialog = Dialog(
+            SHOP,
+            buyer=buyer,
+            channel="telegram",
+            journal=stand.journal,
+            clock=stand.clock.now,
+            caller=stand.client,
+        )
+        _with_promo(stand, dialog)
+        return dialog
+
+    same = again("tg:1")
+    assert same.cart is not None and same.cart.discount_total == 0
+    assert "ПЕРВЫЙ10 — на первый заказ, по нему уже была оплата" in same.turns[-1].text
+    other = again("tg:2")  # другой покупатель — скидка есть
+    assert other.cart is not None and other.cart.discount_total > 0
+
+
+def test_promo_not_paid_yet_stays_available() -> None:
+    stand = Stand(model=False)
+    _with_promo(stand, stand.dialog)
+    stand.dialog.press(CONFIRM)  # ссылка выдана, но не оплачена
+    second = Dialog(SHOP, buyer="tg:1", channel="telegram", journal=stand.journal, clock=stand.clock.now)
+    _with_promo(stand, second)
+    assert second.cart is not None and second.cart.discount_total > 0
