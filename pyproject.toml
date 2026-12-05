@@ -32,7 +32,7 @@ poruchenie = "poruchenie.__main__:main"
 include = ["poruchenie*"]
 
 [tool.setuptools.package-data]
-poruchenie = ["py.typed"]
+poruchenie = ["py.typed", "stand_static/*"]
 
 [tool.ruff]
 line-length = 110

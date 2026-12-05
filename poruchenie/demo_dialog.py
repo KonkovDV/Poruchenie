@@ -449,7 +449,7 @@ def _talk(say: Say, ask: Ask | None, **options: Any) -> int:
     return run_chat(say, ask, **options) if ask is not None else run_dialog(say, **options)
 
 
-def _llm_section(llm_file: Path | None) -> Mapping[str, Any] | None:
+def llm_section(llm_file: Path | None) -> Mapping[str, Any] | None:
     """Раздел llm: из отдельного файла (с ключом llm или без) или из shop.yaml магазина."""
     if llm_file is None:
         return load_shop(SHOP_DIR).llm or None
@@ -477,7 +477,7 @@ def run_dialog_command(
         return 2
     if not real_model and llm_file is None:
         return _talk(say, ask, html=html, live=live)
-    section = _llm_section(llm_file)
+    section = llm_section(llm_file)
     if section is None:
         say("раздела llm нет: модель не настроена")
         return 2

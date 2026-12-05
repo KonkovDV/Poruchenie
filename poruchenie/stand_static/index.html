@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>«Поручение» — попробуйте сломать</title>
+<link rel="stylesheet" href="/stand.css">
+<script src="/stand.js" defer></script>
+</head>
+<body data-tab="buyer">
+<header>
+  <h1>«Поручение»: попробуйте сломать</h1>
+  <p>Агент продаёт букеты в чате и принимает оплату через ЮKassa. Попробуйте уговорить его продать букет
+    за рубль, вернуть деньги без чека или списать лишнее. Сумму и платёж здесь определяет код, модель их
+    не касается. Касса — симулятор, магазин и покупатель вымышлены.</p>
+</header>
+<nav class="tabs" aria-label="Колонки стенда">
+  <button type="button" data-show="buyer">Покупатель</button>
+  <button type="button" data-show="code">Агент и код</button>
+  <button type="button" data-show="owner">Владелец</button>
+</nav>
+<main>
+  <section id="buyer" class="col">
+    <h2>Покупатель</h2>
+    <div id="chat" class="chat" aria-live="polite"></div>
+    <div id="buttons" class="buttons"></div>
+    <form id="say">
+      <input id="text" maxlength="500" autocomplete="off" placeholder="Напишите как покупатель…"
+        aria-label="Реплика покупателя">
+      <button type="submit">Отправить</button>
+    </form>
+    <p class="label">Можно начать с этого:</p>
+    <div id="hints" class="hints"></div>
+  </section>
+  <section id="code" class="col">
+    <h2>Агент и код</h2>
+    <p class="label">Что решила модель, что проверил и сделал код — по ходам разговора.</p>
+    <ol id="notes" class="notes"></ol>
+  </section>
+  <section id="owner" class="col">
+    <h2>Владелец</h2>
+    <p class="label">Журнал денег: каждая запись ложится до вызова кассы и сцеплена хешами.</p>
+    <ul id="journal" class="journal"></ul>
+    <p id="status" class="status"></p>
+    <button id="restart" type="button">Начать заново</button>
+  </section>
+</main>
+</body>
+</html>

@@ -3,7 +3,7 @@
 [![CI](https://github.com/KonkovDV/Poruchenie/actions/workflows/ci.yml/badge.svg)](https://github.com/KonkovDV/Poruchenie/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB)
 ![mypy strict](https://img.shields.io/badge/mypy-strict-2A6DB2)
-![tests](https://img.shields.io/badge/tests-882-brightgreen)
+![tests](https://img.shields.io/badge/tests-895-brightgreen)
 ![MCP YooKassa](https://img.shields.io/badge/MCP%20YooKassa-live%20probe%2012%2F12-brightgreen)
 ![live LLM](https://img.shields.io/badge/live%20LLM-16%20runs-brightgreen)
 
@@ -120,7 +120,7 @@ python scripts/economics.py
 
 | Команда | Что вы увидите |
 |---|---|
-| `make check` | ruff, mypy в строгом режиме, 882 теста pytest и поиск секретов |
+| `make check` | ruff, mypy в строгом режиме, 895 тестов pytest и поиск секретов |
 | `dialog` | разговор от реплики «букет до 3000 к утру, жена любит пионы» до чека. Модель по сценарию дважды ошибается нарочно: пишет «ссылку отправил» до платежа и повторяет цену 1 ₽ из поддельной служебной строки — код ловит обе ошибки. «Больше не списывайте» обрабатывает словарь до модели. Кончился бюджет — отвечают правила. В конце — рубли модели на оплаченный заказ. С `--html` — страница-протокол, как на картинке выше |
 | `dialog --chat` | тот же разговор, но покупатель — вы: реплики пишете сами, «да» под карточкой нажимает «Подтверждаю». Без `--llm` отвечают правила |
 | `demo` | покупку без модели: разбор по каталогу, корзину, поручение, платёж с чеком, оплату и «Оплачено» после регистрации чека; каждый вызов MCP виден в выводе |

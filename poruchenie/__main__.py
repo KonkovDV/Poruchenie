@@ -34,7 +34,7 @@ from poruchenie.shop import PLATFORM, Shop, ShopConfigError, load_shop
 
 DEMO_SHOP = Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers"
 # Демо-магазин и снимок tools/list лежат в data/ репозитория, а не в колесе пакета.
-NEEDS_DATA = frozenset({"demo", "dialog", "chaos", "owner-report", "probe"})
+NEEDS_DATA = frozenset({"demo", "dialog", "chaos", "owner-report", "probe", "stand"})
 NO_DATA = (
     "нет каталога data/ рядом с пакетом: demo, dialog, chaos, owner-report и probe запускаются "
     "из клона репозитория (pip install -e .). Свой магазин проверяет check-shop ПАПКА."
@@ -304,6 +304,11 @@ def _run(argv: Sequence[str] | None) -> int:
         action="store_true",
         help="покупатель — вы: реплики с клавиатуры; без --llm отвечают правила",
     )
+    stand = commands.add_parser("stand", help="стенд в браузере: покупатель, агент и код, владелец")
+    stand.add_argument("--host", default="127.0.0.1", help="адрес; наружу — только за обратным прокси")
+    stand.add_argument("--port", type=int, default=8000, help="порт (по умолчанию 8000)")
+    stand.add_argument("--llm", type=Path, help="живая модель: раздел llm, как у dialog --llm")
+    stand.add_argument("--daily-rub", default="100.00", help="дневной лимит стенда на модель, ₽")
     args = parser.parse_args(argv)
     if args.command in NEEDS_DATA and not DEMO_SHOP.is_dir():
         _say(NO_DATA)
@@ -317,9 +322,36 @@ def _run(argv: Sequence[str] | None) -> int:
             real_model=args.model, llm_file=args.llm, html=args.html, live=args.live, chat=args.chat
         ),
         "owner-report": lambda: run_owner_live(args.shop, hours=args.since) if args.live else _owner_day(),
+        "stand": lambda: _stand(args.host, args.port, args.llm, args.daily_rub),
     }
     handler = handlers.get(args.command)
     return handler() if handler is not None else max(check_shop(d) for d in args.directories)
+
+
+def _stand(host: str, port: int, llm_file: Path | None, daily_rub: str) -> int:
+    from decimal import Decimal, InvalidOperation  # noqa: PLC0415
+
+    from poruchenie.stand import build_stand, serve  # noqa: PLC0415 — стенд грузится только по команде
+
+    try:
+        limit = Decimal(daily_rub)
+    except InvalidOperation:
+        _say(f"стенд не запустить: дневной лимит {daily_rub!r} — не сумма в рублях")
+        return 2
+    try:
+        stand, label = build_stand(llm_file, limit)
+    except ValueError as exc:
+        _say(f"стенд не запустить: {exc}")
+        return 2
+    server = serve(stand, host, port)
+    _say(f"Стенд: http://{host}:{server.server_port}/ — {label}. Остановить — Ctrl+C.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
 
 
 def _chaos(*, orders: int, seed: int) -> int:
