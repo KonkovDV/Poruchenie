@@ -29,6 +29,13 @@ from poruchenie.canonical import canonical_json
 from poruchenie.money import CURRENCY, MoneyError, format_amount, parse_amount
 
 SNAPSHOT_PATH: Final = Path(__file__).resolve().parents[1] / "data" / "mcp" / "tools-2026-12-05.json"
+# Боевой сервер https://mcp.yookassa.ru, живой tools/list 05.12.2026: семь инструментов, у платежа и счёта
+# нет чека, списки листаются по next_cursor. Для сверки и подсказки владельцу, не для вызовов.
+PRODUCTION_SNAPSHOT_PATH: Final = SNAPSHOT_PATH.with_name("tools-production-2026-12-05.json")
+PRODUCTION_HINT: Final = (
+    "это боевой сервер MCP ЮKassa: чеков и возвратов в нём нет, платёж без чека 54-ФЗ. "
+    "Деньги магазина — через API ЮKassa: раздел api в shop.yaml"
+)
 
 ALL_TOOLS: Final = (
     "create_payment",
@@ -276,6 +283,7 @@ class ToolsReport:
     changed: tuple[str, ...]
     added: tuple[str, ...]
     disabled_scenarios: tuple[str, ...]
+    live_names: tuple[str, ...] = ()
 
     @property
     def matches(self) -> bool:
@@ -285,6 +293,11 @@ class ToolsReport:
     def money_tools_touched(self) -> tuple[str, ...]:
         """Денежные инструменты, которые пропали или изменились: оплаты стоят до решения человека."""
         return tuple(sorted(MONEY_TOOLS.intersection(self.missing + self.changed)))
+
+    @property
+    def production_server(self) -> bool:
+        """Живой набор — боевой сервер MCP ЮKassa: семь инструментов, без чеков и возвратов."""
+        return frozenset(self.live_names) == frozenset(PRODUCTION_TOOLS)
 
 
 def compare_tools(pinned: Sequence[Tool], live: Sequence[Tool]) -> ToolsReport:
@@ -316,4 +329,5 @@ def compare_tools(pinned: Sequence[Tool], live: Sequence[Tool]) -> ToolsReport:
         changed=changed,
         added=tuple(sorted(live_by_name.keys() - pinned_by_name.keys())),
         disabled_scenarios=disabled,
+        live_names=tuple(sorted(live_by_name)),
     )

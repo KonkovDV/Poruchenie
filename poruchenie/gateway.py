@@ -36,6 +36,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -44,7 +45,7 @@ from typing import Any, Literal, cast, get_args
 
 from poruchenie.canonical import JsonValue
 from poruchenie.journal import Journal
-from poruchenie.mcp import Caller, Outcome, fetch_all
+from poruchenie.mcp import Caller, KeyedCaller, Outcome, fetch_all
 
 Kind = Literal["payment", "refund", "invoice"]
 State = Literal["intent", "sent", "ok", "unknown", "escalated", "failed"]
@@ -412,18 +413,29 @@ def refusal(outcome: Outcome) -> str:
     return f"{error.code}{field_} — {error.message}"
 
 
+def idempotence_key(operation: Operation) -> str:
+    """Ключ идемпотентности операции: один на запись журнала и тот же после перезапуска процесса."""
+    digest = hashlib.sha256(f"{operation.key}|{operation.intent.kind}".encode()).hexdigest()
+    return f"poruchenie-{digest[:40]}"
+
+
 def send(
     caller: Caller, ledger: Ledger, operation: Operation, arguments: Mapping[str, Any], *, now: datetime
 ) -> Sent:
-    """Денежный вызов по начатой операции — ровно один раз.
+    """Денежный вызов по начатой операции — ровно одна операция в кассе.
 
     Отметка «отправлено» ложится в журнал до вызова. Ответ с идентификатором — операция состоялась;
     отказ сервера или неотправленный запрос — операции точно нет, заказ снова свободен; всё остальное —
-    неизвестный исход и один поиск без записи. Повторной отправки нет ни в одной ветке.
+    неизвестный исход и один поиск без записи. Через сервер MCP повторной отправки нет ни в одной ветке.
+    Через API ЮKassa запрос несёт ключ операции, и клиент может переждать сбой повтором с тем же
+    ключом: касса вернёт первую операцию, а не проведёт вторую.
     """
     tool = TOOLS[operation.intent.kind]
     ledger.sent(operation)
-    outcome = caller.call(tool, arguments)
+    if isinstance(caller, KeyedCaller) and operation.key:
+        outcome = caller.call_keyed(tool, arguments, idempotence_key(operation))
+    else:
+        outcome = caller.call(tool, arguments)
     created = outcome.result.get("id") if outcome.ok and outcome.result is not None else None
     if created:
         ledger.done(operation, str(created))

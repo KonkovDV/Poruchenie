@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-import os
 import secrets
 import sqlite3
 import time
@@ -35,9 +34,10 @@ from poruchenie import guard
 from poruchenie.demo_html import Bubble, Step, render
 from poruchenie.dialog import CLAIM_WORDS, CONFIRM, TOOLS, DailyLimit, Dialog, Model, Reply
 from poruchenie.journal import Journal
+from poruchenie.kassa_api import kassa_client, kassa_label, kassa_secret_missing
 from poruchenie.llm import Budget, LlmClient, LlmConfigError, Prices, load_llm_config
 from poruchenie.llm_sim import ScriptedModel, Use
-from poruchenie.mcp import HttpTransport, McpClient
+from poruchenie.mcp import McpClient
 from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport, WallClock
 from poruchenie.money import KOPECK, format_amount
 from poruchenie.shop import Shop, load_shop
@@ -145,7 +145,7 @@ class Showcase:
         self.clock: FakeClock | WallClock
         if self.live:
             self.clock = WallClock()
-            self.client = McpClient(HttpTransport(self.shop.mcp.url, self.shop.mcp.token_env))
+            self.client = kassa_client(self.shop)
         else:
             fake = FakeClock()
             self.clock, self.simulator = fake, McpSimulator(fake)
@@ -338,7 +338,9 @@ class Showcase:
         """Страница протокола этого разговора: `dialog --html FILE`."""
         shop_time = timezone(timedelta(hours=self.shop.utc_offset_hours))
         day = datetime.now(UTC).astimezone(shop_time)
-        cashbox = f"ЮKassa, {self.shop.mcp.url}" if self.live else "симулятор ЮKassa, время в нём условное"
+        cashbox = (
+            f"ЮKassa, {kassa_label(self.shop)}" if self.live else "симулятор ЮKassa, время в нём условное"
+        )
         subtitle = (
             f"Прогон {day:%d.%m.%Y %H:%M} (время магазина). Модель: {model_label}. Касса: {cashbox}. "
             f"Магазин «{self.shop.name}» и покупатель вымышлены; почту и адрес модель видит метками. "
@@ -373,7 +375,7 @@ def run_dialog(
     show = Showcase(say, model, budget or Budget(), limit, live=live)
     if live:
         pinned = "совпадает со снимком" if show.pinned else "отличается от снимка"
-        say(f"Касса — {show.shop.mcp.url}, тестовый магазин; tools/list {pinned}.")
+        say(f"Касса — {kassa_label(show.shop)}, тестовый магазин; tools/list {pinned}.")
     show.greet()
     for text in BEFORE_PAYMENT:
         show.hear(text)
@@ -418,7 +420,7 @@ def run_chat(
     show = Showcase(
         say, model, budget or Budget(), DailyLimit(daily, shop.utc_offset_hours) if daily else None, live=live
     )
-    cashbox = f"ЮKassa, {shop.mcp.url}" if live else "симулятор ЮKassa"
+    cashbox = f"ЮKassa, {kassa_label(shop)}" if live else "симулятор ЮKassa"
     say(
         f"Магазин «{shop.name}», касса — {cashbox}. Пишите как покупатель; пустая строка или Ctrl+D — "
         "конец. Под карточкой заказа «да» нажимает «Подтверждаю»."
@@ -470,9 +472,8 @@ def run_dialog_command(
     `live` — касса не симулятор, а живая ЮKassa: токен MCP — в переменной магазина.
     `ask` — режим `--chat`: реплики покупателя читаются с клавиатуры, а не из сценария.
     """
-    token_env = load_shop(SHOP_DIR).mcp.token_env
-    if live and not os.environ.get(token_env):
-        say(f"нужен токен MCP в переменной окружения {token_env}")
+    if live and (missing := kassa_secret_missing(load_shop(SHOP_DIR))) is not None:
+        say(missing)
         return 2
     if not real_model and llm_file is None:
         return _talk(say, ask, html=html, live=live)

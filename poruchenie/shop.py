@@ -1,4 +1,4 @@
-"""Магазин как данные: каталог, доставка, правила и подключение к MCP ЮKassa.
+"""Магазин как данные: каталог, доставка, правила и подключение к кассе ЮKassa (MCP и API).
 
 Новый магазин подключается файлами, а не программистом: `shop.yaml` с правилами и каталог
 в CSV. Ошибки конфигурации собираются все сразу, с файлом и строкой, — владелец видит
@@ -33,12 +33,36 @@ DEFAULT_MCP_URL = "https://mcp.yookassa.ru"
 MCP_HOST = "mcp.yookassa.ru"
 # Путь — пусто, «/» или одно слово: тестовый адрес сервера ЮKassa выдаёт магазину сама.
 MCP_PATH_RE = re.compile(r"(?:/[a-z0-9-]{1,32})?/?")
+# API ЮKassa: на боевом пути через него идут платёж с чеком, возврат и чеки.
+API_URL = "https://api.yookassa.ru/v3"
+API_HOST = "api.yookassa.ru"
+API_SHOP_RE = re.compile(r"[1-9][0-9]{3,11}")  # shopId из личного кабинета ЮKassa
 CATALOG_COLUMNS = ("sku", "title", "price", "kind", "vat_code", "stock", "tags", "description")
 
 
 def token_env_for(shop_id: str) -> str:
     """Имя переменной с токеном MCP магазина: POR_MCP_TOKEN_ и id магазина, flowers → …_FLOWERS."""
     return "POR_MCP_TOKEN_" + shop_id.upper().replace("-", "_")
+
+
+def api_key_env_for(shop_id: str) -> str:
+    """Имя переменной с секретным ключом API ЮKassa: POR_API_KEY_ и id магазина."""
+    return "POR_API_KEY_" + shop_id.upper().replace("-", "_")
+
+
+def return_url_problem(url: str) -> str | None:
+    """Почему адрес возврата после оплаты не годится; None — годится: https, хост, без логина."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "адрес не разбирается"
+    if parts.scheme != "https" or not parts.hostname:
+        return "нужен адрес https, например https://t.me/имя_бота"
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        return "в адресе не должно быть логина и пароля"
+    if len(url) > 2048 or any(ch.isspace() for ch in url):  # noqa: PLR2004 — предел длины адреса у ЮKassa
+        return "адрес длиннее 2048 знаков или с пробелами"
+    return None
 
 
 def mcp_url_problem(url: str) -> str | None:
@@ -155,6 +179,16 @@ class McpSettings:
 
 
 @dataclass(frozen=True)
+class ApiSettings:
+    """API ЮKassa магазина. Секретный ключ — только в переменной окружения `key_env`."""
+
+    shop_id: str  # shopId из личного кабинета — не секрет
+    key_env: str
+    return_url: str  # куда ЮKassa вернёт покупателя после оплаты: обычно ссылка на чат
+    url: str = API_URL
+
+
+@dataclass(frozen=True)
 class Shop:
     id: str
     name: str
@@ -167,6 +201,7 @@ class Shop:
     greeting: str = ""
     extra: Mapping[str, Any] = field(default_factory=dict)
     llm: Mapping[str, Any] = field(default_factory=dict)  # раздел llm: провайдер, тариф, бюджет; ключа нет
+    api: ApiSettings | None = None  # нет раздела api — касса только через сервер MCP
 
     def product(self, sku: str) -> Product | None:
         return self.catalog.get(sku)
@@ -357,6 +392,7 @@ def build_shop(data: Mapping[str, Any], catalog: dict[str, Product], problems: _
             "mcp.token", "токен в файле хранить нельзя: только в переменной окружения из mcp.token_env"
         )
     gateway = mcp_raw.get("gateway_id")
+    api = _api(data.get("api"), shop_id, problems)
     return Shop(
         id=shop_id,
         name=str(data.get("name", shop_id)),
@@ -375,7 +411,37 @@ def build_shop(data: Mapping[str, Any], catalog: dict[str, Product], problems: _
         ),
         greeting=str(data.get("greeting", "")),
         llm=dict(data.get("llm") or {}),
+        api=api,
     )
+
+
+def _api(raw: object, shop_id: str, problems: _Problems) -> ApiSettings | None:
+    """Раздел `api`: магазин в API ЮKassa. Адрес API не настраивается: ключ уходит только туда."""
+    if raw in (None, {}):
+        return None
+    if not isinstance(raw, dict):
+        problems.add("api", "ожидался раздел с shop_id, key_env и return_url")
+        return None
+    for secret in sorted({"secret_key", "key", "password", "token"} & raw.keys()):
+        problems.add(
+            f"api.{secret}",
+            "секретный ключ в файле хранить нельзя: только в переменной окружения из api.key_env",
+        )
+    if "url" in raw:
+        problems.add("api.url", f"адрес API не настраивается: ключ уходит только на {API_URL}")
+    number = str(raw.get("shop_id", ""))
+    if not API_SHOP_RE.fullmatch(number):
+        problems.add("api.shop_id", "shopId из личного кабинета ЮKassa: только цифры, например 1234567")
+    key_env = str(raw.get("key_env", ""))
+    own_env = api_key_env_for(shop_id)
+    if not ENV_NAME_RE.match(key_env):
+        problems.add("api.key_env", f"имя переменной окружения с секретным ключом: {own_env}")
+    elif SHOP_ID_RE.match(shop_id) and key_env != own_env:
+        problems.add("api.key_env", f"секретный ключ этого магазина — только в {own_env}")
+    return_url = str(raw.get("return_url", ""))
+    if (why := return_url_problem(return_url)) is not None:
+        problems.add("api.return_url", f"куда ЮKassa вернёт покупателя после оплаты: {why}")
+    return ApiSettings(shop_id=number, key_env=key_env, return_url=return_url)
 
 
 def load_shop(directory: Path) -> Shop:

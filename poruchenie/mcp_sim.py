@@ -6,7 +6,8 @@
 - платёж `pending`, пока тест не оплатит его крючком `pay`; отказ банка оставляет его `pending`;
   неоплаченный платёж отменяется через `payment_ttl` (вживую около 62 минут);
 - чек регистрируется через `receipt_delay` (вживую 20–25 с), списки отстают на `list_lag` (3 с; вживую 19 с);
-- защиты от дублей нет: два одинаковых `create_refund` дают два возврата;
+- через MCP защиты от дублей нет: два одинаковых `create_refund` дают два возврата; через фасад API
+  (`rest`, `ApiSimulatorHandler`) повтор с тем же ключом идемпотентности отдаёт первую операцию;
 - сохранённый способ оплаты — это id первого платежа, автоплатёж по нему проходит сразу;
 - чек обязателен, сумма его позиций равна сумме платежа или возврата;
 - страницы — по `cursor`, ответ отдаёт `next_cursor`.
@@ -18,14 +19,22 @@
 
 from __future__ import annotations
 
+import base64
 import copy
+import email.message
+import io
 import json
 import re
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import urllib.response
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from http import HTTPStatus
 from typing import Any, Final, Literal, Protocol
 
 from poruchenie.mcp import NotSentError, UnknownOutcomeError
@@ -107,6 +116,35 @@ INVOICE_NOT_FOUND: Final[ApiError] = (
     "invoice_id",
 )
 BAD_CURSOR: Final[ApiError] = ("invalid_request", "Incorrect cursor value", "cursor")
+# Ошибки фасада API: коды и поля — по документации API ЮKassa, тексты вживую не сверены.
+NO_IDEMPOTENCE_KEY: Final[ApiError] = (
+    "invalid_request",
+    "Idempotence-Key header is missing",
+    "Idempotence-Key",
+)
+IDEMPOTENCE_DUPLICATE: Final[ApiError] = ("invalid_request", "Idempotence key duplicated", "Idempotence-Key")
+BAD_REQUEST: Final[ApiError] = ("invalid_request", "Request is not valid JSON or has wrong types", "")
+NO_SUCH_PATH: Final[ApiError] = ("not_found", "Resource not found", "")
+ACCOUNT: Final[Mapping[str, Any]] = {
+    "account_id": "100500",
+    "test": True,
+    "fiscalization_enabled": True,
+    "status": "enabled",
+}
+REST_ONE: Final[Mapping[str, str]] = {
+    "payments": "get_payment",
+    "refunds": "get_refund",
+    "invoices": "get_invoice",
+}
+REST_MANY: Final[Mapping[tuple[str, str], str]] = {
+    ("POST", "payments"): "create_payment",
+    ("GET", "payments"): "get_payments",
+    ("POST", "refunds"): "create_refund",
+    ("GET", "refunds"): "get_refunds",
+    ("POST", "invoices"): "create_invoice",
+    ("GET", "receipts"): "get_receipts",
+}
+REST_LISTS: Final = frozenset({"get_payments", "get_refunds", "get_receipts"})
 
 Args = dict[str, Any]
 View = dict[str, Any]
@@ -216,6 +254,68 @@ def _texts(texts: Iterable[str], *, error: bool) -> View:
     return {"content": [{"type": "text", "text": text} for text in texts], "isError": error}
 
 
+def _rest_error(error: ApiError) -> View:
+    code, description, parameter = error
+    view: View = {"type": "error", "code": code, "description": description}
+    if parameter:
+        view["parameter"] = parameter
+    return view
+
+
+def _rest_item(tool: str, item: View) -> View:
+    """Запись в полях сервера MCP → запись API: ссылка в `confirmation`, способ — в `payment_method`."""
+    view = dict(item)
+    if tool in ("create_payment", "get_payment", "get_payments"):
+        url = view.pop("confirmation_url", None)
+        if url is not None:
+            view["confirmation"] = {"type": "redirect", "confirmation_url": url}
+        method_id = view.pop("payment_method_id", None)
+        if method_id is not None:
+            view["payment_method"] = {"type": "bank_card", "id": method_id, "saved": True}
+        view["paid"] = view["status"] == "succeeded"
+    elif tool in ("create_invoice", "get_invoice"):
+        url = view.pop("url", None)
+        if url is not None:
+            view["delivery_method"] = {"type": "self", "url": url}
+    return view
+
+
+def _rest_result(tool: str, data: View) -> View:
+    if tool not in REST_LISTS:
+        return _rest_item(tool, data)
+    page: View = {"type": "list", "items": [_rest_item(tool, item) for item in data["items"]]}
+    if "next_cursor" in data:
+        page["next_cursor"] = data["next_cursor"]
+    return page
+
+
+def _rest_body_args(tool: str, body: Mapping[str, Any]) -> Args:
+    """Тело запроса API → аргументы инструмента; поля API без пары у инструмента отбрасываются."""
+    if tool == "create_refund":
+        return dict(body)
+    if tool == "create_invoice":
+        data = body.get("payment_data") or {}
+        args: Args = {
+            "amount": data.get("amount"),
+            "cart": body.get("cart"),
+            "expires_at": body.get("expires_at"),
+        }
+        args.update({key: data[key] for key in ("receipt", "description") if key in data})
+        if "description" in body:
+            args["description"] = body["description"]
+        recipient = data.get("recipient") or {}
+    else:
+        skip = ("capture", "confirmation", "recipient", "save_payment_method")
+        args = {key: value for key, value in body.items() if key not in skip}
+        save = body.get("save_payment_method")
+        if isinstance(save, bool):
+            args["save_payment_method"] = "required" if save else "none"
+        recipient = body.get("recipient") or {}
+    if recipient.get("gateway_id") is not None:
+        args["gateway_id"] = recipient["gateway_id"]
+    return args
+
+
 def _in_range(moment: datetime, args: Args) -> bool:
     low, high = args.get("created_at_gte"), args.get("created_at_lte")
     return (low is None or moment >= datetime.fromisoformat(low)) and (
@@ -256,6 +356,9 @@ class McpSimulator:
         self._receipts: dict[str, _Receipt] = {}
         self._invoices: dict[str, _Invoice] = {}
         self._methods: dict[str, bool] = {}  # сохранённый способ оплаты → банк отклоняет автоплатёж
+        self._keys: dict[str, tuple[str, Any, tuple[int, View]]] = {}  # ключ идемпотентности → ответ API
+        self._api_tools = {str(tool["name"]): tool for tool in load_snapshot()}
+        self.account: View = dict(ACCOUNT)
         self._seq = 0
         self._handlers: dict[str, Callable[[Args], View]] = {
             "create_payment": self._create_payment,
@@ -323,6 +426,76 @@ class McpSimulator:
         if self.structured:
             result["structuredContent"] = data
         return _rpc_result(request_id, result)
+
+    # --- фасад API ЮKassa (REST v3) --------------------------------------------------------------
+
+    def rest(
+        self,
+        method: str,
+        path: str,
+        query: Mapping[str, str],
+        body: Mapping[str, Any] | None,
+        key: str | None,
+    ) -> tuple[int, View]:
+        """Запрос к API ЮKassa: те же платежи, возвраты и чеки, коды HTTP и ключ идемпотентности.
+
+        POST без ключа — отказ. Повтор с тем же ключом и тем же телом отдаёт первый ответ и ничего
+        не проводит; тот же ключ с другим телом — отказ.
+        """
+        if method != "POST":
+            return self._rest_once(method, path, query, body)
+        if not key:
+            return HTTPStatus.BAD_REQUEST, _rest_error(NO_IDEMPOTENCE_KEY)
+        seen = self._keys.get(key)
+        if seen is not None:
+            first_path, first_body, reply = seen
+            if (first_path, first_body) != (path, body):
+                return HTTPStatus.BAD_REQUEST, _rest_error(IDEMPOTENCE_DUPLICATE)
+            return reply[0], copy.deepcopy(reply[1])
+        reply = self._rest_once(method, path, query, body)
+        self._keys[key] = (path, copy.deepcopy(body), copy.deepcopy(reply))
+        return reply
+
+    def _rest_route(
+        self, method: str, path: str, query: Mapping[str, str], body: Mapping[str, Any] | None
+    ) -> tuple[str, Args] | None:
+        parts = [urllib.parse.unquote(part) for part in path.strip("/").split("/")]
+        if method == "GET" and len(parts) == 2 and parts[0] in REST_ONE:  # noqa: PLR2004 — коллекция и id
+            return REST_ONE[parts[0]], {"id": parts[1]}
+        tool = REST_MANY.get((method, parts[0])) if len(parts) == 1 else None
+        if tool is None:
+            return None
+        if method == "POST":
+            return tool, _rest_body_args(tool, body or {})
+        args: Args = {name.replace("created_at.", "created_at_"): value for name, value in query.items()}
+        if "limit" in args:
+            args["limit"] = int(args["limit"])
+        return tool, args
+
+    def _rest_once(
+        self, method: str, path: str, query: Mapping[str, str], body: Mapping[str, Any] | None
+    ) -> tuple[int, View]:
+        if method == "GET" and path.strip("/") == "me":
+            return HTTPStatus.OK, copy.deepcopy(self.account)
+        try:
+            routed = self._rest_route(method, path, query, body)
+        except (ValueError, TypeError, AttributeError):
+            return HTTPStatus.BAD_REQUEST, _rest_error(BAD_REQUEST)
+        if routed is None:
+            return HTTPStatus.NOT_FOUND, _rest_error(NO_SUCH_PATH)
+        tool, args = routed
+        self.calls.append((tool, copy.deepcopy(args)))
+        issues = validate_arguments(self._api_tools[tool].get("inputSchema", {}), args, strict=self.strict)
+        if issues:
+            field = issues[0].path.strip("/").replace("/", ".")
+            return HTTPStatus.BAD_REQUEST, _rest_error(("invalid_request", issues[0].server_text(), field))
+        self._settle()
+        try:
+            data = self._handlers[tool](args)
+        except _Refused as refused:
+            status = HTTPStatus.NOT_FOUND if refused.error[0] == "not_found" else HTTPStatus.BAD_REQUEST
+            return status, _rest_error(refused.error)
+        return HTTPStatus.OK, _rest_result(tool, data)
 
     # --- крючки тестов: что делают покупатель и банк ---------------------------------------------
 
@@ -580,7 +753,7 @@ class McpSimulator:
             raise _Refused(OVER_REFUND)
         if self._receipt_total(receipt) != amount:
             raise _Refused(BAD_REFUND_RECEIPT)
-        # Ключа идемпотентности нет: каждый вызов — новый возврат, как 05.12 вживую.
+        # Через MCP ключа идемпотентности нет: каждый вызов — новый возврат, как 05.12 вживую.
         refund = _Refund(self._new_id("", "0015-5001-9000"), payment.id, amount, self.clock.now())
         refund.description = args.get("description")
         self._refunds[refund.id] = refund
@@ -672,3 +845,93 @@ class SimulatorTransport:
             self._lose[tool] -= 1
             raise UnknownOutcomeError("network", "connection_lost", "ответ потерян: сервер вызов выполнил")
         return None if reply is None else dict(json.loads(json.dumps(reply, ensure_ascii=False)))
+
+
+@dataclass(frozen=True)
+class ApiCall:
+    """Запрос к фасаду API, как его увидела бы ЮKassa."""
+
+    method: str
+    path: str
+    key: str | None
+    body: Any
+
+
+class _Reply(urllib.response.addinfourl):
+    msg = "OK"
+
+
+def _http_reply(request: urllib.request.Request, status: int, data: Mapping[str, Any]) -> _Reply:
+    raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    headers = email.message.Message()
+    headers["Content-Type"] = "application/json"
+    if status >= HTTPStatus.BAD_REQUEST:
+        raise urllib.error.HTTPError(
+            request.full_url, status, HTTPStatus(status).phrase, headers, io.BytesIO(raw)
+        )
+    return _Reply(io.BytesIO(raw), headers, request.full_url, code=status)
+
+
+class ApiSimulatorHandler(urllib.request.BaseHandler):
+    """API ЮKassa симулятора для urllib: запрос уходит в `McpSimulator.rest`, ответ приходит как по сети.
+
+    Крючки сбоев: `lose_answer` — касса операцию провела, а ответ потерян; `fail_next` — следующие ответы
+    с кодами 202, 429 или 5xx, касса запрос не провела; `refuse_connection` — запрос не ушёл.
+    """
+
+    def __init__(self, simulator: McpSimulator, *, shop_id: str, secret: str) -> None:
+        self.simulator = simulator
+        self.requests: list[ApiCall] = []
+        self._login = "Basic " + base64.b64encode(f"{shop_id}:{secret}".encode()).decode("ascii")
+        self._lose = 0
+        self._fail: list[int] = []
+        self._refuse = 0
+
+    def opener(self) -> urllib.request.OpenerDirector:
+        """Открыватель без сети и без прокси: только этот обработчик."""
+        director = urllib.request.OpenerDirector()
+        director.add_handler(self)
+        return director
+
+    def lose_answer(self, times: int = 1) -> None:
+        self._lose += times
+
+    def fail_next(self, *statuses: int) -> None:
+        self._fail.extend(statuses)
+
+    def refuse_connection(self, times: int = 1) -> None:
+        self._refuse += times
+
+    def https_open(self, request: urllib.request.Request) -> _Reply:
+        return self._open(request)
+
+    def http_open(self, request: urllib.request.Request) -> _Reply:
+        return self._open(request)
+
+    def _open(self, request: urllib.request.Request) -> _Reply:
+        if self._refuse > 0:
+            self._refuse -= 1
+            raise urllib.error.URLError(ConnectionRefusedError("соединение отклонено"))
+        parts = urllib.parse.urlsplit(request.full_url)
+        path = parts.path.removeprefix("/v3/")
+        raw = request.data
+        body = json.loads(raw) if isinstance(raw, bytes) and raw else None
+        key = request.get_header("Idempotence-key")
+        method = request.get_method()
+        self.requests.append(ApiCall(method, f"{path}?{parts.query}" if parts.query else path, key, body))
+        if request.get_header("Authorization") != self._login:
+            error = ("invalid_credentials", "Login or password is incorrect", "Authorization")
+            return _http_reply(request, HTTPStatus.UNAUTHORIZED, _rest_error(error))
+        if self._fail:
+            status = self._fail.pop(0)
+            reply = (
+                {"type": "processing", "retry_after": 1800}
+                if status == HTTPStatus.ACCEPTED
+                else _rest_error((HTTPStatus(status).phrase.lower().replace(" ", "_"), "Try again later", ""))
+            )
+            return _http_reply(request, status, reply)
+        status, data = self.simulator.rest(method, path, dict(urllib.parse.parse_qsl(parts.query)), body, key)
+        if self._lose > 0 and method == "POST":
+            self._lose -= 1
+            raise TimeoutError("ответ потерян: касса запрос выполнила")
+        return _http_reply(request, status, data)

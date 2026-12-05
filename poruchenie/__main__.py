@@ -116,6 +116,14 @@ def check_shop(directory: Path) -> int:
     _say(f"  промокоды: {', '.join(sorted(promos)) or 'нет'}")
     _say(f"  тихие часы: {policy.quiet_start:%H:%M}–{policy.quiet_end:%H:%M}")
     _say(f"  MCP ЮKassa: {shop.mcp.url}; токен в переменной {shop.mcp.token_env} — {token}")
+    if shop.api is None:
+        _say("  API ЮKassa: не подключён (раздел api); на боевом сервере MCP нет чеков и возвратов")
+    else:
+        key = "задан" if os.environ.get(shop.api.key_env) else "не задан"
+        _say(
+            f"  API ЮKassa: магазин {shop.api.shop_id}, ключ в переменной {shop.api.key_env} — {key}; "
+            "платежи, чеки и возвраты идут через API"
+        )
     gateway = shop.mcp.gateway_id or "не задан — платежи идут без субаккаунта"
     _say(f"  субаккаунт (gateway_id): {gateway}")
     _say(f"  приветствие: «{shop.greeting}»" if shop.greeting else "  приветствие: нет")
@@ -127,17 +135,20 @@ def check_shop(directory: Path) -> int:
 
 def run_probe_command(directory: Path, *, live: bool, write: Path | None) -> int:
     """Проба MCP: симулятор без сети или живой сервер MCP ЮKassa; токен — только из окружения."""
-    from poruchenie.mcp import HttpTransport, McpClient  # noqa: PLC0415 — сеть грузится только по команде
+    from poruchenie.kassa_api import kassa_client, kassa_label, kassa_secret_missing  # noqa: PLC0415 — сеть
+    from poruchenie.mcp import McpClient  # noqa: PLC0415
     from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport  # noqa: PLC0415
     from poruchenie.probe import render_markdown, run_probe  # noqa: PLC0415
 
     shop = load_shop(directory)
     if live:
-        if not os.environ.get(shop.mcp.token_env):
-            _say(f"нужен токен MCP в переменной окружения {shop.mcp.token_env}")
+        if (missing := kassa_secret_missing(shop)) is not None:
+            _say(missing)
             return 2
-        client = McpClient(HttpTransport(shop.mcp.url, shop.mcp.token_env))
-        report = run_probe(client, shop, server=shop.mcp.url, now=lambda: datetime.now(UTC), wait=time.sleep)
+        client = kassa_client(shop)
+        report = run_probe(
+            client, shop, server=kassa_label(shop), now=lambda: datetime.now(UTC), wait=time.sleep
+        )
     else:
         clock = FakeClock()
         simulated = McpClient(SimulatorTransport(McpSimulator(clock)), sleep=lambda _: None)
@@ -155,21 +166,25 @@ def run_probe_command(directory: Path, *, live: bool, write: Path | None) -> int
 
 def run_owner_live(directory: Path, *, hours: float) -> int:
     """Сводка по тестовому магазину за `hours` часов: только чтения, ничего не создаёт и не меняет."""
-    from poruchenie.mcp import HttpTransport, McpClient  # noqa: PLC0415 — сеть грузится только по команде
+    from poruchenie.kassa_api import kassa_client, kassa_label, kassa_secret_missing  # noqa: PLC0415 — сеть
+    from poruchenie.mcp_schema import PRODUCTION_HINT  # noqa: PLC0415
     from poruchenie.owner import ReadOnly, build_report, render  # noqa: PLC0415
 
     shop = load_shop(directory)
-    if not os.environ.get(shop.mcp.token_env):
-        _say(f"нужен токен MCP в переменной окружения {shop.mcp.token_env}")
+    if (missing := kassa_secret_missing(shop)) is not None:
+        _say(missing)
         return 2
     if not 0 < hours <= MAX_REPORT_HOURS:
         _say(f"--since: от 0 до {MAX_REPORT_HOURS} часов")
         return 2
-    client = McpClient(HttpTransport(shop.mcp.url, shop.mcp.token_env))
-    pinned = "совпадает со снимком" if client.connect().matches else "отличается от снимка"
+    client = kassa_client(shop)
+    tools = client.connect()
+    pinned = "совпадает со снимком" if tools.matches else "отличается от снимка"
     now = datetime.now(UTC)
     report = build_report(ReadOnly(client), since=now - timedelta(hours=hours), now=now)
-    _say(f"Сводка «{shop.name}» за {hours:g} ч, касса {shop.mcp.url}; tools/list {pinned}.")
+    _say(f"Сводка «{shop.name}» за {hours:g} ч, касса {kassa_label(shop)}; tools/list {pinned}.")
+    if tools.production_server:
+        _say(f"Внимание: {PRODUCTION_HINT}.")
     for line in render(report):
         _say(line)
     return 1 if report.incomplete else 0
@@ -186,6 +201,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
 
+def _kassa_secret_missing(shop: Shop) -> str | None:
+    from poruchenie.kassa_api import kassa_secret_missing  # noqa: PLC0415 — сеть грузится только по команде
+
+    return kassa_secret_missing(shop)
+
+
 def _demo(*, live: bool, lose_answer: bool, journal_path: Path | None = None) -> int:
     from poruchenie.demo import run_demo  # noqa: PLC0415 — сценарий грузится только по команде
     from poruchenie.gateway import GatewayError  # noqa: PLC0415
@@ -194,8 +215,8 @@ def _demo(*, live: bool, lose_answer: bool, journal_path: Path | None = None) ->
     if live and lose_answer:
         _say("потерю ответа показывает симулятор: запустите без --live")
         return 2
-    if live and not os.environ.get(load_shop(DEMO_SHOP).mcp.token_env):
-        _say(f"нужен токен MCP в переменной окружения {load_shop(DEMO_SHOP).mcp.token_env}")
+    if live and (missing := _kassa_secret_missing(load_shop(DEMO_SHOP))) is not None:
+        _say(missing)
         return 2
     if journal_path is None:
         return run_demo(_say, live=live, lose_answer=lose_answer)

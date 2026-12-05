@@ -172,7 +172,7 @@ def test_live_report_runs_on_a_server_that_answers_like_the_shop(
                 calls.append(str((message.get("params") or {}).get("name")))
             return super().exchange(message)
 
-    def transport(url: str, token_env: str) -> Spy:
+    def transport(url: str, token_env: str, **_: object) -> Spy:
         assert url == "https://mcp.yookassa.ru"
         assert token_env == "POR_MCP_TOKEN_FLOWERS"
         return Spy(simulator)

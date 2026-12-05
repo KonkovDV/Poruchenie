@@ -20,7 +20,7 @@ from typing import Any
 
 from poruchenie.mandate import new_mandate_id
 from poruchenie.mcp import McpClient, Outcome, fetch_all
-from poruchenie.mcp_schema import ToolsReport
+from poruchenie.mcp_schema import PRODUCTION_HINT, ToolsReport
 from poruchenie.money import format_amount
 from poruchenie.pricing import CartItem, PricedCart, price_cart
 from poruchenie.receipt import Customer, build_receipt, payment_arguments
@@ -104,6 +104,8 @@ def _tools_fact(report: ToolsReport) -> Fact:
     else:
         missing, changed, added = list(report.missing), list(report.changed), list(report.added)
         seen = f"расхождение: нет {missing}, изменены {changed}, новые {added}"
+        if report.production_server:
+            seen += f"; {PRODUCTION_HINT}"
     return Fact(
         "tools/list",
         "initialize и список инструментов",

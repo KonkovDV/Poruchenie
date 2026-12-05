@@ -33,6 +33,7 @@ from poruchenie.demo_dialog import ORDER_PHRASES, SHOWCASE_PRICES, order_script,
 from poruchenie.dialog import CONFIRM, TOOLS, Dialog
 from poruchenie.gateway import Intent, Ledger, Sent, refusal, search_arguments, send, settle
 from poruchenie.journal import Journal
+from poruchenie.kassa_api import kassa_client, kassa_label
 from poruchenie.links import payment_link_problem
 from poruchenie.llm_sim import ScriptedModel
 from poruchenie.mandate import (
@@ -44,7 +45,7 @@ from poruchenie.mandate import (
     new_mandate_id,
     record,
 )
-from poruchenie.mcp import HttpTransport, McpClient, Outcome
+from poruchenie.mcp import McpClient, Outcome
 from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport, WallClock
 from poruchenie.money import format_amount
 from poruchenie.nlu import clarify, parse
@@ -124,7 +125,7 @@ class Stand:
             if self.lose_answer:
                 raise DemoError("потерю ответа показывает симулятор, на живой кассе её не заказать")
             self.clock = WallClock()
-            self.client = McpClient(HttpTransport(self.shop.mcp.url, self.shop.mcp.token_env))
+            self.client = kassa_client(self.shop)
         elif isinstance(self.clock, FakeClock):
             self.simulator = McpSimulator(self.clock)
             transport = SimulatorTransport(self.simulator)
@@ -326,8 +327,8 @@ def run_purchase(stand: Stand) -> int:
     """Покупка на готовом стенде: от подключения к MCP до «Оплачено» и проверки журнала."""
     report = stand.client.connect()
     pinned = "совпадает со снимком" if report.matches else "отличается от снимка"
-    server = stand.shop.mcp.url if stand.live else "симулятор сервера ЮKassa"
-    stand.say(f"Магазин «{stand.shop.name}». Сервер MCP — {server}; tools/list {pinned}.")
+    server = kassa_label(stand.shop) if stand.live else "симулятор сервера ЮKassa"
+    stand.say(f"Магазин «{stand.shop.name}». Касса — {server}; tools/list {pinned}.")
     cart, receiving = _cart(stand)
     mandate = _mandate(stand, cart, receiving)
     payment_id = _payment(stand, mandate, cart)

@@ -8,6 +8,7 @@ import pytest
 from poruchenie.mcp_schema import (
     ALL_TOOLS,
     MONEY_TOOLS,
+    PRODUCTION_SNAPSHOT_PATH,
     PRODUCTION_TOOLS,
     SCENARIOS,
     SNAPSHOT_PATH,
@@ -232,11 +233,25 @@ def test_changed_money_tool_is_reported_for_a_money_stop() -> None:
 
 
 def test_production_server_without_refunds_and_receipts() -> None:
-    live = [tool for tool in load_snapshot() if tool["name"] in PRODUCTION_TOOLS]
+    """Живой tools/list боевого сервера 05.12: семь инструментов, у платежа и счёта нет чека."""
+    live = load_snapshot(PRODUCTION_SNAPSHOT_PATH)
+    assert {tool["name"] for tool in live} == set(PRODUCTION_TOOLS)
     report = compare_tools(load_snapshot(), live)
     assert report.missing == ("create_refund", "get_receipts")
-    assert report.money_tools_touched == ("create_refund",)
+    assert report.changed == (
+        "create_invoice",
+        "create_payment",
+        "get_payment",
+        "get_payments",
+        "get_refund",
+        "get_refunds",
+    )
+    assert report.money_tools_touched == ("create_invoice", "create_payment", "create_refund")
     assert set(report.disabled_scenarios) == set(SCENARIOS)
+    assert report.production_server and not compare_tools(load_snapshot(), load_snapshot()).production_server
+    production = {tool["name"]: tool["inputSchema"]["properties"] for tool in live}
+    assert "receipt" not in production["create_payment"] and "receipt" not in production["create_invoice"]
+    assert "next_cursor" in production["get_payments"] and "cursor" not in production["get_payments"]
 
 
 def test_snapshot_loader_rejects_other_files(tmp_path: Path) -> None:

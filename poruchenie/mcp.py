@@ -6,9 +6,11 @@
 
 У каждого вызова ровно один исход: `ok` — результат; `refused` — сервер отказал, ошибка с категорией;
 `unknown` — запрос ушёл, а ответа нет (таймаут, обрыв, 5xx), операция могла пройти; `not_sent` —
-запрос не ушёл. Чтение при сбое повторяется с растущей паузой; денежный инструмент не повторяется
-никогда: защиты от дублей на сервере нет. Перед отправкой аргументы сверяются с живой схемой,
-а при старте и по запросу живой `tools/list` сверяется с закреплённым снимком.
+запрос не ушёл. Чтение при сбое повторяется с растущей паузой. Денежный вызов через сервер MCP не
+повторяется никогда: защиты от дублей там нет. Через API ЮKassa денежный запрос несёт ключ
+идемпотентности, и повтор с тем же ключом операцию второй раз не проводит (`kassa_api.py`). Перед
+отправкой аргументы сверяются с живой схемой, а при старте и по запросу живой `tools/list` сверяется
+с закреплённым снимком.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from http import HTTPStatus
-from typing import IO, Any, Final, Literal, Protocol, override
+from typing import IO, Any, Final, Literal, Protocol, override, runtime_checkable
 
 from poruchenie import __version__
 from poruchenie.mcp_errors import (
@@ -96,7 +98,14 @@ class Transport(Protocol):
     def set_protocol_version(self, version: str) -> None: ...
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
+@runtime_checkable
+class KeyedTransport(Protocol):
+    """Транспорт с ключом идемпотентности: повтор денежного запроса с тем же ключом касса не проводит."""
+
+    def exchange_keyed(self, message: Mapping[str, Any], key: str | None) -> dict[str, Any] | None: ...
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
     """POST за редиректом не идёт: urllib превратил бы его в GET без тела."""
 
     @override
@@ -131,7 +140,7 @@ def _check_url(url: str) -> bool:
     return False
 
 
-def _retry_after(value: str | None) -> float | None:
+def retry_after(value: str | None) -> float | None:
     try:
         return None if value is None else min(max(float(value), 0.0), MAX_RETRY_AFTER)
     except ValueError:
@@ -150,7 +159,7 @@ def _status_error(exc: urllib.error.HTTPError) -> Exception:
         )
     detail = " ".join(body.split())[:300]
     return HttpRefusedError(
-        exc.code, f"HTTP {exc.code} {detail}".strip(), _retry_after(exc.headers.get("Retry-After"))
+        exc.code, f"HTTP {exc.code} {detail}".strip(), retry_after(exc.headers.get("Retry-After"))
     )
 
 
@@ -217,7 +226,7 @@ class HttpTransport:
         self._timeout = timeout
         self._protocol: str | None = None
         self._session: str | None = None
-        handlers: list[urllib.request.BaseHandler] = [_NoRedirect()]
+        handlers: list[urllib.request.BaseHandler] = [NoRedirect()]
         if local:  # к своей машине — напрямую, мимо прокси из окружения
             handlers.append(urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
@@ -303,7 +312,7 @@ def _structured(result: Mapping[str, Any], texts: Sequence[str]) -> Mapping[str,
 
 def _http_refusal(exc: HttpRefusedError) -> ToolError:
     if exc.status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
-        return ToolError("auth", f"http_{exc.status}", f"{exc}: проверьте токен MCP магазина")
+        return ToolError("auth", f"http_{exc.status}", f"{exc}: проверьте токен или ключ кассы магазина")
     if exc.status == HTTPStatus.TOO_MANY_REQUESTS:
         return ToolError("rate_limit", "http_429", str(exc), retry_after=exc.retry_after)
     return ToolError("http", f"http_{exc.status}", str(exc))
@@ -340,6 +349,11 @@ class McpClient:
     @property
     def report(self) -> ToolsReport | None:
         return self._report
+
+    @property
+    def idempotent(self) -> bool:
+        """Денежный запрос уходит с ключом идемпотентности: так работает API ЮKassa, а сервер MCP — нет."""
+        return isinstance(self._transport, KeyedTransport)
 
     @property
     def money_stopped(self) -> tuple[str, ...]:
@@ -446,6 +460,17 @@ class McpClient:
 
     def call(self, tool: str, arguments: Mapping[str, Any]) -> Outcome:
         """Вызов инструмента. Чтение при сбое повторяется с паузой; деньги — одна отправка, без повторов."""
+        return self._call(tool, arguments, None)
+
+    def call_keyed(self, tool: str, arguments: Mapping[str, Any], key: str) -> Outcome:
+        """Денежный вызов с ключом идемпотентности операции.
+
+        Если транспорт ключ несёт (API ЮKassa), сбой пережидается повтором с тем же ключом: касса вернёт
+        первую операцию, а не проведёт вторую. Без ключа (сервер MCP) — одна отправка, как у `call`.
+        """
+        return self._call(tool, arguments, key if self.idempotent else None)
+
+    def _call(self, tool: str, arguments: Mapping[str, Any], key: str | None) -> Outcome:
         blocked = self._blocked(tool)
         if blocked is not None:
             return _fail("not_sent", tool, blocked)
@@ -455,17 +480,17 @@ class McpClient:
             detail = "; ".join(issue.explain() for issue in issues) or "у инструмента нет inputSchema"
             field = issues[0].path.strip("/").replace("/", ".") if issues else None
             return _fail("not_sent", tool, ToolError("local_schema", "arguments", detail, field or None))
-        outcome = self._call_once(tool, arguments)
-        pauses = () if tool in MONEY_TOOLS else READ_RETRY_PAUSES
+        outcome = self._call_once(tool, arguments, key)
+        pauses = READ_RETRY_PAUSES if tool not in MONEY_TOOLS or key is not None else ()
         for attempt, pause in enumerate(pauses, start=2):
             if not _transient(outcome):
                 break
             hint = outcome.error.retry_after if outcome.error else None
             self._sleep(max(pause, hint or 0.0))
-            outcome = replace(self._call_once(tool, arguments), attempts=attempt)
+            outcome = replace(self._call_once(tool, arguments, key), attempts=attempt)
         return outcome
 
-    def _call_once(self, tool: str, arguments: Mapping[str, Any]) -> Outcome:
+    def _call_once(self, tool: str, arguments: Mapping[str, Any], key: str | None = None) -> Outcome:
         self._next_id += 1
         request_id = self._next_id
         message = {
@@ -475,7 +500,10 @@ class McpClient:
             "params": {"name": tool, "arguments": dict(arguments)},
         }
         try:
-            reply = self._transport.exchange(message)
+            if key is not None and isinstance(self._transport, KeyedTransport):
+                reply = self._transport.exchange_keyed(message, key)
+            else:
+                reply = self._transport.exchange(message)
         except NotSentError as exc:
             return _fail("not_sent", tool, ToolError(exc.category, "not_sent", str(exc)))
         except UnknownOutcomeError as exc:
@@ -513,6 +541,13 @@ class McpClient:
 
 class Caller(Protocol):
     def call(self, tool: str, arguments: Mapping[str, Any]) -> Outcome: ...
+
+
+@runtime_checkable
+class KeyedCaller(Protocol):
+    """Касса, которой шлюз передаёт ключ идемпотентности денежной операции."""
+
+    def call_keyed(self, tool: str, arguments: Mapping[str, Any], key: str) -> Outcome: ...
 
 
 Stop = Literal["end", "cursor_repeat", "first_id_repeat", "page_cap", "error"]

@@ -126,14 +126,22 @@ def test_any_valid_card_is_masked(body: str, sep: str) -> None:
     assert PiiVault().mask(text) == "оплачу картой [КАРТА], спасибо"
 
 
+# Номер заказа — до девяти цифр. 10 и 12 цифр с верной контрольной суммой — это ИНН, 11 — СНИЛС, и такой
+# «номер» маскируется намеренно (см. ниже); номера заказов агента — вида M-7E16D7941E, с ними не совпадают.
 @given(
     price=st.integers(min_value=1, max_value=10**9),
-    order=st.integers(min_value=0, max_value=10**12 - 1),
+    order=st.integers(min_value=0, max_value=10**9 - 1),
     sep=st.sampled_from([" ", "\u00a0", ""]),
 )
 def test_prices_and_order_numbers_stay(price: int, order: int, sep: str) -> None:
     text = f"Заказ № {order}: итого {price:,} ₽".replace(",", sep)
     assert PiiVault().mask(text) == text
+
+
+def test_digits_with_a_valid_checksum_are_masked_even_as_an_order_number() -> None:
+    """Найдено генератором: верные ИНН физлица и СНИЛС; лучше закрыть лишнее, чем пропустить."""
+    assert PiiVault().mask("Заказ № 111300006029: итого 1 ₽") == "Заказ № [ИНН]: итого 1 ₽"
+    assert PiiVault().mask("Заказ № 30328569964: итого 1 ₽") == "Заказ № [СНИЛС]: итого 1 ₽"
 
 
 @pytest.mark.parametrize(
