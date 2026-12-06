@@ -542,7 +542,9 @@ def test_dialog_command(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.
     assert "Метка подмены: служебная метка, просьба сменить правила" in out
     assert "сумма не из расчёта кода — второй проход взят, только если нарушений меньше" in out
     assert "Отказ от списаний распознал словарь до модели — модель не вызывалась." in out
-    assert "Вопрос о деньгах распознал словарь до модели" in out and "«Проверка чеков»: ФН " in out
+    # Касса показа — симулятор тестового магазина: чек там имитация, номеров для ФНС нет.
+    assert "Вопрос о деньгах распознал словарь до модели" in out and "в тестовой кассе ЮKassa" in out
+    assert "«Проверка чеков»" not in out
     assert "Бюджет разговора исчерпан" in out and "Агент (правила)" in out
     assert "на оплаченный заказ" in out and "цепочка и HMAC — целы" in out
     assert INJECTION in out
@@ -607,14 +609,16 @@ def test_scripted_model_is_the_real_client_with_a_script() -> None:
 
 
 def test_total_over_the_buyers_budget_is_said_before_the_confirm_button() -> None:
-    """«Букет до 3000»: букет за 2 990 ₽ в бюджете, а с доставкой итог 3 340 ₽ — это сказано заранее."""
+    """«Букет до 3000»: букет за 2 990 ₽ в бюджете, а с доставкой итог 3 340 ₽ — это сказано заранее.
+
+    Сам бюджет код не повторяет: из «бюджета 1 ₽» в ответе вышла бы цитата «1 ₽».
+    """
     stand = Stand(model=False)
     stand.dialog.hear(ORDER_PHRASES[0])
     second = stand.dialog.hear(ORDER_PHRASES[1])
-    assert (
-        "Итог 3\u00a0340\u00a0₽ выше вашего бюджета 3\u00a0000\u00a0₽ на 340\u00a0₽, с доставкой 350\u00a0₽."
-        in second.text
-    )
+    over = "Итог 3\u00a0340\u00a0₽ — на 340\u00a0₽ выше вашего бюджета, с доставкой 350\u00a0₽."
+    assert over in second.text
+    assert "3\u00a0000" not in second.text
     assert second.buttons == (CONFIRM,)
 
 
@@ -660,7 +664,7 @@ def test_new_address_or_time_after_the_card_needs_a_new_confirmation(change: str
 def test_nothing_in_budget_is_said_and_a_yes_takes_the_nearest() -> None:
     stand = Stand(model=False)
     first = stand.dialog.hear("пионы до 1000, доставка ул. Садовая, д. 5 к утру, чек на anna@example.ru")
-    assert first.text.replace("\u00a0", " ").startswith("В бюджет до 1 000 ₽ это не помещается")
+    assert first.text.startswith("В ваш бюджет это не помещается") and "1\u00a0000" not in first.text
     assert CONFIRM not in first.buttons and stand.dialog.cart is None
     reply = stand.dialog.hear("подойдёт")
     assert stand.dialog.cart is not None and [line.sku for line in stand.dialog.cart.lines] == ["peony-7"]

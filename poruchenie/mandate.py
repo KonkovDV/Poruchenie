@@ -82,6 +82,8 @@ class Receiving:
         way = "доставка" if self.way == "delivery" else "самовывоз"
         if self.day is None:
             return way
+        if self.start is not None and self.start == self.end:  # «завтра в 10» — точное время, а не окно
+            return f"{way} {self.day:%d.%m} в {self.start:%H:%M}"
         start = f" с {self.start:%H:%M}" if self.start else ""
         end = f" до {self.end:%H:%M}" if self.end else ""
         return f"{way} {self.day:%d.%m}{start}{end}"

@@ -141,6 +141,15 @@ def test_receiving_is_signed_and_its_time_leads_the_payment_description() -> Non
     assert err.value.code == "BAD_SIGNATURE"  # срок доставки нельзя переписать после подтверждения
 
 
+def test_an_exact_time_reads_as_one_moment_not_as_a_window() -> None:
+    # «заберу завтра в 10» разбор кладёт как окно 10:00–10:00; «с 10:00 до 10:00» в описании платежа
+    # плательщик прочёл бы как ошибку — точное время пишется одним моментом.
+    pickup = Receiving("pickup", day=date(2026, 12, 6), start=time(10), end=time(10))
+    assert pickup.label() == "самовывоз 06.12 в 10:00"
+    window = Receiving("delivery", day=date(2026, 12, 6), start=time(10), end=time(12))
+    assert window.label() == "доставка 06.12 с 10:00 до 12:00"
+
+
 def test_mandate_of_version_one_has_no_receiving() -> None:
     assert Receiving.from_document(None) is None
     assert Receiving.from_document({"way": "teleport"}) is None

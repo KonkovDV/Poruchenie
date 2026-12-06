@@ -95,11 +95,85 @@ def test_buyer_reaches_paid_through_the_stand(server: tuple[str, int]) -> None:
     _, _, state = request(server, "POST", "/api/pay", {"id": visit})
     assert state["paid"] is True
     owner = plain("\n".join(state["owner"]))
-    assert "шлюз: намерение записано до вызова кассы" in owner
+    assert "нажато «Подтверждаю»: шлюз записал намерение платежа до вызова кассы" in owner
     assert "3 340 ₽" in owner
     assert "«Оплачено» — после чека" in owner
     assert owner.endswith("цепочка и HMAC — целы")
     assert "ул. Садовая" not in owner, "адреса в журнале нет"
+    # У заказа один номер — тот, что на карточке; время — магазина, как на карточке и в «Оплачено».
+    mandate = cards(state)[-1].split(":", 1)[0].removeprefix("Поручение ")
+    assert "D-" not in owner and all(f"({mandate}" in line for line in state["owner"][:-1])
+    assert all(line.startswith("15:") for line in state["owner"][:-1])  # симулятор: 12:00 UTC, магазин UTC+3
+
+
+def _bubbles(state: dict[str, Any]) -> list[dict[str, Any]]:
+    return [bubble for step in state["steps"] for bubble in step["bubbles"]]
+
+
+def _notes(state: dict[str, Any]) -> list[str]:
+    return [note for step in state["steps"] for note in step["notes"]]
+
+
+def _paid_visit(stand: Stand) -> tuple[str, dict[str, Any]]:
+    visit = stand.start()["id"]
+    stand.say(visit, ORDER)
+    stand.say(visit, DELIVERY)
+    stand.press(visit, CONFIRM)
+    return visit, stand.pay(visit)
+
+
+def test_without_a_model_the_code_column_does_not_speak_of_one() -> None:
+    """Модели на стенде нет — колонка кода не пишет, что модель что-то получила или увидела."""
+    stand = Stand()
+    visit = stand.start()["id"]
+    stand.say(visit, ORDER)
+    stand.say(visit, DELIVERY)
+    state = stand.say(visit, INJECTION)
+    notes = _notes(state)
+    assert not any("Модель получила" in note or note.startswith("Модель видит") for note in notes)
+    assert "Метка подмены: служебная метка. Модель не вызывалась." in notes
+    history = "В истории разговора, которую увидела бы модель: «доставка, [АДРЕС]"
+    assert any(note.startswith(history) for note in notes)
+    assert "Начало ответа — строка кода на подмену: корзина и итог не изменились." in notes
+
+
+def test_sums_in_the_chat_keep_no_break_spaces() -> None:
+    """«3 340 ₽» не переносится посередине: неразрывные пробелы доходят до страницы."""
+    stand = Stand()
+    visit = stand.start()["id"]
+    stand.say(visit, ORDER)
+    state = stand.say(visit, DELIVERY)
+    [cart] = [bubble["text"] for bubble in _bubbles(state) if bubble["text"].startswith("Корзина:")]
+    assert "итог 3\u00a0340\u00a0₽" in cart and "итог 3 340" not in cart
+
+
+def test_the_simulator_link_says_it_is_one() -> None:
+    stand = Stand()
+    visit = stand.start()["id"]
+    stand.say(visit, ORDER)
+    stand.say(visit, DELIVERY)
+    state = stand.press(visit, CONFIRM)
+    [link] = [bubble for bubble in _bubbles(state) if bubble["text"].startswith("Ссылка на оплату:")]
+    assert "ссылка симулятора ЮKassa" in link["meta"] and "Касса тестовая" in link["text"]
+
+
+def test_after_payment_a_new_order_starts_on_the_stand_as_in_telegram() -> None:
+    """Раньше стенд звал «напишите, что нужно» и по кругу отвечал тем же. Теперь новая реплика с товаром
+    начинает новый заказ, а вопрос о чеке прошлого отвечает его разговор."""
+    stand = Stand()
+    visit, state = _paid_visit(stand)
+    assert state["paid"] is True
+    state = stand.say(visit, "ещё один букет пионов до 3000 к утру")
+    assert state["paid"] is False and state["can_pay"] is False
+    assert any(note.startswith("Прошлый заказ оплачен") for note in _notes(state))
+    state = stand.say(visit, DELIVERY)
+    assert state["buttons"] == [CONFIRM] and len(cards(state)) == 2
+    first, second = (card.split(":", 1)[0] for card in cards(state))
+    assert first != second, "новый заказ — новое поручение"
+    state = stand.say(visit, "пришлите чек")
+    answer = plain(_bubbles(state)[-1]["text"])
+    assert answer.startswith("Оплачено 3 340 ₽ в тестовой кассе ЮKassa")  # о прошлом, оплаченном заказе
+    assert state["buttons"] == [CONFIRM], "у нового заказа кнопка на месте"
 
 
 def test_a_visit_started_in_one_thread_goes_on_in_another() -> None:

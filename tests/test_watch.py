@@ -21,6 +21,8 @@ from poruchenie.watch import (
     EXPIRED_FACT,
     EXPIRED_TEXT,
     MONEY_RECEIVED_TEXT,
+    PAID_REGISTERED_TEXT,
+    PAID_TEST_TEXT,
     PAID_TEXT,
     PAYMENT_POLLS,
     RECEIPT_POLLS,
@@ -55,13 +57,14 @@ def _watch(start: datetime = NOON_MSK, payment_id: str = "pay-1") -> PaymentWatc
 
 
 def _payment(status: str, payment_id: str = "pay-1", **changes: Any) -> dict[str, Any]:
-    """Платёж так, как его отдаёт get_payment: по аргументам, ушедшим в create_payment."""
+    """Платёж так, как его отдаёт get_payment API ЮKassa боевого магазина: по аргументам create_payment."""
     return {
         "id": payment_id,
         "status": status,
         "amount": dict(ARGUMENTS["amount"]),
         "description": ARGUMENTS["description"],
         "created_at": "2026-12-05T09:00:00.000Z",
+        "test": False,
     } | changes
 
 
@@ -171,6 +174,27 @@ def test_paid_message_carries_the_fields_for_the_tax_service_app() -> None:
         [_receipt("succeeded", fiscal_attribute="нет")], NOON_MSK + timedelta(seconds=30)
     )
     assert paid.text == PAID_TEXT
+
+
+def test_a_test_kassa_paid_message_calls_the_receipt_an_imitation() -> None:
+    """Тестовый магазин ЮKassa чек только имитирует: номера для ФНС покупателю не показываются."""
+    watch = _watch()
+    watch.observe_payment(_payment("succeeded", test=True), NOON_MSK)
+    [paid] = watch.observe_receipts([_receipt("succeeded", **FISCAL)], NOON_MSK + timedelta(seconds=30))
+    assert paid.text == PAID_TEST_TEXT
+    assert "ФН " not in paid.text
+    assert "Проверка чеков" not in paid.text
+    assert watch.stage == "paid"
+
+
+def test_without_the_kassa_mode_the_paid_message_promises_no_letter() -> None:
+    """Сервер MCP режима кассы не отдаёт: письмо не обещается, номера для ФНС — если касса их дала."""
+    mcp = {key: value for key, value in _payment("succeeded").items() if key != "test"}
+    watch = _watch()
+    watch.observe_payment(mcp, NOON_MSK)
+    [paid] = watch.observe_receipts([_receipt("succeeded")], NOON_MSK + timedelta(seconds=30))
+    assert paid.text == PAID_REGISTERED_TEXT
+    assert "почт" not in paid.text and "тестов" not in paid.text
 
 
 def test_one_reminder_then_new_link_once_the_kassa_closes_the_old_one() -> None:

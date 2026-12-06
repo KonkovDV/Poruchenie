@@ -34,6 +34,8 @@ _SPACES = str.maketrans(dict.fromkeys("\u00a0\u2007\u2009\u200a\u202f", " "))  #
 MAX_TEXT = 2000  # длиннее реплик не бывает; хвост не читаем
 MAX_NUMBER = 999  # больше — уже не количество
 BARE_BUDGET_FROM = Decimal(100)  # «до 12» без рублей — время, «до 500» — деньги
+TIME_EXAMPLE = "«завтра к 10»"  # пример времени в вопросе правил: разбор понимает его сразу
+PICKUP_EXAMPLE = "«завтра в 10»"
 THOUSAND = 1000
 TITLE_WEIGHT = 2  # слово из названия весит больше тега-описания
 VARIANT_WEIGHT = 3  # число из названия («25 роз») решает больше цвета
@@ -1051,8 +1053,9 @@ def _over_budget(shop: Shop, intent: Intent) -> str | None:
     if offer is None or intent.budget is None:
         return None
     product = shop.catalog[offer.sku]
+    # Бюджет покупателя не повторяем: обрезанный снимок «…до 1 ₽…» выглядел бы как согласие.
     return (
-        f"В бюджет до {display_rub(intent.budget)} это не помещается: ближайшее — «{product.title}» "
+        f"В ваш бюджет это не помещается: ближайшее — «{product.title}» "
         f"за {display_rub(product.price * offer.qty)}. Подойдёт, или подобрать другое в пределах бюджета?"
     )
 
@@ -1072,12 +1075,22 @@ def clarify(shop: Shop, intent: Intent) -> tuple[str, ...]:
             over or "Что выбрать: " + "; ".join(_variants(shop, c) for c in intent.choices) + "?"
         )
     no_time = "time" in intent.missing
+    # Без времени кнопки «Подтверждаю» нет: пример показывает, какой ответ разбор поймёт сразу.
     if intent.fulfillment is None:
-        tail = "Напишите время, а для доставки — адрес." if no_time else "Для доставки напишите адрес."
+        tail = (
+            f"Напишите время — например, {TIME_EXAMPLE}, а для доставки — адрес."
+            if no_time
+            else "Для доставки напишите адрес."
+        )
         questions.append(f"Доставить или заберёте сами? {tail}")
     elif "address" in intent.missing:
-        questions.append("Куда и к какому времени доставить?" if no_time else "Куда доставить?")
+        when = f" Время — например, {TIME_EXAMPLE}." if no_time else ""
+        questions.append(f"Куда и к какому времени доставить?{when}" if no_time else "Куда доставить?")
     elif no_time:
         delivery = intent.fulfillment == "delivery"
-        questions.append("К какому времени доставить?" if delivery else "Когда заберёте?")
+        questions.append(
+            f"К какому времени доставить? Например: {TIME_EXAMPLE}."
+            if delivery
+            else f"Когда заберёте? Например: {PICKUP_EXAMPLE}."
+        )
     return tuple(questions)

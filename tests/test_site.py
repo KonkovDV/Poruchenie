@@ -117,7 +117,7 @@ def test_browser_entry_point_buys_to_paid() -> None:
     state = act(call, "/api/pay", {"id": visit})
     assert state["paid"] is True
     texts = [plain(bubble["text"]) for step in state["steps"] for bubble in step["bubbles"]]
-    assert any(text.startswith("Оплачено.") for text in texts)
+    assert any(text.startswith("Оплачено в тестовой кассе ЮKassa") for text in texts)  # чек — имитация
     owner = plain("\n".join(state["owner"]))
     assert "«Оплачено» — после чека" in owner
     assert owner.endswith("цепочка и HMAC — целы")

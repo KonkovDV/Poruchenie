@@ -58,6 +58,7 @@ from poruchenie.watch import (
     EXPIRED_FACT,
     EXPIRED_TEXT,
     MONEY_RECEIVED_TEXT,
+    PAID_TEST_TEXT,
     PAID_TEXT,
     REMINDER_TEXT,
 )
@@ -247,11 +248,18 @@ class FakeTelegram(urllib.request.HTTPSHandler):
 
 
 class Stand:
-    """Бот магазина цветов с подменным Bot API, симулятором кассы и подменными часами."""
+    """Бот магазина цветов с подменным Bot API, симулятором кассы и подменными часами.
 
-    def __init__(self, *, staff: int | None = STAFF, model: ScriptedModel | None = None) -> None:
+    Касса по умолчанию боевая: так работает магазин. `test=True` — тестовый магазин ЮKassa, где чек
+    только имитация.
+    """
+
+    def __init__(
+        self, *, staff: int | None = STAFF, model: ScriptedModel | None = None, test: bool = False
+    ) -> None:
         self.clock = FakeClock()
         self.simulator = McpSimulator(self.clock)
+        self.simulator.account["test"] = test
         self.transport = SimulatorTransport(self.simulator)
         self.client = McpClient(self.transport, sleep=lambda _: None)
         self.client.connect()
@@ -554,6 +562,17 @@ def test_watch_alarms_reach_the_staff_chat() -> None:
     stand.wait(6 * 60)
     alarm = [text for text in stand.texts(STAFF) if text.startswith(f"Чат {BUYER}: Платёж {payment}")]
     assert alarm and not _paid(stand.texts())
+
+
+def test_a_test_kassa_says_the_receipt_is_an_imitation() -> None:
+    """Тестовый магазин ЮKassa чек только имитирует: ни «чек отправлен на почту», ни номеров для ФНС."""
+    stand = Stand(test=True)
+    [link] = stand.click(stand.order())
+    assert "Касса тестовая: платите тестовой картой" in link["text"]
+    stand.click(link)
+    stand.wait(120, until=lambda: PAID_TEST_TEXT in stand.texts())
+    assert not _paid(stand.texts()) and "«Проверка чеков»" not in stand.texts()[-1]
+    assert stand.dialog().paid
 
 
 def _paid(texts: list[str]) -> list[str]:

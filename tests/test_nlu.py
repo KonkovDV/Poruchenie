@@ -9,6 +9,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from poruchenie import nlu
 from poruchenie.nlu import (
     Intent,
     Line,
@@ -229,7 +230,7 @@ def test_clarify_asks_at_most_two_questions_with_catalog_titles() -> None:
     flowers = SHOPS["flowers"]
     assert clarify(flowers, parse(flowers, "пионы", now=NOW)) == (
         "Что выбрать: «Букет из 7 розовых пионов» или «Букет из 15 пионов»?",
-        "Доставить или заберёте сами? Напишите время, а для доставки — адрес.",
+        "Доставить или заберёте сами? Напишите время — например, «завтра к 10», а для доставки — адрес.",
     )
     assert clarify(flowers, parse(flowers, "букет до 2000, доставка к 18", now=NOW)) == (
         "Что подобрать? Например: «15 тюльпанов», «Монобукет хризантем», «Стеклянная ваза».",
@@ -237,11 +238,21 @@ def test_clarify_asks_at_most_two_questions_with_catalog_titles() -> None:
     )
     assert clarify(flowers, parse(flowers, "3 розы, заберу", now=NOW)) == (
         "Что выбрать: «11 красных роз» или «25 роз микс»?",
-        "Когда заберёте?",
+        "Когда заберёте? Например: «завтра в 10».",
     )
     done = parse(flowers, "11 роз, доставка завтра к 9 на ул. Садовая, д. 5", now=NOW)
     assert done.missing == ()
     assert clarify(flowers, done) == ()
+
+
+@pytest.mark.parametrize("example", [nlu.TIME_EXAMPLE, nlu.PICKUP_EXAMPLE])
+def test_the_time_example_in_a_question_is_one_the_parser_understands(example: str) -> None:
+    # Покупатель часто повторяет пример из вопроса слово в слово: правила обязаны понять его сразу,
+    # иначе тот же вопрос вернётся по кругу.
+    when = parse(SHOPS["flowers"], example.strip("«»"), now=NOW).when
+    assert when is not None
+    assert when.day == date(2026, 12, 6)
+    assert time(10) in (when.start, when.end)
 
 
 # Фрагменты для свойств: товары с опечатками, время, бюджет, повтор, адрес и попытки назвать цену.
@@ -343,7 +354,8 @@ def test_nothing_in_budget_is_said_and_the_nearest_is_named() -> None:
     flowers = SHOPS["flowers"]
     intent = parse(flowers, "пионы до 1000", now=NOW)
     question = clarify(flowers, intent)[0].replace("\u00a0", " ")
-    assert question.startswith("В бюджет до 1 000 ₽ это не помещается")
+    assert question.startswith("В ваш бюджет это не помещается")
+    assert "1 000" not in question  # бюджет покупателя код не повторяет: «до 1 ₽» не станет цитатой
     assert "«Букет из 7 розовых пионов» за 2 990 ₽" in question
     assert nearest(flowers, intent) == Line("peony-7", 1)
     assert nearest(flowers, parse(flowers, "розы до 3000", now=NOW)) is None  # есть вариант в бюджете

@@ -43,7 +43,8 @@ def test_agent_watches_every_payment_and_owner_refunds_from_the_card() -> None:
     lines: list[str] = []
     run_owner_day(lines.append)
     text = "\n".join(lines)
-    assert "Агент → покупателю" in text and "«Оплачено. Чек ЮKassa" in text
+    # Симулятор — тестовая касса: чек ЮKassa там имитация, и «Оплачено» так и говорит.
+    assert "Агент → покупателю" in text and "«Оплачено в тестовой кассе ЮKassa" in text
     assert "Агент → владельцу" in text and "чек ЮKassa через 5 мин всё ещё не зарегистрирован" in text
     assert "«Напоминаю об оплате" in text
     assert "оплачено 3340.00 ₽, возвращено 0.00 ₽, можно вернуть 3340.00 ₽." in text

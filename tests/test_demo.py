@@ -16,7 +16,7 @@ def test_demo_goes_from_cart_to_receipt() -> None:
 def test_paid_is_said_only_after_receipt_registered() -> None:
     lines: list[str] = []
     run_demo(lines.append)
-    paid = next(i for i, line in enumerate(lines) if "«Оплачено." in line)
+    paid = next(i for i, line in enumerate(lines) if "Покупателю: «Оплачено" in line)
     registered = next(i for i, line in enumerate(lines) if "чек: succeeded" in line)
     assert registered < paid
     assert not any("Оплачено" in line for line in lines[:registered] if "«Оплачено»" not in line)
@@ -30,7 +30,7 @@ def test_lost_answer_is_found_and_the_purchase_goes_on() -> None:
     assert "Повторно не отправляем" in text
     assert "Второго платежа нет." in text
     assert "Платёж в журнале: intent → sent → unknown → ok" in text
-    assert "«Оплачено." in text
+    assert "Покупателю: «Оплачено" in text
 
 
 def test_lost_answer_leaves_one_payment_on_the_server() -> None:

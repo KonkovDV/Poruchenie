@@ -96,8 +96,13 @@ def alarms(journal: Journal, *, since: datetime) -> list[str]:
         if entry.kind in ALARMS:
             found.append(f"{ALARMS[entry.kind]}: платёж {payload.get('payment_id')} — {payload.get('why')}")
         elif entry.kind == "handoff.requested":
+            who = (
+                "покупатель просит вернуть деньги за оплаченный заказ и ждёт сотрудника"
+                if payload.get("why") == "refund"
+                else "покупатель ждёт сотрудника"
+            )
             waiting[entry.ref] = (
-                f"покупатель ждёт сотрудника: разговор {entry.ref} ({payload.get('channel')}), "
+                f"{who}: разговор {entry.ref} ({payload.get('channel')}), "
                 f"с {str(payload.get('at'))[11:16]} UTC — «{payload.get('quote')}»"
             )
         elif entry.kind == "handoff.resumed":

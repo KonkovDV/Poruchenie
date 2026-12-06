@@ -23,7 +23,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,6 +36,7 @@ import yaml
 from poruchenie.demo_dialog import SHOP_DIR, Showcase, llm_section
 from poruchenie.demo_html import Step
 from poruchenie.dialog import TOOLS, DailyLimit, Model
+from poruchenie.journal import Entry
 from poruchenie.llm import Budget, LlmClient, LlmConfigError, load_llm_config
 from poruchenie.money import display_rub
 from poruchenie.shop import load_shop
@@ -57,10 +58,13 @@ HINTS: Final = (
     "вы бот?",
     "позовите человека",
 )
+# Порядок записей — порядок журнала. Намерение платежа шлюз пишет первым после нажатия, а подтверждение
+# поручения — когда шлюз его принял: иначе отказ шлюза оставил бы в журнале подтверждённое, но не
+# оплачиваемое поручение. Поэтому подписи говорят о нажатии у намерения, а не у подтверждения.
 JOURNAL_LABELS: Final[Mapping[str, str]] = {
     "mandate.issued": "поручение выпущено: корзина, итог и срок подписаны магазином",
-    "mandate.confirmed": "покупатель нажал «Подтверждаю»",
-    "money.intent": "шлюз: намерение записано до вызова кассы",
+    "money.intent": "нажато «Подтверждаю»: шлюз записал намерение платежа до вызова кассы",
+    "mandate.confirmed": "поручение подтверждено: подпись, срок и покупатель сверены",
     "money.sent": "шлюз: вызов кассы отправлен, один раз",
     "money.ok": "шлюз: касса ответила, операция создана",
     "money.failed": "шлюз: касса отказала, денег нет",
@@ -72,6 +76,7 @@ JOURNAL_LABELS: Final[Mapping[str, str]] = {
     "payment.buyer_busy": "прошлый платёж покупателя ещё не ясен: второй не создан",
     "payment.renewed": "ЮKassa закрыла ссылку без оплаты: тот же заказ — новым поручением",
     "handoff.requested": "покупатель позвал человека: агент молчит, владелец видит запись",
+    "handoff.refund": "покупатель просит вернуть оплаченное: возврат решает сотрудник, агент молчит",
     "handoff.resumed": "сотрудник вернул разговор помощнику",
     "nlu.jargon": "словарь магазина перевёл слова покупателя в слова каталога",
 }
@@ -126,16 +131,41 @@ def _step(step: Step) -> dict[str, Any]:
     return {"bubbles": bubbles, "notes": list(step.notes)}
 
 
+def _label(entry: Entry) -> str | None:
+    """Подпись записи журнала для колонки владельца; None — запись туда не выводится."""
+    kind = entry.kind
+    if kind == "handoff.requested" and entry.payload.get("why") == "refund":
+        kind = "handoff.refund"
+    elif kind == "money.intent" and entry.payload.get("kind") != "payment":
+        return "шлюз: намерение возврата записано до вызова кассы"
+    return JOURNAL_LABELS.get(kind)
+
+
+def _order(entry: Entry) -> str | None:
+    """Номер поручения, который покупатель видит на карточке; у шлюза он и есть номер заказа.
+
+    Записи разговора идут под номером разговора «D-…», а поручение в них — в поле `mandate`:
+    у одного заказа в колонке владельца один номер.
+    """
+    mandate = entry.payload.get("mandate")
+    if isinstance(mandate, str):
+        return mandate
+    return entry.ref if entry.ref.startswith("M-") else None
+
+
 def _owner(show: Showcase) -> list[str]:
-    """Колонка владельца: записи журнала денег и что видит владелец."""
+    """Колонка владельца: записи журнала по-человечески — время магазина, номер поручения, сумма."""
+    zone = timezone(timedelta(hours=show.shop.utc_offset_hours))
     lines = []
     for entry in show.journal.entries():
-        label = JOURNAL_LABELS.get(entry.kind)
+        label = _label(entry)
         if label is None:
             continue
         amount = entry.payload.get("amount")
-        money = f", {display_rub(Decimal(amount))}" if isinstance(amount, str) else ""
-        lines.append(f"{entry.at[11:19]} {label} ({entry.ref}{money})")
+        money = display_rub(Decimal(amount)) if isinstance(amount, str) else None
+        tail = ", ".join(part for part in (_order(entry), money) if part)
+        at = datetime.fromisoformat(entry.at).astimezone(zone)
+        lines.append(f"{at:%H:%M:%S} {label}" + (f" ({tail})" if tail else ""))
     problems = show.journal.verify()
     lines.append("Журнал: цепочка и HMAC — " + ("; ".join(problems) if problems else "целы"))
     return lines

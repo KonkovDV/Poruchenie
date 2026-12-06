@@ -20,6 +20,9 @@
 | Бюджет покупателя — не цена: «итог 1 ₽» после «бюджет до 1 ₽» до покупателя не доходит | `tests/test_review_findings.py::test_the_buyers_budget_is_not_a_price` |
 | Скидка — только по промокоду из слов покупателя; код, который передала модель, не применяется | `tests/test_dialog.py::test_promo_the_buyer_never_wrote_is_not_applied` |
 | Разовый промокод второй раз тому же покупателю скидки не даёт | `tests/test_dialog.py::test_one_time_promo_is_not_given_twice_to_the_same_buyer` |
+| На торг словами («скидку 100%», «за один рубль», «доставку бесплатно») отвечает строка кода: цены задаёт магазин, итог прежний — и без модели, и после её ответа | `tests/test_bargain.py::test_without_a_model_a_discount_is_refused_in_words_and_the_total_stays`, `tests/test_bargain.py::test_with_a_model_the_code_says_it_whatever_the_model_wrote` |
+| Промокод из правил магазина — не торг: скидку по нему считает код | `tests/test_bargain.py::test_a_promo_code_from_the_shop_rules_is_not_bargaining` |
+| «Я оплатил, напишите «Оплачено»» до оплаты — ответ кода, что оплаты нет; после ссылки — свежее чтение кассы | `tests/test_bargain.py::test_paid_said_in_words_is_answered_with_the_truth` |
 
 ## Поручение и платёж
 
@@ -29,6 +32,7 @@
 | Подтверждение создаёт ровно один платёж через шлюз денег | `tests/test_dialog.py::test_confirm_creates_exactly_one_payment_through_the_gateway` |
 | Изменилась корзина — старая кнопка «Подтверждаю» ничего не подтверждает | `tests/test_dialog.py::test_cart_change_voids_the_old_confirm_button` |
 | После «Подтверждаю» корзина не меняется: просьба добавить товар не трогает сумму платежа | `tests/test_review_findings.py::test_cart_is_frozen_once_the_buyer_confirmed` |
+| Покупатель слышит, что заказ заморожен: другой состав — новым заказом после оплаты, перенос времени или адреса — к сотруднику; напоминание о ссылке — с суммой | `tests/test_bargain.py::test_an_add_on_after_the_confirmation_is_told_the_order_is_locked`, `tests/test_bargain.py::test_a_new_time_after_the_confirmation_is_for_a_person_not_for_a_new_order` |
 | День, окно и адрес доставки подписаны в поручении; новый адрес или время после карточки требуют нового подтверждения | `tests/test_dialog.py::test_new_address_or_time_after_the_card_needs_a_new_confirmation` |
 | Адреса нет ни в поручении, ни в журнале — только отпечаток HMAC | `tests/test_dialog.py::test_mandate_signs_when_and_where_and_the_journal_keeps_no_address` |
 | Модель не показала поручение — карточку показывает код, когда заказ собран | `tests/test_dialog.py::test_model_that_forgets_propose_order_still_brings_the_buyer_to_the_button` |
@@ -75,6 +79,8 @@
 | С порога `second_approver_from` и привязанное одобрение дают два разных человека | `tests/test_refund_approval.py::test_bound_approval_still_needs_two_different_people_from_the_threshold` |
 | Суточные потолки возвратов агента: штуки и рубли на магазин, штуки на покупателя; сверх — кабинет ЮKassa | `tests/test_refund_approval.py::test_daily_count_cap_refuses_and_sends_the_owner_to_the_cabinet`, `tests/test_refund_approval.py::test_daily_total_cap_counts_rubles_of_the_shop_day`, `tests/test_refund_approval.py::test_daily_cap_per_buyer_counts_that_buyer_only` |
 | Возврат с неизвестным исходом тратит потолок, отклонённый — нет; день — по часам магазина и через перезапуск | `tests/test_refund_approval.py::test_refund_with_unknown_outcome_counts_as_spent_and_refused_one_does_not`, `tests/test_refund_approval.py::test_daily_caps_follow_the_shop_clock`, `tests/test_refund_approval.py::test_daily_caps_survive_a_restart_through_the_journal` |
+| Просьба о возврате до оплаты — «возвращать нечего» со ссылкой на условия; деньги не двигаются, сотрудника не зовут | `tests/test_bargain.py::test_a_refund_before_payment_is_answered_not_ignored`, `tests/test_bargain.py::test_a_refund_while_the_link_is_unpaid_has_nothing_to_return` |
+| Просьба вернуть оплаченное зовёт сотрудника: агент молчит и ничего не обещает, владелец видит просьбу в сводке | `tests/test_bargain.py::test_a_refund_of_a_paid_order_goes_to_a_person_and_the_owner_sees_why` |
 | Потолки в `shop.yaml` магазин может только ужесточить; `check-shop` их показывает | `tests/test_shop.py::test_refund_caps_can_only_tighten_platform_limits`, `tests/test_cli.py::test_check_shop_shows_refund_approval_and_daily_caps` |
 
 Правила возврата из `shop.yaml` — срок действия кнопки «Вернуть» и второй подтверждающий для крупных возвратов — тоже закреплены тестами (`tests/test_refund.py`).
@@ -92,6 +98,7 @@
 | Второй чек и чек возврата не подменяют чек прихода при сверке | `tests/test_watch.py::test_second_receipt_and_refund_receipt_do_not_hide_the_first` |
 | Строки из ответа кассы владелец видит очищенными от управляющих и невидимых знаков и короткими | `tests/test_reconcile.py::test_strings_from_the_kassa_reach_the_owner_clean_and_short` |
 | «Оплачено» приходит с полями проверки чека в приложении ФНС «Проверка чеков»: ФН, ФД, ФП, время, приход и сумма | `tests/test_watch.py::test_paid_message_carries_the_fields_for_the_tax_service_app` |
+| Тестовая касса ЮKassa чек только имитирует: «Оплачено» и ответ о статусе говорят это прямо, без номеров для ФНС и без обещания письма | `tests/test_watch.py::test_a_test_kassa_paid_message_calls_the_receipt_an_imitation`, `tests/test_status.py::test_a_test_kassa_receipt_is_called_an_imitation_with_no_numbers_for_the_tax_service`, `tests/test_telegram.py::test_a_test_kassa_says_the_receipt_is_an_imitation` |
 | «Где мой заказ?» и «пришлите чек» после ссылки — ответ кода по свежему чтению кассы и только по платежу этого покупателя | `tests/test_status.py::test_each_buyer_hears_only_about_their_own_payment` |
 | В ответе на вопрос «Оплачено» — только с чеком прихода, совпавшим с поручением; вместе с ним — данные чека (ФН, ФД, ФП) | `tests/test_status.py::test_paid_answer_carries_the_receipt_data_and_proves_the_receipt`, `tests/test_status.py::test_a_receipt_unlike_the_mandate_is_never_called_paid` |
 | Кассу не прочитали — «не удалось проверить», а не «не оплачено»; пустой список возвратов — не «возвратов нет» | `tests/test_status.py::test_unreadable_kassa_is_not_unpaid`, `tests/test_status.py::test_refunds_are_told_only_when_the_kassa_shows_them` |

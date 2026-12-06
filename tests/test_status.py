@@ -6,6 +6,7 @@ import json
 import secrets
 import sqlite3
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -58,12 +59,14 @@ def _plain(text: str) -> str:
 
 
 def _payment(**changes: Any) -> dict[str, Any]:
+    """Платёж, как его отдаёт API ЮKassa боевого магазина: с признаком `test`."""
     return {
         "id": "pay-1",
         "status": "succeeded",
         "amount": {"value": "7620.00", "currency": "RUB"},
         "description": ARGUMENTS["description"],
         "created_at": "2026-12-05T11:59:00.000Z",
+        "test": False,
     } | changes
 
 
@@ -192,6 +195,20 @@ def test_paid_answer_carries_the_receipt_data_and_proves_the_receipt() -> None:
         ("get_receipts", {"payment_id": "pay-1"}),
         ("get_refunds", {"payment_id": "pay-1"}),
     ]
+
+
+def test_without_the_kassa_mode_no_letter_is_promised() -> None:
+    """Сервер MCP признака `test` не отдаёт: «отправила на почту» в тестовом магазине было бы неправдой."""
+    mcp = {key: value for key, value in _payment().items() if key != "test"}
+    kassa = _Kassa(
+        _ok("get_payment", mcp),
+        _ok("get_receipts", {"items": [_receipt()]}),
+        _ok("get_refunds", {"items": []}),
+    )
+    state = read_state(kassa, EXPECTED, NOW)
+    assert state.paid and state.test is None
+    assert _text(state).startswith(f"Оплачено, чек на 7 620 ₽ зарегистрирован {CHECKED}.")
+    assert "отправила" not in _text(state)
 
 
 @pytest.mark.parametrize(
@@ -346,11 +363,16 @@ class _Recorder:
 
 
 class Counter:
-    """Одна касса-симулятор на всех покупателей магазина."""
+    """Одна касса-симулятор на всех покупателей магазина.
 
-    def __init__(self) -> None:
+    `test=False` — касса боевая: чек настоящий, в ответе — номера для приложения ФНС. У тестовой
+    кассы ЮKassa чек — имитация, и ответ говорит об этом.
+    """
+
+    def __init__(self, *, test: bool = True) -> None:
         self.clock = FakeClock()
         self.simulator = McpSimulator(self.clock)
+        self.simulator.account["test"] = test
         self.client = McpClient(SimulatorTransport(self.simulator), sleep=lambda _: None)
         self.client.connect()
 
@@ -394,7 +416,7 @@ class Buyer:
 
 
 def test_each_buyer_hears_only_about_their_own_payment() -> None:
-    counter = Counter()
+    counter = Counter(test=False)
     anna, boris = counter.buyer("tg:1"), counter.buyer("tg:2")
     anna_id, boris_id = anna.order(), boris.order()
     counter.simulator.pay(boris_id)
@@ -416,6 +438,46 @@ def test_each_buyer_hears_only_about_their_own_payment() -> None:
         ("get_refunds", {"payment_id": boris_id}),
     ]
     assert "receipt_succeeded" in boris.dialog.facts and "receipt_succeeded" not in anna.dialog.facts
+
+
+def test_a_test_kassa_receipt_is_called_an_imitation_with_no_numbers_for_the_tax_service() -> None:
+    """Тестовый магазин ЮKassa чек только имитирует: в ОФД и ФНС он не уходит, письма покупателю нет.
+    Номера для приложения ФНС и «чек отправлен на почту» были бы неправдой — ответ говорит как есть."""
+    counter = Counter()
+    anna = counter.buyer("tg:1")
+    payment_id = anna.order()
+    link = anna.dialog.turns[-1].text
+    assert "Касса тестовая" in link and "письма на anna@example.ru не будет" in link
+    counter.simulator.pay(payment_id)
+    counter.receipt_registered()
+    told = _plain(anna.dialog.hear("пришлите чек").text)
+    assert told.startswith("Оплачено 3 340 ₽ в тестовой кассе ЮKassa")
+    assert "в ОФД и ФНС он не уходит" in told and "«Проверка чеков»" not in told and "ФН " not in told
+
+
+class _WithoutMode(_Recorder):
+    """Касса, как сервер MCP: платёж без признака `test` — режим кассы неизвестен."""
+
+    def call(self, tool: str, arguments: Mapping[str, Any]) -> Outcome:
+        outcome = super().call(tool, arguments)
+        if outcome.result is None or "test" not in outcome.result:
+            return outcome
+        return replace(outcome, result={k: v for k, v in outcome.result.items() if k != "test"})
+
+
+def test_without_the_kassa_mode_the_link_names_the_contact_and_promises_no_letter() -> None:
+    counter = Counter()
+    anna = counter.buyer("tg:1")
+    anna.dialog.caller = _WithoutMode(counter.client)
+    payment_id = anna.order()
+    link = anna.dialog.turns[-1].text
+    assert anna.dialog.test is None
+    assert "Контакт для чека — anna@example.ru." in link
+    assert "Касса тестовая" not in link and "чек придёт" not in link
+    counter.simulator.pay(payment_id)
+    counter.receipt_registered()
+    told = _plain(anna.dialog.hear("пришлите чек").text)
+    assert told.startswith("Оплачено, чек на 3 340 ₽ зарегистрирован") and "отправила" not in told
 
 
 def test_the_read_is_journaled_without_personal_data() -> None:
@@ -470,7 +532,7 @@ def test_model_tool_gives_the_fresh_read_after_payment_and_the_dialog_before() -
 
 
 def test_the_model_sees_answers_without_receipt_numbers_or_contacts() -> None:
-    counter = Counter()
+    counter = Counter(test=False)
     anna = counter.buyer("tg:1", [*order_script(), Use("order_status"), "Пожалуйста!"])
     payment_id = anna.order()
     counter.simulator.pay(payment_id)

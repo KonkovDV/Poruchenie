@@ -110,6 +110,9 @@ class OrderState:
     fiscal: Fiscal | None = None
     refunds: tuple[Refund, ...] = ()
     problems: tuple[str, ...] = ()
+    # Режим кассы по признаку `test` платежа: True — тестовый магазин, чек ЮKassa только имитирует, в ОФД
+    # и ФНС его нет; None — касса режима не сообщила (сервер MCP), тогда письмо с чеком не обещается.
+    test: bool | None = None
 
     @property
     def paid(self) -> bool:
@@ -181,6 +184,7 @@ def read_state(caller: Caller, expected: Expected, now: datetime) -> OrderState:
         fiscal,
         tuple(refunds or ()),
         tuple(problems),
+        test=mode if isinstance(mode := payment.get("test"), bool) else None,
     )
 
 
@@ -236,8 +240,13 @@ def _payment_text(
 def _money_text(state: OrderState, *, contact: str | None, zone: timezone, read: str, fiscal: bool) -> str:
     """Деньги пришли: «Оплачено» с данными чека — только по чеку, совпавшему с поручением."""
     total = display_rub(state.amount)
+    if state.paid and state.test is True:
+        return (
+            f"Оплачено {total} в тестовой кассе ЮKassa {read}: чек она только имитирует — в ОФД и ФНС он "
+            "не уходит, письма с ним не будет."
+        )
     if state.paid:
-        sent = f" Сам чек ЮKassa отправила на {contact}." if contact else ""
+        sent = f" Сам чек ЮKassa отправила на {contact}." if contact and state.test is False else ""
         numbers = check_fields(state.fiscal, zone, total) if fiscal else ""
         return f"Оплачено, чек на {total} зарегистрирован {read}.{numbers}{sent}"
     if state.receipt == "canceled":

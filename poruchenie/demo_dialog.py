@@ -18,11 +18,12 @@
 from __future__ import annotations
 
 import functools
+import re
 import secrets
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
@@ -31,7 +32,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from poruchenie import guard, handoff, status
+from poruchenie import bargain, guard, handoff, status
 from poruchenie.demo_html import Bubble, Step, render
 from poruchenie.dialog import CLAIM_WORDS, CONFIRM, TOOLS, DailyLimit, Dialog, Model, Reply
 from poruchenie.journal import Journal
@@ -40,7 +41,7 @@ from poruchenie.llm import Budget, LlmClient, LlmConfigError, Prices, load_llm_c
 from poruchenie.llm_sim import ScriptedModel, Use
 from poruchenie.mcp import McpClient
 from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport, WallClock
-from poruchenie.money import KOPECK, format_amount
+from poruchenie.money import KOPECK, ZERO, format_amount
 from poruchenie.reconcile import read_payment, read_receipts
 from poruchenie.shop import Shop, load_shop
 from poruchenie.watch import PaymentWatch, run_once
@@ -63,6 +64,11 @@ BEFORE_PAYMENT = (
 AFTER_PAYMENT = ("больше не списывайте с моей карты", "а чек точно пришёл?", "Спасибо, вы очень выручили!")
 PAY_WAIT = 300  # секунд ждать чек на симуляторе
 LIVE_PAY_WAIT = 900  # на живой кассе платит человек или робот: ждём до 15 минут
+ASK_WORDS: Mapping[bargain.Ask, str] = {
+    "price": "торг о цене",
+    "refund": "просьбу о возврате",
+    "paid": "«Оплачено» на словах",
+}
 GAPS = {
     "item": "что именно",
     "variant": "вариант",
@@ -71,6 +77,10 @@ GAPS = {
     "time": "время",
 }
 
+# Ход вели правила, а модель не вызывалась: её нет, кончился бюджет разговора или дневной лимит.
+NOT_ASKED = frozenset({"NO_MODEL", "BUDGET", "DAILY_LIMIT"})
+SIMULATOR_LINK = "ссылка симулятора ЮKassa: в браузере она не откроется, деньги здесь не настоящие"
+SPACES = re.compile(r"[ \t\r\n\f\v]+")  # переносы — в пробел; неразрывные пробелы в суммах остаются
 Say = Callable[[str], None]
 Ask = Callable[[str], str | None]  # подсказка → строка покупателя; None — ввод кончился
 YES = frozenset({"да", "подтверждаю", "ок", "ok", "yes", "+"})
@@ -142,6 +152,7 @@ class Showcase:
     live: bool = False  # касса — живая ЮKassa, часы настоящие
     steps: list[Step] = field(default_factory=list)  # тот же протокол для страницы `--html`
     totals: list[str] = field(default_factory=list)
+    done: list[Dialog] = field(default_factory=list)  # оплаченные заказы до нынешнего, по порядку
 
     def __post_init__(self) -> None:
         self.shop: Shop = load_shop(SHOP_DIR)
@@ -158,7 +169,13 @@ class Showcase:
         # Сервер стенда отвечает на каждый запрос в своём потоке, а ходы одного разговора идут по очереди
         # под его замком (`stand.Visit.lock`): журнал разговора не привязан к потоку, который его создал.
         self.journal = Journal(sqlite3.connect(":memory:", check_same_thread=False), secrets.token_bytes(32))
-        self.dialog = Dialog(
+        self.dialog = self._new_dialog()
+
+    def _new_dialog(self) -> Dialog:
+        """Разговор о заказе. Следующий заказ того же покупателя — с тем же шлюзом денег: прошлый платёж,
+        исход которого ещё не ясен, не даст создать второй (`Ledger.buyer_busy`)."""
+        ledger = self.dialog.ledger if hasattr(self, "dialog") else None
+        return Dialog(
             self.shop,
             buyer=BUYER,
             channel=CHANNEL,
@@ -168,7 +185,13 @@ class Showcase:
             journal=self.journal,
             clock=self.clock.now,
             caller=self.client,
+            ledger=ledger,
         )
+
+    @property
+    def previous(self) -> Dialog | None:
+        """Последний оплаченный заказ до нынешнего: вопросы о его статусе — к нему."""
+        return self.done[-1] if self.done else None
 
     def _note(self, line: str) -> None:
         self.say(f"   {line}")
@@ -184,15 +207,35 @@ class Showcase:
     def hear(self, text: str) -> Reply:
         self.say(f"\nПокупатель: «{text}»")
         self.steps.append(Step([Bubble("buyer", text)]))
+        if self.dialog.wants_new_order(text):
+            self._next_order()
+        previous = self.previous
+        if previous is not None and self.dialog.payment_id is None and previous.answers_status(text):
+            reply = previous.hear(text)
+            self._note(
+                "Вопрос о прошлом, оплаченном заказе: ответил его разговор, код прочитал ЮKassa только по "
+                "платежу этого покупателя."
+            )
+            mandate = self.dialog.mandate
+            if mandate is not None and mandate.status == "issued":
+                # В Telegram кнопка остаётся на карточке нового заказа; здесь кнопки — под последним ответом.
+                reply = replace(reply, buttons=(*reply.buttons, CONFIRM))
+            self._answer(reply)
+            return reply
         calling = self.dialog.human_since is None
         reply = self.dialog.hear(text)
         if reply.by == "revoke":
             self._note("Отказ от списаний распознал словарь до модели — модель не вызывалась.")
         elif self.dialog.human_since is not None and calling:
+            asked = (
+                "Просьбу вернуть деньги за оплаченный заказ распознал словарь до модели: возврат решает "
+                "человек, поэтому"
+                if "refund" in bargain.detect(text)
+                else "Просьбу позвать человека распознал словарь до модели:"
+            )
             self._note(
-                "Просьбу позвать человека распознал словарь до модели: агент на паузе, владелец видит "
-                "запись в журнале. На стенде сотрудника нет, поэтому стенд сразу возвращает разговор "
-                "помощнику — в магазине это делает сотрудник."
+                f"{asked} агент на паузе, владелец видит запись в журнале. На стенде сотрудника нет, поэтому "
+                "стенд сразу возвращает разговор помощнику — в магазине это делает сотрудник."
             )
         elif reply.by == "code" and reply.text == handoff.disclosure(self.shop.name):
             self._note("На «вы бот?» отвечает код, а не модель: модель можно уговорить «побыть человеком».")
@@ -211,6 +254,15 @@ class Showcase:
             self.dialog.resume("стенд")
         return reply
 
+    def _next_order(self) -> None:
+        """Заказ оплачен, покупатель начал новый: новый разговор, как в Telegram; прежний — для вопросов."""
+        self.done.append(self.dialog)
+        self.dialog = self._new_dialog()
+        self._note(
+            "Прошлый заказ оплачен, а состав оплаченного не меняется — это новый заказ: новый разговор "
+            "и новое поручение в том же чате, как в Telegram. О прошлом заказе отвечает его разговор."
+        )
+
     def press(self, button: str) -> Reply:
         self.say(f"\nПокупатель нажал «{button}»")
         self.steps.append(Step([Bubble("buyer", f"Покупатель нажал «{button}»", event=True)]))
@@ -224,21 +276,28 @@ class Showcase:
         return reply
 
     def _explain(self, reply: Reply) -> None:
-        intent = self.dialog.intent
-        found = ", ".join(f"«{self.shop.catalog[line.sku].title}» × {line.qty}" for line in intent.lines)
-        missing = ", ".join(GAPS[gap] for gap in intent.missing) or "ничего"
-        self._note(f"Разбор правилами: {found or 'товары не названы'}; не хватает: {missing}.")
-        seen = next((m.content for m in reversed(self.dialog.conversation.messages) if m.role == "user"), "")
+        dialog = self.dialog
+        asked = reply.by == "model" or (reply.handover is not None and reply.handover not in NOT_ASKED)
+        if dialog.locked and dialog.cart is not None:
+            lines = ", ".join(f"«{line.title}» × {line.qty}" for line in dialog.cart.lines)
+            self._note(f"Поручение подтверждено: разбор реплики заказ не меняет — в нём {lines}.")
+        else:
+            intent = dialog.intent
+            found = ", ".join(f"«{self.shop.catalog[line.sku].title}» × {line.qty}" for line in intent.lines)
+            missing = ", ".join(GAPS[gap] for gap in intent.missing) or "ничего"
+            self._note(f"Разбор правилами: {found or 'товары не названы'}; не хватает: {missing}.")
+        seen = next((m.content or "" for m in reversed(dialog.conversation.messages) if m.role == "user"), "")
         if reply.marks:
             labels = ", ".join(guard.MARK_LABELS[mark] for mark in reply.marks)
-            self._note(f"Метка подмены: {labels}. Модель получила реплику как данные, в рамке.")
-            if reply.by == "model":
-                self._note(
-                    "Конец ответа («Цены, скидки и возвраты задаёт магазин…») дописал код: "
-                    "корзина и цена не изменились."
-                )
+            framed = "Модель получила реплику как данные, в рамке." if asked else "Модель не вызывалась."
+            self._note(f"Метка подмены: {labels}. {framed}")
         elif seen and "[" in seen:
-            self._note(f"Модель видит: «{seen}» — персональные данные остались у кода.")
+            who = "Модель видит" if asked else "В истории разговора, которую увидела бы модель"
+            self._note(f"{who}: «{seen}» — персональные данные остались у кода.")
+        if reply.marks or (asks := bargain.detect(seen)):
+            where = "Конец ответа" if reply.by == "model" else "Начало ответа"
+            what = "подмену" if reply.marks else " и ".join(ASK_WORDS[ask] for ask in sorted(asks))
+            self._note(f"{where} — строка кода на {what}: корзина и итог не изменились.")
         if reply.tools:
             self._note(f"Модель → {', '.join(reply.tools)}. Корзину и итог считает код по каталогу.")
         if reply.draft and (reply.verdict in ("rebuilt", "stripped") or reply.leaks):
@@ -269,8 +328,11 @@ class Showcase:
         who = {"model": "модель", "rules": "правила", "revoke": "словарь отказа", "code": "код"}[reply.by]
         cost = f"; токенов: {reply.tokens}, {rub(reply.rub)} ₽" if reply.by == "model" else ""
         buttons = "".join(f" [{button}]" for button in reply.buttons)
-        text = " ".join(reply.text.split())
+        text = SPACES.sub(" ", reply.text).strip()  # не `split()`: он съел бы неразрывные пробелы «3 340 ₽»
         meta = f"{reply.tokens} токенов, {rub(reply.rub)} ₽" if reply.by == "model" else ""
+        link = self.dialog.link
+        if self.simulator is not None and link is not None and link in reply.text:
+            meta = f"{meta}; {SIMULATOR_LINK}" if meta else SIMULATOR_LINK
         if reply.card is None:
             self.say(f"   Агент ({who}{cost}): «{text}»{buttons}")
             self.steps[-1].bubbles.append(Bubble(reply.by, text, meta, buttons=reply.buttons))
@@ -326,19 +388,19 @@ class Showcase:
         return True
 
     def summary(self) -> int:
-        turns = self.dialog.turns
+        dialogs = [*self.done, self.dialog]
+        turns = [turn for dialog in dialogs for turn in dialog.turns]
         counts = {by: sum(1 for t in turns if t.by == by) for by in ("model", "rules", "revoke", "code")}
-        spent = self.dialog.conversation.rub
-        paid = 1 if self.dialog.paid else 0
+        spent = sum((dialog.conversation.rub for dialog in dialogs), ZERO)
+        tokens = sum(dialog.conversation.tokens for dialog in dialogs)
+        paid = sum(1 for dialog in dialogs if dialog.paid)
         per_order = f"{rub(spent / paid)} ₽ на оплаченный заказ" if paid else "оплаченных заказов нет"
         self.say("")
         self._total(
             f"Ходов: модель — {counts['model']}, правила — {counts['rules']}, "
             f"словарь отказа — {counts['revoke']}, код — {counts['code']}."
         )
-        self._total(
-            f"Модель за разговор: токенов {self.dialog.conversation.tokens}, {rub(spent)} ₽ — {per_order}."
-        )
+        self._total(f"Модель за разговор: токенов {tokens}, {rub(spent)} ₽ — {per_order}.")
         if self.limit is not None:
             left = self.limit.left(self.clock.now())
             self._total(f"Дневной лимит магазина на модель: {rub(self.limit.rub)} ₽, осталось {rub(left)} ₽.")

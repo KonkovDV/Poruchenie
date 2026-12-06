@@ -72,6 +72,16 @@ STATUS_WORD = re.compile(r"[a-z_]{1,32}")  # незнакомый статус �
 
 MONEY_RECEIVED_TEXT = "Оплата получена, ЮKassa оформляет чек — пришлю его здесь же."
 PAID_TEXT = "Оплачено. Чек ЮKassa отправила на почту или телефон, указанные в заказе."
+# Тестовый магазин ЮKassa чек только имитирует: в онлайн-кассу и ОФД данные не уходят, письма покупателю
+# нет (yookassa.ru/developers/payment-acceptance/testing-and-going-live/testing, «Работа с чеками»).
+# Поэтому ни «отправила на почту», ни номеров для приложения ФНС — такого чека там нет.
+PAID_TEST_TEXT = (
+    "Оплачено в тестовой кассе ЮKassa: чек она только имитирует — в ОФД и ФНС он не уходит, "
+    "письма с ним не будет."
+)
+# Режим кассы неизвестен: `get_payment` сервера MCP поля `test` не отдаёт. Письмо не обещается — в тестовом
+# магазине его нет; «зарегистрировала» — это и есть статус чека `succeeded` в ЮKassa.
+PAID_REGISTERED_TEXT = "Оплачено: ЮKassa зарегистрировала чек по заказу."
 REMINDER_TEXT = (
     "Напоминаю об оплате: ссылка по-прежнему действует. "
     "Если банк отклонил карту, по той же ссылке можно заплатить другой картой."
@@ -160,6 +170,8 @@ class PaymentWatch:
         )
         self._late_alerted = False
         self._unknown_alerted = False
+        # Режим кассы — признак `test` платежа: API ЮKassa его отдаёт, сервер MCP — нет (тогда None).
+        self._test: bool | None = None
 
     @property
     def payment_id(self) -> str:
@@ -214,12 +226,23 @@ class PaymentWatch:
         status = None if payment is None else str(payment.get("status"))
         if payment is not None and (problems := payment_problems(self._expected, payment)):
             return self._mismatch("payment", problems, money=status in MONEY_STATUSES)
+        if payment is not None and isinstance(mode := payment.get("test"), bool):
+            self._test = mode
         if self._stage == "money_received":
             return self._payment_after_money(status)
         self._next_payment_read = self._started + next_poll(PAYMENT_POLLS, moment - self._started)
         if payment is None or status is None:
             return []
         return self._on_payment(status, moment, _cancel_reason(payment))
+
+    def _paid_text(self, receipt: View) -> str:
+        """«Оплачено» по режиму кассы. ФН, ФД и ФП — сразу в сообщении: чек проверяется в приложении ФНС,
+        не дожидаясь письма. У тестовой кассы чек — имитация: проверять в ФНС нечего, письма нет.
+        """
+        if self._test is True:
+            return PAID_TEST_TEXT
+        fields = check_fields(Fiscal.of(receipt), self._zone, display_rub(self._expected.amount))
+        return (PAID_TEXT if self._test is False else PAID_REGISTERED_TEXT) + fields
 
     def observe_receipts(self, receipts: Sequence[View] | None, now: datetime) -> list[Message]:
         """Чеки из `get_receipts(payment_id)`; None — прочитать не удалось. Ждём чек прихода.
@@ -240,9 +263,7 @@ class PaymentWatch:
                 return self._mismatch("receipt", problems, money=True)
             self._stage = "paid"
             self._finish()
-            # ФН, ФД и ФП — сразу в «Оплачено»: чек проверяется в приложении ФНС, не дожидаясь письма.
-            fields = check_fields(Fiscal.of(receipt), self._zone, display_rub(self._expected.amount))
-            return [Message("buyer", "paid", PAID_TEXT + fields)]
+            return [Message("buyer", "paid", self._paid_text(receipt))]
         if status == "canceled":
             return self._give_up(
                 "ЮKassa не зарегистрировала чек: статус чека canceled. "
