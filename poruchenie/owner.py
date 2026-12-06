@@ -10,7 +10,8 @@
 и на один оплаченный заказ — и путь заказов (`funnel`): разговор → карточка поручения →
 «Подтверждаю» → «Оплачено», сколько оплачено без сотрудника и где застряли деньги — карточку не
 подтвердили или подтвердили, а оплаты нет. Список «кому написать сегодня» — до пяти таких заказов,
-самые крупные первыми.
+самые крупные первыми. Ссылка истекла, а агент сам выдал новую (`renewals`), — это не тревога:
+такие ссылки сводка считает отдельной строкой и говорит, сколько из них оплачено по новой.
 
 Сводка только читает: `ReadOnly` пропускает к серверу три списка и останавливает любой другой
 инструмент до отправки. Поэтому `owner-report --live` можно ставить в расписание (cron).
@@ -209,6 +210,27 @@ def funnel(journal: Journal, *, since: datetime) -> Funnel:
     )
 
 
+def renewals(journal: Journal, *, since: datetime) -> dict[str, bool]:
+    """Платежи, закрытые без оплаты, по которым агент сам выдал новую ссылку (`payment.renewed`), —
+    и оплачен ли заказ по ней: после новой ссылки в том же разговоре пришло «Оплачено» (`dialog.paid`).
+
+    Такая отмена — не тревога: прежняя ссылка закрылась сама, покупатель заплатил по новой. Новая ссылка
+    без оплаты — уже в пути заказов («кому написать сегодня»), а не в «Нужно внимание».
+    """
+    found: dict[str, bool] = {}
+    waiting: dict[str, list[str]] = {}  # разговор → прежние платежи, чья новая ссылка ещё не оплачена
+    for entry in journal.entries():
+        if datetime.fromisoformat(entry.at) < since:
+            continue
+        if entry.kind == "payment.renewed" and (old := entry.payload.get("payment_id")):
+            found[str(old)] = False
+            waiting.setdefault(entry.ref, []).append(str(old))
+        elif entry.kind == "dialog.paid":
+            for old in waiting.pop(entry.ref, []):
+                found[old] = True
+    return found
+
+
 def _total(doc: Mapping[str, Any]) -> Decimal:
     try:
         value = Decimal(str(doc.get("total", "0")))
@@ -359,8 +381,15 @@ def render(
     model: ModelCost | None = None,
     warnings: Sequence[str] = (),
     path: Sequence[str] = (),
+    renewed: Mapping[str, bool] | None = None,
 ) -> list[str]:
-    """Сводка словами владельца: итог, расход модели, путь заказов (`funnel_lines`), потом действия."""
+    """Сводка словами владельца: итог, расход модели, путь заказов (`funnel_lines`), потом действия.
+
+    `renewed` — по проверенному журналу бота (`renewals`): истёкшие ссылки, вместо которых агент выдал
+    новые, идут одной строкой, а не в «Нужно внимание». Без журнала каждая истёкшая ссылка — действие.
+    """
+    renewed = renewed or {}
+    again = [p for p in report.links_expired if str(p.get("id")) in renewed]
     lines = [
         f"Оплачено заказов: {len(report.paid)} на {format_amount(report.paid_total)} ₽; "
         f"возвращено {format_amount(report.refunded_total)} ₽.",
@@ -386,11 +415,16 @@ def render(
             f"(разговоров: {model.dialogs}, ответов модели: {model.answers})."
         )
     lines += path
+    if again:
+        paid_again = sum(renewed[str(p.get("id"))] for p in again)
+        # Не в «Нужно внимание»: неоплаченная новая ссылка уже в пути заказов («кому написать сегодня»).
+        said = f"Ссылки истекли, агент сам выдал новые: {len(again)}; оплачено по новым — {paid_again}."
+        lines.append(said)
     actions = [
         *warnings,
         *(_no_receipt(p) for p in report.without_receipt),
         *(_expiring(p, report.now) for p in report.links_expiring),
-        *(_expired(p) for p in report.links_expired),
+        *(_expired(p) for p in report.links_expired if str(p.get("id")) not in renewed),
         *(f"возврат {r.get('id')} на {format_amount(_sum([r]))} ₽ ещё в работе" for r in report.refunds_open),
         *(f"список {tool} прочитан не целиком — сверка неполная" for tool in report.incomplete),
         *(

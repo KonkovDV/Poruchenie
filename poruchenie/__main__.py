@@ -27,7 +27,8 @@ import argparse
 import os
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -257,29 +258,41 @@ def run_owner_live(directory: Path, *, hours: float, journal: Path | None = None
     if tools.production_server:
         _say(f"Внимание: {PRODUCTION_HINT}.")
     zone = timezone(timedelta(hours=shop.utc_offset_hours))
-    model, warnings, path = _journal_view(journal, since=since, zone=zone) if journal else (None, [], [])
-    for line in render(report, model, warnings, path):
+    view = _journal_view(journal, since=since, zone=zone) if journal else _JournalView()
+    for line in render(report, view.model, view.warnings, view.path, view.renewed):
         _say(line)
     return 1 if report.incomplete else 0
 
 
-def _journal_view(
-    path: Path, *, since: datetime, zone: timezone
-) -> tuple[ModelCost | None, list[str], list[str]]:
+@dataclass(frozen=True)
+class _JournalView:
+    """Что сводка берёт из журнала бота; без журнала или с непроверенным — ничего, кроме предупреждения."""
+
+    model: ModelCost | None = None
+    warnings: tuple[str, ...] = ()
+    path: tuple[str, ...] = ()
+    renewed: Mapping[str, bool] = field(default_factory=dict)  # снимает тревогу — только по проверенному
+
+
+def _journal_view(path: Path, *, since: datetime, zone: timezone) -> _JournalView:
     """Журнал бота для сводки: только чтение и только после проверки цепочки и HMAC."""
     from poruchenie.journal import open_file  # noqa: PLC0415
-    from poruchenie.owner import alarms, funnel, funnel_lines, model_cost  # noqa: PLC0415
+    from poruchenie.owner import alarms, funnel, funnel_lines, model_cost, renewals  # noqa: PLC0415
 
     try:
         journal = open_file(path, os.environ, lock=False)
     except ValueError as exc:
-        return None, [f"журнал не прочитан, расхода модели и пути заказов нет: {exc}"], []
+        return _JournalView(warnings=(f"журнал не прочитан, расхода модели и пути заказов нет: {exc}",))
     try:
         if problems := journal.verify():
             note = f"журнал {path.name} не сходится ({len(problems)}): по нему не считаю — `journal verify`"
-            return None, [note], []
-        lines = funnel_lines(funnel(journal, since=since), zone=zone)
-        return model_cost(journal, since=since), alarms(journal, since=since), lines
+            return _JournalView(warnings=(note,))
+        return _JournalView(
+            model=model_cost(journal, since=since),
+            warnings=tuple(alarms(journal, since=since)),
+            path=tuple(funnel_lines(funnel(journal, since=since), zone=zone)),
+            renewed=renewals(journal, since=since),
+        )
     finally:
         journal.close()
 

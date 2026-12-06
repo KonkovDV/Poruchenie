@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from poruchenie.__main__ import main
+from poruchenie.__main__ import _journal_view, main
 from poruchenie.demo import run_owner_day
 from poruchenie.demo_dialog import ORDER_PHRASES
 from poruchenie.dialog import CONFIRM, Dialog
@@ -17,8 +17,9 @@ from poruchenie.gateway import Ledger
 from poruchenie.journal import KEY_ENV, Journal, open_file
 from poruchenie.mcp import McpClient, Outcome
 from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport
-from poruchenie.owner import ModelCost, ReadOnly, build_report, funnel, funnel_lines, render
+from poruchenie.owner import ModelCost, ReadOnly, build_report, funnel, funnel_lines, render, renewals
 from poruchenie.shop import load_shop
+from poruchenie.watch import EXPIRED_FACT
 
 
 def test_owner_day_finds_every_case() -> None:
@@ -209,7 +210,8 @@ class _Shop:
 
     def __init__(self, journal: Journal | None = None) -> None:
         self.clock = FakeClock()
-        self.client = McpClient(SimulatorTransport(McpSimulator(self.clock)), sleep=lambda _: None)
+        self.simulator = McpSimulator(self.clock)
+        self.client = McpClient(SimulatorTransport(self.simulator), sleep=lambda _: None)
         self.client.connect()
         self.journal = journal or Journal(sqlite3.connect(":memory:"), secrets.token_bytes(32))
         self.ledger = Ledger(journal=self.journal, clock=self.clock.now)
@@ -262,6 +264,53 @@ def test_path_of_orders_and_stuck_money_come_from_the_journal() -> None:
     assert "подтверждено, оплаты нет — ссылка не оплачена или платёж проверяется" in lines[4]
     assert funnel(shop.journal, since=shop.clock.now() + timedelta(minutes=1)).dialogs == 0
     assert funnel_lines(funnel(shop.journal, since=shop.clock.now() + timedelta(minutes=1)), zone=MSK) == []
+
+
+def test_a_link_the_agent_renewed_is_not_an_alarm() -> None:
+    """Ссылка истекла, а агент сам выдал новую: отмена — не тревога. Оплачено по новой — так и сказано;
+    не оплачено — заказ в «кому написать сегодня», а не в «Нужно внимание». Без журнала — все три тревоги."""
+    shop = _Shop()
+    again = shop.dialog("tg:1", *ORDER_PHRASES, confirm=True)
+    waits = shop.dialog("tg:2", *ORDER_PHRASES, confirm=True)
+    shop.dialog("tg:3", *ORDER_PHRASES, confirm=True)  # новой ссылки агент не выдал: сотрудник, сбой
+    shop.clock.advance(62 * 60)  # ЮKassa закрыла неоплаченные ссылки
+    for dialog in (again, waits):
+        assert dialog.relink(EXPIRED_FACT) is not None
+        assert dialog.press(CONFIRM).text.startswith("Ссылка на оплату")
+    assert again.payment_id is not None
+    shop.simulator.pay(again.payment_id)
+    shop.clock.advance(60)
+    again.mark_paid()
+    renewed = renewals(shop.journal, since=shop.start)
+    assert sorted(renewed.values()) == [False, True]
+    report = build_report(shop.client, since=shop.start, now=shop.clock.now())
+    assert len(report.links_expired) == 3
+    path = funnel_lines(funnel(shop.journal, since=shop.start), zone=MSK)
+    lines = render(report, path=path, renewed=renewed)
+    assert "Ссылки истекли, агент сам выдал новые: 2; оплачено по новым — 1." in lines
+    assert sum("ссылка истекла без оплаты" in line for line in lines) == 1  # та, что без новой ссылки
+    assert any(line.startswith("  — tg:2, ") and "подтверждено, оплаты нет" in line for line in lines)
+    assert sum("ссылка истекла без оплаты" in line for line in render(report)) == 3
+
+
+def test_only_a_verified_journal_lifts_an_alarm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    key = secrets.token_hex(32)
+    monkeypatch.setenv(KEY_ENV, key)
+    path = tmp_path / "journal.db"
+    journal = open_file(path, {KEY_ENV: key})
+    now = datetime.now(UTC)
+    journal.append("payment.renewed", "D-1", {"payment_id": "pay-old", "mandate": "M-1"}, now=now)
+    journal.append("dialog.paid", "D-1", {"mandate": "M-2"}, now=now)
+    journal.commit()
+    journal.close()
+    since = now - timedelta(hours=1)
+    assert _journal_view(path, since=since, zone=MSK).renewed == {"pay-old": True}
+    db = sqlite3.connect(path)  # правка в обход журнала: цепочка и HMAC больше не сходятся
+    db.execute("UPDATE journal SET payload = replace(payload, 'pay-old', 'pay-new')")
+    db.commit()
+    db.close()
+    view = _journal_view(path, since=since, zone=MSK)
+    assert view.renewed == {} and "не сходится" in view.warnings[0]
 
 
 def test_who_to_write_today_is_five_largest_first() -> None:
