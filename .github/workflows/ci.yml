@@ -4,13 +4,18 @@ on:
   push:
   pull_request:
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -18,22 +23,26 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: зависимости
-        run: python -m pip install --upgrade pip && pip install -e ".[dev]"
+      # Точные версии с хешами: подменённый пакет на PyPI не установится, а прогон повторяем.
+      - name: зависимости из requirements/*.lock
+        run: |
+          python -m pip install --require-hashes -r requirements/dev.lock -r requirements/build.lock
+          python -m pip install --no-deps --no-build-isolation -e .
       - name: ruff — стиль и правила безопасности
         run: ruff check . && ruff format --check .
       - name: mypy в строгом режиме
         run: mypy poruchenie scripts
-      - name: тесты
-        run: pytest
+      - name: тесты, покрытие ветвей не ниже порога, ни одного пропуска
+        run: pytest --cov --cov-report=term
       - name: поиск секретов
         run: python scripts/scan_secrets.py
 
   audit:
-    # Известные уязвимости в зависимостях, которые ставятся вместе с пакетом (без dev-инструментов):
-    # pip-audit сам собирает их во временном окружении и сверяет с базой уязвимостей PyPI.
+    # Известные уязвимости в зависимостях пакета: точные версии из requirements/runtime.lock.
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,8 +50,25 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: pip-audit по зависимостям пакета
+      - name: pip-audit по requirements/runtime.lock
         run: |
           python -m pip install pip-audit==2.10.1
-          python -c "import tomllib; print(*tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies'], sep='\n')" > runtime.txt
-          pip-audit --progress-spinner off -r runtime.txt
+          pip-audit --progress-spinner off --disable-pip -r requirements/runtime.lock
+
+  workflows:
+    # Безопасность самих workflow: права, внедрение через выражения, незакреплённые действия.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: zizmor
+        run: |
+          python -m pip install zizmor==1.33.1
+          zizmor --offline .github/workflows

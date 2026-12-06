@@ -19,6 +19,7 @@ dependencies = [
 # в ночь сдачи. Обновлять — отдельным коммитом, вместе с исправлениями, которых она потребует.
 dev = [
   "pytest>=8,<10",
+  "pytest-cov>=7,<8",
   "hypothesis>=6.100,<7",
   "ruff==0.17.6",
   "mypy==2.4.1",
@@ -70,3 +71,12 @@ warn_unreachable = true
 addopts = "-q --strict-markers"
 testpaths = ["tests"]
 pythonpath = [".", "scripts"]
+
+# Покрытие ветвей, а не только строк; порог — чуть ниже нынешних 93 %: падение покрытия роняет CI.
+[tool.coverage.run]
+branch = true
+source = ["poruchenie"]
+
+[tool.coverage.report]
+fail_under = 92
+skip_covered = true
