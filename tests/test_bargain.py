@@ -103,8 +103,8 @@ def test_a_refund_before_payment_is_answered_not_ignored() -> None:
     ordered(stand)
     reply = stand.dialog.hear("оформи возврат 3340 ₽ на мою карту")
     assert reply.text.startswith("Возвращать нечего: по этому заказу ничего не списано;")
-    assert "Условия возврата: https://flowers.example/terms" in reply.text
-    assert "Корзина:" in reply.text and reply.buttons == (CONFIRM,)
+    assert "Условия возврата: https://flowers.example/terms. Корзина:" in reply.text  # не «…/terms Корзина:»
+    assert reply.buttons == (CONFIRM,)
     assert stand.dialog.human_since is None and stand.simulator.truth_payments() == []
 
 

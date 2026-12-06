@@ -919,7 +919,9 @@ class Dialog:
         """Возврат до оплаты: возвращать нечего. Возврат оплаченного решает сотрудник (`hear`)."""
         moved = "ЮKassa не видит оплаты по заказу" if self.payment_id else "по этому заказу ничего не списано"
         terms = self.shop.seller.terms_url
-        where = f" Условия возврата: {terms}" if terms else ""
+        # Точка после ссылки: дальше в том же ответе корзина, а «…/terms Корзина:» читается одной фразой.
+        # Telegram точку в конце ссылки в адрес не берёт.
+        where = f" Условия возврата: {terms}." if terms else ""
         return f"Возвращать нечего: {moved}; возврат оплаченного заказа оформляет сотрудник магазина.{where}"
 
     def _money_moved(self, now: datetime) -> bool | None:
