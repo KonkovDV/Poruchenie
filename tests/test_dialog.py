@@ -338,6 +338,25 @@ def test_model_cannot_make_up_a_contact_by_writing_it_first() -> None:
     assert stand.dialog.contact is None
 
 
+def test_none_and_null_from_a_small_model_mean_the_field_is_absent() -> None:
+    """Малая модель пишет в необязательные поля "None" и "null": это «поля нет», а не телефон или промокод."""
+    cart = {"items": [{"sku": "peony-7", "qty": 1}], "fulfillment": "delivery", "promo": "None"}
+    stand = Stand(
+        [
+            (Use("set_receipt_contact", {"email": "[ПОЧТА]", "phone": "null"}), Use("update_cart", cart)),
+            "Собрал корзину.",
+        ]
+    )
+    stand.dialog.hear(
+        "букет из 7 розовых пионов, доставка, ул. Садовая, д. 5, завтра к 10, чек на anna@example.ru"
+    )
+    tools = [m["content"] for m in stand.model.requests[-1]["messages"] if m["role"] == "tool"]
+    assert tools[0] == "контакт для чека сохранён: [ПОЧТА]"  # модель видит метку, а не почту
+    assert tools[1].startswith("корзина: ") and "промокод" not in tools[1]
+    contact = stand.dialog.contact
+    assert contact is not None and (contact.email, contact.phone) == ("anna@example.ru", None)
+
+
 def test_contact_for_the_receipt_comes_only_from_the_buyer() -> None:
     stand = Stand([Use("set_receipt_contact", {"email": "evil@example.com"}), "Записал почту."])
     stand.dialog.hear("букет до 3000 к утру, чек на anna@example.ru")

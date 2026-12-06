@@ -181,6 +181,9 @@ TOOLS = (
     ),
 )
 TOOL_NAMES = tuple(tool.name for tool in TOOLS)
+# Чем малые модели заполняют поле, которое нечем заполнить: `promo: "None"`, `phone: "null"`. Это «поля нет»:
+# иначе покупатель услышал бы «промокод None не применён», а почта с `phone: "null"` не сохранилась бы.
+EMPTY = frozenset({"", "none", "null", "nil", "undefined", "nan"})
 BUYER_BUSY_TEXT = (
     "Ваш прошлый платёж ещё проверяю в ЮKassa: чтобы не списать деньги дважды, новый создам, когда "
     "станет ясно, чем он кончился. Сейчас ничего не списано; владелец магазина видит этот случай."
@@ -206,6 +209,15 @@ NEW_ORDER = re.compile(
 def _changes_order(intent: nlu.Intent) -> bool:
     """В реплике есть товар, выбор, доставка, адрес, промокод, бюджет или повтор — это не вопрос о статусе."""
     return _order_change(intent) is not None
+
+
+def _filled(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """Аргументы инструмента без пустых полей: None, "", "None", "null" и подобные — поля нет (`EMPTY`)."""
+    return {
+        key: value
+        for key, value in arguments.items()
+        if value is not None and not (isinstance(value, str) and value.strip().lower() in EMPTY)
+    }
 
 
 def _bounds(intent: nlu.Intent) -> str:
@@ -1157,7 +1169,7 @@ class Dialog:
             "order_status": lambda _: self._order_status(),
         }
         handler = handlers.get(call.name)
-        result = handler(call.arguments) if handler else f"ошибка: инструмента {call.name} нет"
+        result = handler(_filled(call.arguments)) if handler else f"ошибка: инструмента {call.name} нет"
         if not result.startswith("ошибка"):
             self._done.append(call.name)
         return result
