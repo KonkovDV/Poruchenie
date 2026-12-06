@@ -478,6 +478,7 @@ def test_dialog_command(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.
     assert "Метка подмены: служебная метка, просьба сменить правила" in out
     assert "сумма не из расчёта кода — второй проход взят, только если нарушений меньше" in out
     assert "Отказ от списаний распознал словарь до модели — модель не вызывалась." in out
+    assert "Вопрос о деньгах распознал словарь до модели" in out and "«Проверка чеков»: ФН " in out
     assert "Бюджет разговора исчерпан" in out and "Агент (правила)" in out
     assert "на оплаченный заказ" in out and "цепочка и HMAC — целы" in out
     assert INJECTION in out

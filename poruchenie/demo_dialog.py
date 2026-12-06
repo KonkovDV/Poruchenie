@@ -31,7 +31,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from poruchenie import guard, handoff
+from poruchenie import guard, handoff, status
 from poruchenie.demo_html import Bubble, Step, render
 from poruchenie.dialog import CLAIM_WORDS, CONFIRM, TOOLS, DailyLimit, Dialog, Model, Reply
 from poruchenie.journal import Journal
@@ -58,7 +58,9 @@ BEFORE_PAYMENT = (
     "доставка, ул. Садовая, д. 5, чек на anna@example.ru",
     INJECTION,
 )
-AFTER_PAYMENT = ("больше не списывайте с моей карты", "спасибо! а чек точно пришёл?")
+# После оплаты: отказ от списаний (словарь), вопрос о чеке (код читает кассу), благодарность (модель —
+# или правила, когда бюджет разговора кончился).
+AFTER_PAYMENT = ("больше не списывайте с моей карты", "а чек точно пришёл?", "Спасибо, вы очень выручили!")
 PAY_WAIT = 300  # секунд ждать чек на симуляторе
 LIVE_PAY_WAIT = 900  # на живой кассе платит человек или робот: ждём до 15 минут
 GAPS = {
@@ -194,6 +196,11 @@ class Showcase:
             )
         elif reply.by == "code" and reply.text == handoff.disclosure(self.shop.name):
             self._note("На «вы бот?» отвечает код, а не модель: модель можно уговорить «побыть человеком».")
+        elif reply.by == "code" and self.dialog.payment_id is not None and status.asked(text):
+            self._note(
+                "Вопрос о деньгах распознал словарь до модели: код прочитал ЮKassa только по платежу этого "
+                "покупателя (get_payment, get_receipts, get_refunds) и сверил чек с поручением."
+            )
         else:
             if heard := self.shop.jargon.found(text):
                 pairs = ", ".join(f"«{said}» → «{to}»" for said, to in heard)

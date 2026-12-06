@@ -63,6 +63,9 @@ from poruchenie.receipt import Customer, ReceiptError, email_only, payment_argum
 from poruchenie.reconcile import Expected, payment_problems, summary
 from poruchenie.shop import Shop
 from poruchenie.signing import SigningKey
+from poruchenie.status import STATUS_TTL, OrderState, describe, read_state
+from poruchenie.status import asked as asks_status
+from poruchenie.status import facts as state_facts
 from poruchenie.visible import forms
 
 By = Literal["model", "rules", "revoke", "code"]
@@ -165,6 +168,21 @@ TOOLS = (
     ),
 )
 TOOL_NAMES = tuple(tool.name for tool in TOOLS)
+MONEY_SEEN = frozenset({"waiting_for_capture", "succeeded"})  # деньги пришли: получение уже по поручению
+
+
+def _changes_order(intent: nlu.Intent) -> bool:
+    """В реплике есть товар, выбор, доставка, адрес, промокод, бюджет или повтор — это не вопрос о статусе."""
+    return bool(
+        intent.lines
+        or intent.choices
+        or intent.wishes
+        or intent.fulfillment
+        or intent.address
+        or intent.promo
+        or intent.budget
+        or intent.repeat
+    )
 
 
 class Model(Protocol):
@@ -240,6 +258,7 @@ class Reply:
     card: str | None = None
     proposed: By | None = None  # кто показал поручение в этот ход: модель (propose_order) или код
     draft: str = ""  # черновик модели до проверок, с метками вместо ПДн — для разбора хода
+    note: str | None = None  # что из ответа кода увидит модель, если не весь текст: без номеров чека
 
 
 @dataclass(frozen=True)
@@ -358,6 +377,7 @@ class Dialog:
         self.link_refused: str | None = None  # почему ссылку на созданный платёж покупателю не отдали
         self._arguments: dict[str, JsonValue] | None = None  # аргументы create_payment, ушедшие через шлюз
         self._pending: Operation | None = None  # платёж с потерянным ответом: ищем, не повторяем
+        self._kassa_read: OrderState | None = None  # последнее чтение кассы по вопросу покупателя
         self.paid = False
         self.autopay = revoke.Autopay()
         self.human_since: datetime | None = None  # покупатель позвал человека: агент молчит до `resume`
@@ -404,8 +424,15 @@ class Dialog:
                 return self._finish(self._call_human(text, now), now)
             said = handoff.disclosure(self.shop.name) if asked == "bot" else handoff.waiting(self.shop.name)
             return self._finish(Reply(said, "code"), now)
-        inbound = guard.inbound(text)
         latest = nlu.parse(self.shop, text, now=now)
+        if self.payment_id is not None and asks_status(text) and not _changes_order(latest):
+            # «Где мой заказ?», «пришлите чек»: отвечает код по свежему чтению кассы, не модель.
+            # Просьбу что-то поменять в той же реплике ведёт обычный ход: у модели есть `order_status`.
+            answer = self._state_answer(now)
+            if answer is not None:
+                self.conversation.add_user(guard.inbound(text).text)
+                return self._finish(Reply(answer, "code", note=self._state_answer(now, fiscal=False)), now)
+        inbound = guard.inbound(text)
         if heard := self.shop.jargon.found(text):  # словарь покупателя: что услышано и во что превращено
             pairs: list[JsonValue] = [[self.conversation.vault.mask(said), to] for said, to in heard]
             self._log("nlu.jargon", {"pairs": pairs}, now)
@@ -887,7 +914,7 @@ class Dialog:
             "update_cart": self._update_cart,
             "set_receipt_contact": self._set_contact,
             "propose_order": lambda _: self._propose(),
-            "order_status": lambda _: self._status(),
+            "order_status": lambda _: self._order_status(),
         }
         handler = handlers.get(call.name)
         result = handler(call.arguments) if handler else f"ошибка: инструмента {call.name} нет"
@@ -1240,6 +1267,48 @@ class Dialog:
             "code",
         )
 
+    def _order_state(self, now: datetime) -> OrderState | None:
+        """Свежее чтение кассы по платежу покупателя; чаще `STATUS_TTL` — то же чтение."""
+        expected = self.expected
+        if self.caller is None or expected is None:
+            return None
+        state = self._kassa_read
+        if state is None or state.payment_id != expected.payment_id or now - state.read_at >= STATUS_TTL:
+            state = read_state(self.caller, expected, now)
+            self._kassa_read = state
+            self.facts.update(state_facts(state))
+            payload: dict[str, JsonValue] = {
+                "payment_id": state.payment_id,
+                "payment": state.payment,
+                "receipt": state.receipt,
+                "problems": list(state.problems),
+            }
+            self._log("status.read", payload, now)
+        return state
+
+    def _state_answer(self, now: datetime, *, fiscal: bool = True) -> str | None:
+        """Ответ покупателю о деньгах заказа по свежему чтению; None — читать нечего или нечем.
+
+        `fiscal=False` — без номеров чека: так ответ видит модель (`status.describe`).
+        """
+        state = self._order_state(now)
+        if state is None:
+            return None
+        contact = self.contact.email or self.contact.phone if self.contact is not None else None
+        zone = timezone(timedelta(hours=self.shop.utc_offset_hours))
+        text = describe(state, zone=zone, link=self.link, contact=contact, fiscal=fiscal)
+        terms = Receiving.from_document(self.mandate.doc.get("receiving")) if self.mandate else None
+        if terms is not None and terms.day is not None and (state.paid or state.payment in MONEY_SEEN):
+            text += f" По поручению: {terms.label()}."
+        return text
+
+    def _order_status(self) -> str:
+        """Инструмент модели `order_status`: после платежа — свежее чтение кассы, до него — разговор."""
+        answer = self._state_answer(self.clock(), fiscal=False)
+        if answer is None:
+            return self._status()
+        return f"Свежее чтение ЮKassa по платежу покупателя. Покупателю можно сказать: {answer}"
+
     def _status(self) -> str:
         if self.paid:
             return (
@@ -1368,7 +1437,7 @@ class Dialog:
             else:  # поручение ждёт и совпадает с просьбой: кнопка под рукой, карточка выше не повторяется
                 reply = replace(reply, buttons=(*reply.buttons, CONFIRM))
         if reply.by != "model":
-            self.conversation.add_code_reply(reply.text)
+            self.conversation.add_code_reply(reply.text if reply.note is None else reply.note)
         if self.limit is not None and reply.rub:
             self.limit.add(now, reply.rub)
         self._log(
