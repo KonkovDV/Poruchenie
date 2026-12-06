@@ -70,11 +70,12 @@ from poruchenie.pii import Kind
 from poruchenie.pricing import CartItem, PricedCart, PricingError, price_cart
 from poruchenie.receipt import Customer, ReceiptError, email_only, payment_arguments
 from poruchenie.reconcile import Expected, payment_problems, read_payment, summary
-from poruchenie.shop import Shop
+from poruchenie.shop import Product, Shop
 from poruchenie.signing import SigningKey
 from poruchenie.status import STATUS_TTL, OrderState, describe, read_state
 from poruchenie.status import asked as asks_status
 from poruchenie.status import facts as state_facts
+from poruchenie.stock import Available, Short
 from poruchenie.visible import forms
 
 By = Literal["model", "rules", "revoke", "code"]
@@ -369,6 +370,23 @@ def _over_budget(cart: PricedCart, budget: Decimal | None) -> str | None:
     return f"Итог {display_rub(cart.total)} — на {display_rub(cart.total - budget)} выше вашего бюджета{why}."
 
 
+@dataclass(frozen=True)
+class Shortfall:
+    """Деньги пришли, а товара не хватает: что сказать покупателю и что — владельцу."""
+
+    buyer: str
+    owner: str
+
+
+def _gone(short: tuple[Short, ...]) -> str:
+    """«Букет из 7 розовых пионов» — не осталось ни одного; «11 красных роз» — осталось 1 шт., а нужно 2."""
+    return "; ".join(
+        f"«{s.title}» — "
+        + ("не осталось ни одного" if s.left == 0 else f"осталось {s.left} шт., а нужно {s.need}")
+        for s in short
+    )
+
+
 class Dialog:
     """Разговор с одним покупателем в одном канале: история, корзина, поручение, расход модели."""
 
@@ -427,6 +445,10 @@ class Dialog:
         self._done: list[str] = []  # инструменты, успешно исполненные в этот ход
         self.served = ""  # модель, которую назвал сервер в ответе: в журнал рядом с хешем инструкции
         self.prompt_id = hashlib.sha256(self.system.encode("utf-8")).hexdigest()[:12]
+        # Каталог владельца — для резерва и продажи; разговор видит доступное: чужие резервы и продажи
+        # бота вычтены (`stock.py`), свой резерв — нет.
+        self.catalog = shop.catalog.owner if isinstance(shop.catalog, Available) else shop.catalog
+        self.shop = replace(shop, catalog=ledger.stock.view(self.catalog, clock, self._own))
 
     # --- ход покупателя -------------------------------------------------------------------
 
@@ -555,6 +577,7 @@ class Dialog:
 
     def mark_paid(self) -> None:
         """Наблюдение за оплатой увидело зарегистрированный чек: «Оплачено» теперь подтверждено."""
+        self.money_received()  # продажа уже записана при поступлении денег — повтор ничего не пишет
         self.paid = True
         self.facts.add("receipt_succeeded")
         if self.journal is not None and self.mandate is not None:
@@ -610,6 +633,7 @@ class Dialog:
         self._buttons, self._used, self._done, self._carded = [], [], [], False
         self._fresh, self._asks, self._changing = (), frozenset(), None
         self._log("payment.renewed", {"payment_id": old, "mandate": mandate.id}, now)
+        self.ledger.stock.release(mandate.id, "ЮKassa закрыла платёж без оплаты", now)
         self.payment_id = self.link = self.link_refused = None
         self.expected, self._arguments, self._kassa_read = None, None, None
         self.mandate = None  # подтверждённое поручение сработало: его платёж закрыт, новое — заново
@@ -1384,6 +1408,20 @@ class Dialog:
                 "Касса магазина сейчас не подключена — ничего не списано, напишу, как только заработает.",
                 "code",
             )
+        started = self._start(mandate, cart, now)
+        if isinstance(started, Reply):
+            return started
+        mandate, operation = started
+        self.mandate = mandate
+        self._log("mandate.confirmed", {"mandate": mandate.id, "by": self.buyer}, now)
+        self._arguments = payment_arguments(
+            mandate.id, cart, contact, self.shop, description=str(mandate.doc["description"])
+        )
+        sent = send(self.caller, self.ledger, operation, self._arguments, now=now)
+        return self._after_send(sent, now)
+
+    def _start(self, mandate: Mandate, cart: PricedCart, now: datetime) -> tuple[Mandate, Operation] | Reply:
+        """Подтверждение, резерв товара и операция в шлюзе денег; Reply — почему платежа не будет."""
         public = self.key.public_b64()
         try:
             mandate = confirm(
@@ -1395,21 +1433,19 @@ class Dialog:
                 now=now,
             )
             assert_payable(mandate, public, now=now)
+        except MandateError as exc:
+            return Reply(f"Не получилось: {exc.detail}.", "code")
+        # Резерв — до платежа: пока покупатель смотрел карточку, последний букет мог уйти другому.
+        if short := self.ledger.stock.hold(mandate.id, self._goods(mandate), now):
+            return self._sold_out(short, now)
+        try:
             intent = MoneyIntent("payment", mandate.id, cart.total, now, buyer=self._buyer_print())
-            operation = self.ledger.begin(mandate.id, intent)
+            return mandate, self.ledger.begin(mandate.id, intent)
         except GatewayError as exc:
+            self.ledger.stock.release(mandate.id, f"платёж не начат: {exc.code}", now)
             if exc.code == "BUYER_BUSY":
                 return self._buyer_busy(mandate.id, now)
             return Reply(f"Не получилось: {exc.detail}.", "code")
-        except MandateError as exc:
-            return Reply(f"Не получилось: {exc.detail}.", "code")
-        self.mandate = mandate
-        self._log("mandate.confirmed", {"mandate": mandate.id, "by": self.buyer}, now)
-        self._arguments = payment_arguments(
-            mandate.id, cart, contact, self.shop, description=str(mandate.doc["description"])
-        )
-        sent = send(self.caller, self.ledger, operation, self._arguments, now=now)
-        return self._after_send(sent, now)
 
     def _recheck(self) -> Reply | None:
         """«Без …» из подписанного поручения против каталога — ещё раз, по нажатию «Подтверждаю».
@@ -1439,10 +1475,73 @@ class Dialog:
         self._log("payment.buyer_busy", {"mandate": mandate, "open": other.order if other else None}, now)
         return Reply(BUYER_BUSY_TEXT, "code")
 
+    # --- резерв товара -----------------------------------------------------------------------
+
+    def _own(self) -> str:
+        """Поручение этого разговора: его резерв в каталоге разговора не вычитается."""
+        return self.mandate.id if self.mandate is not None else ""
+
+    def _goods(self, mandate: Mandate) -> list[tuple[Product, int]]:
+        """Позиции поручения с карточками каталога владельца — по ним резерв и продажа."""
+        items = [(str(item["sku"]), int(item["qty"])) for item in mandate.doc["items"]]
+        return [(self.catalog[sku], qty) for sku, qty in items if sku in self.catalog]
+
+    def _sold_out(self, short: tuple[Short, ...], now: datetime) -> Reply:
+        """Пока покупатель подтверждал, товар разобрали: платежа нет, поручение снято, позиция — из заказа."""
+        gone = {s.sku for s in short}
+        rows: list[JsonValue] = [[s.sku, s.need, s.left] for s in short]
+        self._log("cart.sold_out", {"mandate": self._own() or None, "items": rows}, now)
+        lost = [self.catalog[sku] for sku in gone if sku in self.catalog]
+        self.mandate, self.cart, self.cart_error = None, None, f"товар разобрали: {_gone(short)}"
+        kept = tuple(line for line in self.intent.lines if line.sku not in gone)
+        self.intent = replace(self.intent, lines=kept)
+        text = f"Пока вы подтверждали, товар разобрали: {_gone(short)}. Платёж не создан, ничего не списано."
+        # Взамен — позиции с общим тегом, в наличии, в бюджете и без исключённого покупателем.
+        like = replace(self.intent, lines=(), choices=(), wishes=tuple(t for p in lost for t in p.tags))
+        if offer := nlu.suggest(self.shop, like, limit=3):
+            products = [self.shop.catalog[sku] for sku in offer]
+            text += (
+                " Из похожего в наличии: "
+                + ", ".join(f"«{p.title}» — {display_rub(p.price)}" for p in products)
+                + "."
+            )
+        else:
+            text += " Напишите, что подобрать взамен."
+        return Reply(text, "code")
+
+    def money_received(self) -> Shortfall | None:
+        """Деньги по поручению пришли: резерв становится продажей. None — товар есть или заказа нет.
+
+        Товара уже нет (резерв истёк, владелец уменьшил остаток) — заказ «оплачен, выдать нельзя»:
+        продажи нет, покупатель узнаёт, что магазин напишет, владелец — что решить. Деньги бот не
+        возвращает: замену или возврат выбирает человек. Повторный вызов ничего не пишет.
+        """
+        mandate = self.mandate
+        if mandate is None or mandate.status != "confirmed":
+            return None
+        now = self.clock()
+        known = mandate.id in self.ledger.stock.settled
+        short = self.ledger.stock.sell(mandate.id, self._goods(mandate), now)
+        if not short or known:
+            return None
+        rows: list[JsonValue] = [[s.sku, s.need, s.left] for s in short]
+        self._log("order.unfulfillable", {"mandate": mandate.id, "items": rows}, now)
+        return Shortfall(
+            buyer=(
+                f"Пока вы платили, товар разобрали: {_gone(short)}. Оплата дошла до магазина: он предложит "
+                "замену или вернёт деньги и напишет вам здесь же."
+            ),
+            owner=(
+                f"оплачен заказ {mandate.id}, а товара не хватает: {_gone(short)}. Предложите покупателю "
+                "замену или верните оплату; бот деньги сам не возвращал."
+            ),
+        )
+
     def _after_send(self, sent: Sent, now: datetime) -> Reply:
         """Исход денежного вызова: отказ — новое поручение, номер — ссылка, потеря — поиск, без повтора."""
         if sent.status == "refused":
             # Платежа точно нет: подтверждённое поручение не сработало — выпускаем новое на ту же корзину.
+            self.ledger.stock.release(sent.operation.order, "касса не приняла платёж", now)
             self.mandate = None
             renewed = self._issue(now)
             tail = f" Нажмите «{CONFIRM}» ещё раз." if not isinstance(renewed, str) else ""
@@ -1473,6 +1572,8 @@ class Dialog:
             return self._finish(self._deliver(operation.object_id, None, now), now)
         if operation.state in ("escalated", "failed"):
             self._pending = None
+            if operation.state == "failed":  # платежа точно нет; с эскалацией резерв ждёт решения или срока
+                self.ledger.stock.release(operation.order, "платежа нет: поиск его не нашёл", now)
             text = (
                 "Не могу однозначно подтвердить платёж по данным кассы. Ничего повторно не отправляю — "
                 "владелец магазина проверит кабинет ЮKassa и напишет вам."

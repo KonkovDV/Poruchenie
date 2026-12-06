@@ -37,7 +37,7 @@ from poruchenie.llm_sim import ScriptedModel, Use
 from poruchenie.mcp import Caller, McpClient, Outcome
 from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport
 from poruchenie.owner import alarms
-from poruchenie.shop import ShopConfigError, TelegramSettings, load_shop
+from poruchenie.shop import Shop, ShopConfigError, TelegramSettings, load_shop
 from poruchenie.telegram import (
     FORGOTTEN,
     MAX_TEXT,
@@ -255,8 +255,14 @@ class Stand:
     """
 
     def __init__(
-        self, *, staff: int | None = STAFF, model: ScriptedModel | None = None, test: bool = False
+        self,
+        *,
+        staff: int | None = STAFF,
+        model: ScriptedModel | None = None,
+        test: bool = False,
+        shop: Shop = SHOP,
     ) -> None:
+        self.shop = shop
         self.clock = FakeClock()
         self.simulator = McpSimulator(self.clock)
         self.simulator.account["test"] = test
@@ -278,7 +284,7 @@ class Stand:
         previous: TelegramBot | None = getattr(self, "bot", None)
         if previous is not None:
             previous.close()  # остановка по Ctrl+C: прочитанные обновления подтверждены
-        shop = replace(SHOP, telegram=TelegramSettings(TOKEN_ENV, staff))
+        shop = replace(self.shop, telegram=TelegramSettings(TOKEN_ENV, staff))
         self.bot = TelegramBot(
             shop,
             self.api,
@@ -1028,3 +1034,36 @@ def test_after_a_paid_order_the_same_chat_takes_a_new_one() -> None:
     assert second.paid and len(_paid(stand.texts())) == 2
     paid = [e.ref for e in stand.journal.entries() if e.kind == "dialog.paid"]
     assert paid == [first.ref, second.ref]
+
+
+# --- резерв товара ------------------------------------------------------------------------------
+
+
+def test_staff_sees_what_the_bot_can_sell_and_recounts_it() -> None:
+    stand = Stand()
+    [listed] = stand.staff_says("/stock")
+    assert listed["text"].startswith("Можно продать сейчас:\n")
+    assert "«Букет из 7 розовых пионов» — 12 из 12" in listed["text"]
+    assert "Открытка" not in listed["text"]  # открытку магазин печатает сам: остатка у неё нет
+    stand.click(stand.order())  # покупатель подтвердил: букет держится под его платёж
+    [held] = stand.staff_says("/stock")
+    assert "«Букет из 7 розовых пионов» — 11 из 12" in held["text"]
+    [recounted] = stand.staff_says("/restock")
+    assert recounted["text"].startswith("Остатки пересчитаны. Можно продать:\n")
+    assert "«Букет из 7 розовых пионов» — 11 из 12" in recounted["text"]  # резерв пересчёт не снимает
+    assert "stock.counted" in [e.kind for e in stand.journal.entries()]
+    [refused] = stand.write("/restock")
+    assert refused["text"] == STAFF_ONLY
+
+
+def test_the_last_bouquet_goes_to_the_first_confirm_in_telegram() -> None:
+    last = replace(SHOP.catalog["peony-7"], stock=1)
+    stand = Stand(shop=replace(SHOP, catalog={**SHOP.catalog, "peony-7": last}))
+    first = stand.order()
+    stand.write(ORDER, chat=BUYER + 1)
+    *_, second = stand.write(DELIVERY, chat=BUYER + 1)
+    [link] = stand.click(first)
+    assert link["text"].startswith("Ссылка на оплату")
+    [late] = stand.click(second, chat=BUYER + 1)
+    assert late["text"].startswith("Пока вы подтверждали, товар разобрали: «Букет из 7 розовых пионов»")
+    assert len(stand.simulator.truth_payments()) == 1

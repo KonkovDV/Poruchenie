@@ -9,9 +9,14 @@
 нажатием, бывает, с падением процесса сразу после денежного вызова и подъёмом из журнала. Если поиск
 не разрешил исход, владелец смотрит в кабинет ЮKassa и решает сам.
 
+Остатки в каталоге маленькие, и владелец время от времени пересчитывает их заново: последний букет
+бывает нужен двоим. Иногда другой покупатель подтверждает тот же товар раньше — платит сразу или
+бросает ссылку, и его резерв держится до срока (`stock.py`).
+
 В конце прогон сверяет свою картину с правдой сервера — состоянием симулятора без задержек списков:
 
 - у заказа не больше одного платежа;
+- продано не больше, чем владелец записал в остаток, а резервы из журнала совпадают с живыми;
 - каждый платёж и каждый возврат на сервере принадлежит ровно одной операции журнала;
 - ни одна позиция заказа не возвращена дважды, возвраты по платежу не больше платежа;
 - «Оплачено» сказано только при зарегистрированном чеке;
@@ -49,7 +54,8 @@ from poruchenie.pricing import CartItem, PricedCart, PricingError, price_cart
 from poruchenie.receipt import Customer, payment_arguments
 from poruchenie.reconcile import Expected, read_payment, read_receipts
 from poruchenie.refund import Approval, RefundError, RefundResult, Selection, approve, refund
-from poruchenie.shop import Shop, load_shop
+from poruchenie.shop import Product, Shop, load_shop
+from poruchenie.stock import COUNTED, SOLD, Stock
 from poruchenie.watch import PaymentWatch, run_once
 
 SHOP_DIR = Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers"
@@ -58,6 +64,8 @@ BUYER = Customer(email="buyer@example.com")
 APPROVERS = ("владелец", "управляющий")
 SEARCH_EVERY = 5  # с между поисками после потерянного ответа
 ATTEMPTS = 4  # столько раз агент или владелец пробуют снова, если операции точно не было
+RESTOCK_EVERY = 20  # заказов между пересчётами остатков владельцем
+RESTOCK_MAX = 3  # остаток позиции после пересчёта: от 1 до 3 — последний букет бывает часто
 WATCH_STEPS = 5000  # предохранитель: наблюдение за одним платежом не бесконечно
 MARKER = re.compile(r"M-[0-9A-F]{10}")
 # Второе нажатие с тем же одобрением: деньги в пути, позиции уже вернули или одобрение потрачено.
@@ -86,6 +94,9 @@ class Mix:
     double_press: float = 0.3  # владелец нажал «Вернуть» дважды
     second_refund: float = 0.3  # потом вернул ещё одну позицию
     crash: float = 0.08  # процесс упал сразу после денежного вызова
+    rival: float = 0.15  # другой покупатель подтвердил тот же товар раньше
+    rival_pays: float = 0.5  # и заплатил; иначе его резерв держится до срока
+    cut: float = 0.05  # пока покупатель платил, владелец продал товар в зале и записал меньший остаток
 
 
 def without_daily_caps(shop: Shop) -> Shop:
@@ -158,6 +169,10 @@ class ChaosReport:
     said_paid: int = 0
     refunds: int = 0
     second_press_refused: int = 0
+    sold_out: int = 0  # товар разобрали, пока покупатель подтверждал: платежа нет
+    short: int = 0  # деньги пришли, а товара уже нет — «оплачено, выдать нельзя»
+    cuts: int = 0  # владелец уменьшил остаток, пока шла оплата
+    restocks: int = 0
     restarts: int = 0
     found_by_search: int = 0
     owner_decisions: int = 0
@@ -196,11 +211,18 @@ class _Run:
         self.shop: Shop = without_daily_caps(load_shop(SHOP_DIR))
         self.skus = sorted(sku for sku, product in self.shop.catalog.items() if product.stock != 0)
         self.report = ChaosReport(orders, seed)
+        self.stock_rng = random.Random(seed + 1)  # noqa: S311 — пересчёты остатков воспроизводимы по зерну
+        self.done = 0
 
     # --- заказ ---------------------------------------------------------------------------------
 
     def order(self) -> None:
+        if self.done % RESTOCK_EVERY == 0:
+            self._restock()
+        self.done += 1
         order = _Order(new_mandate_id(), self._cart())
+        if self.rng.random() < self.mix.rival:
+            self._rival(order.cart)
         order.payment_id = self._pay(order)
         if order.payment_id is None or self.rng.random() >= self.mix.pay:
             return
@@ -212,12 +234,50 @@ class _Run:
                 self._refund(order, self._selection(order.cart))
 
     def _cart(self) -> PricedCart:
+        """Корзина из того, что покупатель видит в наличии: чужие резервы и продажи уже вычтены."""
         delivery = self.rng.random() < 0.7  # noqa: PLR2004 — семь заказов из десяти с доставкой
+        shop = replace(self.shop, catalog=self.ledger.stock.view(self.shop.catalog, self.clock.now, str))
+        skus = [sku for sku in self.skus if shop.catalog[sku].stock != 0]
         try:
-            items = [CartItem(sku, 1) for sku in self.rng.sample(self.skus, k=2)]
-            return price_cart(self.shop, items, delivery=delivery)
-        except PricingError:
-            return price_cart(self.shop, [CartItem(self.rng.choice(self.skus), 1)], delivery=delivery)
+            items = [CartItem(sku, 1) for sku in self.rng.sample(skus, k=2)]
+            return price_cart(shop, items, delivery=delivery)
+        except (PricingError, ValueError):
+            return price_cart(shop, [CartItem(self.rng.choice(skus), 1)], delivery=delivery)
+
+    def _goods(self, cart: PricedCart) -> list[tuple[Product, int]]:
+        return [(self.shop.catalog[line.sku], line.qty) for line in cart.lines]
+
+    def _restock(self) -> None:
+        """Владелец пересчитал полки: новые числа в каталоге, продажи бота считаются от них."""
+        self.report.restocks += 1
+        catalog = {
+            sku: replace(p, stock=self.stock_rng.randint(1, RESTOCK_MAX)) if p.stock is not None else p
+            for sku, p in self.shop.catalog.items()
+        }
+        self.shop = replace(self.shop, catalog=catalog)
+        self.ledger.stock.restock(catalog.values(), self.clock.now())
+
+    def _rival(self, cart: PricedCart) -> None:
+        """Другой покупатель подтвердил тот же товар раньше: платит сразу или бросает ссылку."""
+        rival, now = new_mandate_id(), self.clock.now()
+        if (
+            self.ledger.stock.hold(rival, self._goods(cart), now) == ()
+            and self.rng.random() < self.mix.rival_pays
+        ):
+            self.ledger.stock.sell(rival, self._goods(cart), now)
+
+    def _cut(self, cart: PricedCart) -> None:
+        """Пока покупатель платит, владелец продал последний экземпляр в зале и записал 0 в каталог.
+
+        Резерв бота владельца не останавливает: деньги придут, а товара нет — «оплачено, выдать нельзя».
+        """
+        skus = [line.sku for line in cart.lines if self.shop.catalog[line.sku].stock]
+        if not skus:
+            return
+        sku = self.rng.choice(skus)
+        catalog = {**self.shop.catalog, sku: replace(self.shop.catalog[sku], stock=0)}
+        self.shop = replace(self.shop, catalog=catalog)
+        self.report.cuts += 1
 
     def _selection(self, cart: PricedCart) -> Selection:
         roll = self.rng.random()
@@ -233,7 +293,19 @@ class _Run:
     # --- платёж --------------------------------------------------------------------------------
 
     def _pay(self, order: _Order) -> str | None:
-        """Платёж через шлюз: отказ — операции точно нет, можно снова; иначе поиск или владелец."""
+        """Платёж через шлюз: отказ — операции точно нет, можно снова; иначе поиск или владелец.
+
+        Сначала резерв: товар разобрали — платежа нет. Платёж так и не создан — резерв снят.
+        """
+        if self.ledger.stock.hold(order.marker, self._goods(order.cart), self.clock.now()):
+            self.report.sold_out += 1
+            return None
+        found = self._create(order)
+        if found is None:
+            self.ledger.stock.release(order.marker, "платёж не создан", self.clock.now())
+        return found
+
+    def _create(self, order: _Order) -> str | None:
         args = order.arguments = payment_arguments(order.marker, order.cart, BUYER, self.shop)
         for _ in range(ATTEMPTS):
             operation = self.ledger.begin(
@@ -269,11 +341,17 @@ class _Run:
         payment = functools.partial(read_payment, self.client)
         receipts = functools.partial(read_receipts, self.client)
         paid = False
+        if self.rng.random() < self.mix.cut:
+            self._cut(order.cart)
         for _ in range(WATCH_STEPS):
             if not paid and self.clock.now() >= pay_at:
                 self.simulator.pay(order.payment_id)
                 paid = True
             for message in run_once(watch, self.clock.now(), payment, receipts):
+                if message.kind == "money_received":
+                    self.ledger.stock.sell(order.marker, self._goods(order.cart), self.clock.now())
+                if message.kind == "offer_new_link":
+                    self.ledger.stock.release(order.marker, "ЮKassa закрыла платёж", self.clock.now())
                 if message.kind == "paid":
                     self.report.said_paid += 1
                     if not self.simulator.receipt_registered(order.payment_id):
@@ -408,6 +486,12 @@ class _Run:
     def verify(self) -> None:
         self.report.problems += reconcile(self.simulator, self.ledger, self.journal, self.clock)
         self.report.faults = self.transport.counts
+        short = self.report.short = len(self.ledger.stock.short())
+        if short != self.report.cuts:
+            # Резерв держит товар до денег: нехватка бывает, только когда остаток уменьшил владелец.
+            self.report.problems.append(
+                f"«оплачено, выдать нельзя»: {short}, а остаток владелец уменьшал {self.report.cuts} раз"
+            )
 
 
 def reconcile(simulator: McpSimulator, ledger: Ledger, journal: Journal, clock: FakeClock) -> list[str]:
@@ -447,7 +531,28 @@ def reconcile(simulator: McpSimulator, ledger: Ledger, journal: Journal, clock: 
     again = {op.key: (op.state, op.object_id) for ops in restored.operations.values() for op in ops}
     if live != again:
         problems.append("шлюз, поднятый из журнала, не совпадает с живым")
+    return problems + oversold(journal) + _stock_drift(ledger.stock, restored.stock)
+
+
+def oversold(journal: Journal) -> list[str]:
+    """Продано больше, чем владелец записал при пересчёте: по журналу, запись за записью."""
+    counted: dict[str, int] = {}
+    sold: Counter[str] = Counter()
+    problems: list[str] = []
+    for entry in journal.entries():
+        if entry.kind == COUNTED:
+            counted[entry.ref], sold[entry.ref] = int(entry.payload["stock"]), 0
+        elif entry.kind == SOLD:
+            for sku, qty in entry.payload["items"]:
+                sold[sku] += qty
+                if sku not in counted or sold[sku] > counted[sku]:
+                    problems.append(f"{entry.ref}: продано {sold[sku]} шт. {sku} из {counted.get(sku)}")
     return problems
+
+
+def _stock_drift(live: Stock, restored: Stock) -> list[str]:
+    same = live.state() == restored.state()
+    return [] if same else ["резервы и продажи, поднятые из журнала, не совпадают с живыми"]
 
 
 def run_chaos(orders: int, seed: int, *, faults: Faults | None = None, mix: Mix | None = None) -> ChaosReport:
@@ -472,6 +577,9 @@ def render(report: ChaosReport) -> list[str]:
         f"429 — {faults['throttled']}, 502 до выполнения — {faults['failed_before']}, "
         f"500 после выполнения — {faults['failed_after']}, ответ потерян — {faults['lost']}.",
         f"Платежей: {report.payments}; «Оплачено» после зарегистрированного чека: {report.said_paid}.",
+        f"Товар: пересчётов остатка {report.restocks}; разобрали, пока покупатель подтверждал, — "
+        f"{report.sold_out}; продали в зале, пока покупатель платил, — {report.cuts}; "
+        f"«оплачено, выдать нельзя» — {report.short}.",
         f"Возвратов: {report.refunds}; "
         f"второе нажатие «Вернуть» получило отказ: {report.second_press_refused}.",
         f"Падений процесса сразу после денежного вызова: {report.restarts}; неясный исход разрешил поиск: "
@@ -480,7 +588,8 @@ def render(report: ChaosReport) -> list[str]:
     if report.ok:
         lines.append(
             "Сверка с сервером: двойных платежей 0, лишних возвратов 0, позиций, возвращённых дважды, 0, "
-            "«Оплачено» без чека 0, открытых операций 0; шлюз из журнала совпал с живым."
+            "«Оплачено» без чека 0, открытых операций 0, продано сверх остатка 0; шлюз и резервы из журнала "
+            "совпали с живыми."
         )
     else:
         lines.append(f"Сверка с сервером: расхождений {len(report.problems)}:")

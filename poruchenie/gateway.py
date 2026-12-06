@@ -52,6 +52,8 @@ from typing import Any, Literal, cast, get_args
 from poruchenie.canonical import JsonValue
 from poruchenie.journal import Journal
 from poruchenie.mcp import Caller, KeyedCaller, Outcome, fetch_all
+from poruchenie.stock import PREFIX as STOCK
+from poruchenie.stock import Stock, StockError
 
 Kind = Literal["payment", "refund", "invoice"]
 State = Literal["intent", "sent", "ok", "unknown", "escalated", "failed"]
@@ -324,17 +326,21 @@ class Ledger:
 
     С журналом (`journal` и часы `clock`) каждый шаг пишется в журнал до того, как случится.
     `kassa` — касса, через которую процесс двигает деньги: с журналом она сверяется до каждой операции.
+    `stock` — резервы товара под платежи и продажи бота (`stock.py`): тот же журнал, те же разговоры.
     """
 
     operations: dict[str, list[Operation]] = field(default_factory=dict)
     journal: Journal | None = None
     clock: Callable[[], datetime] | None = None
     kassa: Kassa | None = None
+    stock: Stock = field(default_factory=Stock)
     _bound: Kassa | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.journal is not None and self.clock is None:
             raise GatewayError("NO_CLOCK", "журналу операций нужны часы: время приходит параметром")
+        if self.stock.journal is None:
+            self.stock.journal = self.journal
 
     def bound(self) -> Kassa | None:
         """К какой кассе привязан журнал: первая запись `journal.bound`; None — ещё ни к какой."""
@@ -368,8 +374,8 @@ class Ledger:
 
     def note(self, kind: str, ref: str, payload: dict[str, JsonValue]) -> None:
         """Запись в журнал не о движении денег — например, отказ в возврате; без журнала — ничего."""
-        if kind.startswith(MONEY) or kind == BOUND:
-            raise GatewayError("BAD_KIND", f"запись {kind} пишет только сам шлюз")
+        if kind.startswith((MONEY, STOCK)) or kind == BOUND:
+            raise GatewayError("BAD_KIND", f"запись {kind} пишут только шлюз и резерв товара")
         if self.journal is None or self.clock is None:
             return
         self.journal.append(kind, ref, payload, now=self.clock())
@@ -377,11 +383,15 @@ class Ledger:
 
     @classmethod
     def restore(cls, journal: Journal, clock: Callable[[], datetime], kassa: Kassa | None = None) -> Ledger:
-        """Операции из журнала после перезапуска процесса; журнал сначала проверяется целиком."""
+        """Операции и резервы товара из журнала после перезапуска; журнал сначала проверяется целиком."""
         problems = journal.verify()
         if problems:
             raise _broken("; ".join(problems[:3]))
-        ledger = cls(journal=journal, clock=clock, kassa=kassa)
+        try:
+            stock = Stock.restore(journal)
+        except (StockError, ValueError, TypeError) as exc:
+            raise _broken(f"резерв товара: {exc}") from exc
+        ledger = cls(journal=journal, clock=clock, kassa=kassa, stock=stock)
         by_key: dict[str, Operation] = {}
         for entry in journal.entries():
             if not entry.kind.startswith(MONEY):

@@ -380,6 +380,11 @@ class Showcase:
                     self.say(f"   Владельцу: «{message.text}»")
             if seen is None and watch.stage in ("money_received", "paid"):
                 seen = self.clock.now()
+                shortfall = self.dialog.money_received()  # деньги пришли: резерв товара — в продажу
+                if shortfall is not None:
+                    self.say(f"   Агент (наблюдение): «{shortfall.buyer}»")
+                    self.steps[-1].bubbles.append(Bubble("watch", shortfall.buyer))
+                    self.say(f"   Владельцу: «{shortfall.owner}»")
             self.clock.advance(1)
         if watch.stage != "paid":
             return False

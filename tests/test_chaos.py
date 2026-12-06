@@ -8,7 +8,7 @@ import sqlite3
 import pytest
 
 from poruchenie.__main__ import main
-from poruchenie.chaos import SHOP_DIR, Faults, Mix, reconcile, render, run_chaos
+from poruchenie.chaos import SHOP_DIR, Faults, Mix, oversold, reconcile, render, run_chaos
 from poruchenie.gateway import Intent, Ledger, send
 from poruchenie.journal import Journal
 from poruchenie.mandate import new_mandate_id
@@ -25,7 +25,7 @@ BUYER = Customer(email="buyer@example.com")
 def test_chaos_leaves_no_extra_money(seed: int) -> None:
     report = run_chaos(150, seed)
     assert report.problems == []
-    assert report.payments == 150
+    assert report.payments + report.sold_out == 150  # товар разобрали — платежа нет, остальные оплатили
     # Прогон прошёл через все трудные пути, а не только по счастливому.
     assert min(report.faults[kind] for kind in ("not_sent", "throttled", "failed_before", "lost")) > 0
     assert report.restarts > 0
@@ -34,6 +34,8 @@ def test_chaos_leaves_no_extra_money(seed: int) -> None:
     assert report.second_press_refused > 0
     assert report.refunds > 0
     assert report.said_paid > 0
+    assert min(report.restocks, report.sold_out, report.cuts) > 0
+    assert report.short == report.cuts  # нехватка — только когда остаток уменьшил владелец
 
 
 def test_without_faults_nobody_searches_or_decides() -> None:
@@ -62,6 +64,16 @@ def test_reconcile_catches_a_resent_payment() -> None:
     problems = reconcile(simulator, ledger, journal, clock)
     assert f"{marker}: платежей на сервере 2" in problems
     assert any("операций в журнале 0" in problem for problem in problems)
+
+
+def test_reconcile_catches_a_sale_beyond_the_count() -> None:
+    journal = Journal(sqlite3.connect(":memory:"), secrets.token_bytes(32))
+    now = FakeClock().now()
+    journal.append("stock.counted", "peony-7", {"stock": 1}, now=now)
+    journal.append("stock.sold", "M-A", {"items": [["peony-7", 1]]}, now=now)
+    journal.append("stock.sold", "M-B", {"items": [["peony-7", 1]]}, now=now)
+    journal.commit()
+    assert oversold(journal) == ["M-B: продано 2 шт. peony-7 из 1"]
 
 
 def test_chaos_command() -> None:

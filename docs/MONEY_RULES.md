@@ -37,6 +37,20 @@
 | Адреса нет ни в поручении, ни в журнале — только отпечаток HMAC | `tests/test_dialog.py::test_mandate_signs_when_and_where_and_the_journal_keeps_no_address` |
 | Модель не показала поручение — карточку показывает код, когда заказ собран | `tests/test_dialog.py::test_model_that_forgets_propose_order_still_brings_the_buyer_to_the_button` |
 
+## Остаток товара
+
+| Правило | Тест |
+|---|---|
+| Последний букет держится под один платёж: второй покупатель слышит «товар разобрали», платежа у него нет | `tests/test_stock.py::test_the_last_bouquet_is_held_for_one_payment_only`, `tests/test_stock.py::test_two_buyers_on_the_last_bouquet_only_one_gets_a_payment`, `tests/test_telegram.py::test_the_last_bouquet_goes_to_the_first_confirm_in_telegram` |
+| Резерв ставится по «Подтверждаю», до платежа, и другим покупателям товар больше не предлагается | `tests/test_stock.py::test_the_held_bouquet_is_not_offered_to_the_next_buyer` |
+| Резерв держится не меньше, чем ссылка принимает деньги; отказ кассы и закрытая ЮKassa ссылка его снимают | `tests/test_stock.py::test_an_unpaid_hold_ends_no_sooner_than_the_link_can_take_money`, `tests/test_stock.py::test_a_refused_payment_releases_the_bouquet`, `tests/test_stock.py::test_a_closed_link_gives_the_bouquet_to_the_next_buyer` |
+| Деньги превращают резерв в продажу, и продажа переживает срок ссылки | `tests/test_stock.py::test_money_turns_the_hold_into_a_sale_that_outlives_the_link` |
+| Деньги без товара — «оплачено, выдать нельзя»: продажа не пишется, владелец получает тревогу, бот деньги не возвращает | `tests/test_stock.py::test_money_after_the_goods_left_is_short_and_sells_nothing`, `tests/test_stock.py::test_money_without_goods_goes_to_the_owner_and_nothing_is_refunded` |
+| Владелец уменьшил остаток — товар достаётся тому, кто заплатил раньше | `tests/test_stock.py::test_when_the_owner_cuts_the_stock_the_goods_go_to_who_paid_first` |
+| Новое число в каталоге — новый отсчёт продаж; то же число снова верно после `/restock` | `tests/test_stock.py::test_a_new_owner_number_starts_a_new_count`, `tests/test_stock.py::test_restock_says_the_same_number_is_true_again` |
+| Резервы и продажи пишутся в журнал до действия и после перезапуска те же; записи `stock.*` пишет только резерв, а испорченная запись останавливает деньги | `tests/test_stock.py::test_holds_and_sales_survive_a_restart`, `tests/test_stock.py::test_only_the_stock_book_writes_its_records`, `tests/test_stock.py::test_a_broken_stock_record_stops_the_money` |
+| На сотнях заказов со сбоями сверх остатка не продано ничего, а сверка ловит лишнюю продажу | `tests/test_chaos.py::test_chaos_leaves_no_extra_money`, `tests/test_chaos.py::test_reconcile_catches_a_sale_beyond_the_count` |
+
 ## Один платёж при любых сбоях
 
 | Правило | Тест |

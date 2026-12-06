@@ -97,7 +97,7 @@ LOCAL_DIGITS = 10  # 9001234567
 CHANNEL = "telegram"
 
 GREET_COMMANDS = frozenset({"start", "help"})
-STAFF_COMMANDS = frozenset({"resume", "reply"})
+STAFF_COMMANDS = frozenset({"resume", "reply", "stock", "restock"})
 CONFIRM_DATA = "ok:"  # данные кнопки «Подтверждаю»: ok:<номер поручения>
 SIM_DATA = "sim:"  # данные кнопки оплаты на симуляторе: sim:<номер платежа>
 REVOKE_DATA = {CANCEL_SUBSCRIPTION: "revoke:subscription", UNLINK_CARD: "revoke:card"}
@@ -131,7 +131,9 @@ STAFF_SAYS = "Сотрудник магазина: "
 STAFF_HELP = (
     "Команды чата сотрудников:\n"
     "/reply <номер чата> <текст> — ответить покупателю от имени магазина;\n"
-    "/resume <номер чата> — вернуть разговор помощнику.\n"
+    "/resume <номер чата> — вернуть разговор помощнику;\n"
+    "/stock — сколько чего бот может продать сейчас: остаток каталога минус продажи и резервы;\n"
+    "/restock — числа каталога снова верны: завезли столько же, сколько записано.\n"
     "Номер чата — в уведомлении «Покупатель зовёт сотрудника»."
 )
 NO_STAFF = (
@@ -904,6 +906,14 @@ class TelegramBot:
                 self._drop_keyboard(chat)  # кнопка оплаты на симуляторе больше не нужна
             if chat is not None and message.kind == "paid":
                 chat.dialog.mark_paid()
+            if chat is not None and message.kind == "money_received":
+                # Деньги пришли — резерв становится продажей; товара уже нет — покупателю и владельцу.
+                shortfall = chat.dialog.money_received()
+                if shortfall is not None:
+                    self._send(chat_id, message.text)
+                    self._send(chat_id, shortfall.buyer)
+                    self._alarm(chat_id, shortfall.owner)
+                    continue
             if chat is not None and message.kind == "offer_new_link":
                 # ЮKassa закрыла ссылку: тот же заказ — новым поручением, кнопка «Подтверждаю» под ним.
                 renewed = chat.dialog.relink(offer_fact(message.text))
@@ -953,8 +963,22 @@ class TelegramBot:
             self._resume(rest, user)
         elif name == "reply":
             self._relay(rest)
+        elif name in ("stock", "restock"):
+            self._stock(user, again=name == "restock")
         elif name in GREET_COMMANDS:
             self._to_staff(STAFF_HELP)
+
+    def _stock(self, user: int, *, again: bool) -> None:
+        """Остатки глазами бота; `again` — «пересчитано»: продажи считаются заново от чисел каталога."""
+        now, stock = self.clock(), self.ledger.stock
+        tracked = [p for p in self.shop.catalog.values() if p.stock is not None]
+        if again:
+            stock.restock(tracked, now)
+            self._log(f"сотрудник tg:{user} пересчитал остатки: продажи считаются заново от чисел каталога")
+        lines = [f"«{p.title}» — {stock.left(p, now)} из {p.stock}" for p in tracked]
+        head = "Остатки пересчитаны. Можно продать" if again else "Можно продать сейчас"
+        tail = "Резерв держится, пока ссылка на оплату может принять деньги."
+        self._to_staff(f"{head}:\n" + "\n".join(lines or ["остатков в каталоге нет"]) + f"\n{tail}")
 
     def _target(self, rest: str, usage: str) -> tuple[Chat, str] | None:
         match = TARGET_RE.fullmatch(rest)

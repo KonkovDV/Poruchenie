@@ -495,10 +495,16 @@ class _Day:
             receipts = functools.partial(read_receipts, self.client)
             for watch, message in self.watchlist.run(self.clock.now(), payment, receipts):
                 self.said[message.kind] += 1
-                if message.kind == "paid" and (dialog := self.dialogs.get(watch.payment_id)) is not None:
+                dialog = self.dialogs.get(watch.payment_id)
+                if message.kind == "paid" and dialog is not None:
                     dialog.mark_paid()
                 whom = "покупателю " + watch.mandate_id if message.to == "buyer" else "владельцу"
                 self.say(f"{self.time()} Агент → {whom}: «{message.text}»")
+                if message.kind == "money_received" and dialog is not None:
+                    shortfall = dialog.money_received()  # деньги пришли: резерв товара — в продажу
+                    if shortfall is not None:
+                        self.say(f"{self.time()} Агент → покупателю {watch.mandate_id}: «{shortfall.buyer}»")
+                        self.say(f"{self.time()} Агент → владельцу: «{shortfall.owner}»")
             due = self.watchlist.due(self.clock.now())
             if due is not None and due <= self.clock.now():
                 self.clock.advance(1)  # срок не сдвинулся — шаг часов, чтобы день шёл дальше

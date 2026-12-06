@@ -10,16 +10,18 @@ UTF-16, пробелов нет, строки экранированы как в
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
+from json.encoder import encode_basestring  # то же, что json.dumps(s, ensure_ascii=False), без лишнего
 
 JsonValue = None | bool | int | str | Sequence["JsonValue"] | Mapping[str, "JsonValue"]
 
 
-SURROGATES = range(0xD800, 0xE000)
+_SURROGATE = re.compile("[\ud800-\udfff]")  # U+D800–U+DFFF: в UTF-8 их не записать
 
 
 def _whole(value: str) -> str:
-    if any(ord(char) in SURROGATES for char in value):
+    if _SURROGATE.search(value):
         raise ValueError("одиночный суррогат в строке: I-JSON (RFC 7493) такие строки запрещает")
     return value
 
@@ -30,7 +32,7 @@ def repair(text: str) -> str:
     Сообщение покупателя и ответ модели чинятся на входе в разговор: иначе подпись, журнал и
     запрос к модели упали бы на строке, которую нельзя записать в UTF-8.
     """
-    return "".join("\ufffd" if ord(char) in SURROGATES else char for char in text)
+    return _SURROGATE.sub("\ufffd", text)
 
 
 def _utf16_key(key: str) -> bytes:
@@ -38,7 +40,15 @@ def _utf16_key(key: str) -> bytes:
 
 
 def _text(value: str) -> str:
-    return json.dumps(_whole(value), ensure_ascii=False)
+    return encode_basestring(_whole(value))
+
+
+def _order(item: tuple[str, object]) -> str:
+    return item[0]
+
+
+def _order_utf16(item: tuple[str, object]) -> bytes:
+    return _utf16_key(item[0])
 
 
 def _encode(value: object, out: list[str]) -> None:
@@ -54,7 +64,9 @@ def _encode(value: object, out: list[str]) -> None:
         if not all(isinstance(k, str) for k in value):
             raise TypeError("ключи объекта JSON должны быть строками")
         out.append("{")
-        for i, (key, item) in enumerate(sorted(value.items(), key=lambda kv: _utf16_key(kv[0]))):
+        # Порядок кодовых единиц UTF-16 совпадает с порядком строк Python, пока ключи в ASCII.
+        order = _order if all(key.isascii() for key in value) else _order_utf16
+        for i, (key, item) in enumerate(sorted(value.items(), key=order)):
             if i:
                 out.append(",")
             out.append(_text(key))
