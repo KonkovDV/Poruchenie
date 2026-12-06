@@ -11,7 +11,9 @@
 «Подтверждаю» → «Оплачено», сколько оплачено без сотрудника и где застряли деньги — карточку не
 подтвердили или подтвердили, а оплаты нет. Список «кому написать сегодня» — до пяти таких заказов,
 самые крупные первыми. Ссылка истекла, а агент сам выдал новую (`renewals`), — это не тревога:
-такие ссылки сводка считает отдельной строкой и говорит, сколько из них оплачено по новой.
+такие ссылки сводка считает отдельной строкой и говорит, сколько из них оплачено по новой. Покупатель
+сказал «передумал» — его заказа нет в «кому написать сегодня», а сказал «подумаю» — заказ там с пометкой;
+ссылка, закрытая после таких слов (`lapses`), — тоже не тревога: агент сам её не возобновлял.
 
 Сводка только читает: `ReadOnly` пропускает к серверу три списка и останавливает любой другой
 инструмент до отправки. Поэтому `owner-report --live` можно ставить в расписание (cron).
@@ -136,6 +138,7 @@ class Stuck:
     total: Decimal
     what: str  # позиции поручения словами
     stage: Literal["card", "confirmed"]  # карточка без «Подтверждаю» или подтверждено, а «Оплачено» нет
+    declined: str | None = None  # покупатель сказал «подумаю» (later) или «передумал» (no) — `decline`
 
 
 @dataclass(frozen=True)
@@ -160,6 +163,7 @@ class _Talk:
     last: Mapping[str, Any] = field(default_factory=dict)  # последнее поручение разговора
     last_at: datetime | None = None
     last_confirmed: bool = False
+    declined: str | None = None  # последнее «подумаю» или «передумал» после последнего поручения
 
 
 def funnel(journal: Journal, *, since: datetime) -> Funnel:
@@ -180,8 +184,12 @@ def funnel(journal: Journal, *, since: datetime) -> Funnel:
             talk.turns = True
         elif entry.kind == "mandate.issued" and isinstance(doc := payload.get("doc"), Mapping):
             talk.carded, talk.last, talk.last_at, talk.last_confirmed = True, doc, at, False
+            talk.declined = None  # новое поручение — покупатель вернулся к заказу
+        elif entry.kind == "dialog.declined":
+            talk.declined = str(payload.get("kind"))
         elif entry.kind == "mandate.confirmed":
             talk.confirmed = talk.last_confirmed = True
+            talk.declined = None  # «Подтверждаю» после «подумаю» — покупатель вернулся сам
         elif entry.kind == "dialog.paid":
             talk.paid = True
         elif entry.kind == "handoff.requested":
@@ -195,6 +203,7 @@ def funnel(journal: Journal, *, since: datetime) -> Funnel:
             _total(talk.last),
             _items(talk.last),
             "confirmed" if talk.last_confirmed else "card",
+            talk.declined,
         )
         for ref, talk in dialogs.items()
         if talk.carded and not talk.paid and talk.last_at is not None
@@ -231,6 +240,16 @@ def renewals(journal: Journal, *, since: datetime) -> dict[str, bool]:
     return found
 
 
+def lapses(journal: Journal, *, since: datetime) -> dict[str, str]:
+    """Платежи, чья ссылка закрылась после «подумаю» или «передумал» (`payment.lapsed`): агент сам не
+    выдал новую — так решил покупатель. Это не тревога, а строка в сводке."""
+    return {
+        str(entry.payload.get("payment_id")): str(entry.payload.get("kind"))
+        for entry in journal.entries()
+        if entry.kind == "payment.lapsed" and datetime.fromisoformat(entry.at) >= since
+    }
+
+
 def _total(doc: Mapping[str, Any]) -> Decimal:
     try:
         value = Decimal(str(doc.get("total", "0")))
@@ -254,8 +273,16 @@ def funnel_lines(found: Funnel, *, zone: timezone) -> list[str]:
         f"{found.confirmed} → «Оплачено» {found.paid}; без сотрудника оплачено {found.unattended} "
         f"из {found.paid}."
     ]
-    cards = [s for s in found.stuck if s.stage == "card"]
-    unpaid = [s for s in found.stuck if s.stage == "confirmed"]
+    gone = [s for s in found.stuck if s.declined == "no"]
+    if gone:
+        lost = format_amount(sum((s.total for s in gone), start=ZERO))
+        lines.append(
+            f"Отказались в разговоре: {len(gone)} на {lost} ₽ — агент не уговаривал и не напоминал, "
+            "писать им не нужно."
+        )
+    stuck = [s for s in found.stuck if s.declined != "no"]
+    cards = [s for s in stuck if s.stage == "card"]
+    unpaid = [s for s in stuck if s.stage == "confirmed"]
     parts = [
         f"{label} — {len(group)} на {format_amount(sum((s.total for s in group), start=ZERO))} ₽"
         for label, group in (("карточка без «Подтверждаю»", cards), ("подтверждено, оплаты нет", unpaid))
@@ -265,13 +292,16 @@ def funnel_lines(found: Funnel, *, zone: timezone) -> list[str]:
         return lines
     lines.append("Где застряли деньги: " + "; ".join(parts) + ".")
     lines.append("Кому написать сегодня:")
-    for s in found.stuck[:STUCK_SHOWN]:
+    for s in stuck[:STUCK_SHOWN]:
         when = s.at.astimezone(zone)
         state = (
             "карточка не подтверждена — можно спросить, что остановило"
             if s.stage == "card"
             else "подтверждено, оплаты нет — ссылка не оплачена или платёж проверяется"
         )
+        if s.declined == "later":
+            where = "карточка не подтверждена" if s.stage == "card" else "ссылка не оплачена"
+            state = f"покупатель сказал, что подумает; агент не напоминает — {where}"
         lines.append(
             f"  — {s.buyer or 'покупатель'}, {when:%d.%m %H:%M}: {s.what}, {format_amount(s.total)} ₽ — "
             f"{state} (разговор {s.ref})"
@@ -382,13 +412,17 @@ def render(
     warnings: Sequence[str] = (),
     path: Sequence[str] = (),
     renewed: Mapping[str, bool] | None = None,
+    *,
+    lapsed: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Сводка словами владельца: итог, расход модели, путь заказов (`funnel_lines`), потом действия.
 
     `renewed` — по проверенному журналу бота (`renewals`): истёкшие ссылки, вместо которых агент выдал
     новые, идут одной строкой, а не в «Нужно внимание». Без журнала каждая истёкшая ссылка — действие.
+    `lapsed` (`lapses`) — ссылки, закрытые после «подумаю» или «передумал»: тоже строка, не действие.
     """
-    renewed = renewed or {}
+    renewed, lapsed = renewed or {}, lapsed or {}
+    quiet = [p for p in report.links_expired if str(p.get("id")) in lapsed]
     again = [p for p in report.links_expired if str(p.get("id")) in renewed]
     lines = [
         f"Оплачено заказов: {len(report.paid)} на {format_amount(report.paid_total)} ₽; "
@@ -420,11 +454,16 @@ def render(
         # Не в «Нужно внимание»: неоплаченная новая ссылка уже в пути заказов («кому написать сегодня»).
         said = f"Ссылки истекли, агент сам выдал новые: {len(again)}; оплачено по новым — {paid_again}."
         lines.append(said)
+    if quiet:
+        lines.append(
+            f"Ссылки закрылись без оплаты после «подумаю» или отказа покупателя: {len(quiet)} — агент не "
+            "напоминал и новых не выдавал."
+        )
     actions = [
         *warnings,
         *(_no_receipt(p) for p in report.without_receipt),
         *(_expiring(p, report.now) for p in report.links_expiring),
-        *(_expired(p) for p in report.links_expired if str(p.get("id")) not in renewed),
+        *(_expired(p) for p in report.links_expired if str(p.get("id")) not in renewed | lapsed.keys()),
         *(f"возврат {r.get('id')} на {format_amount(_sum([r]))} ₽ ещё в работе" for r in report.refunds_open),
         *(f"список {tool} прочитан не целиком — сверка неполная" for tool in report.incomplete),
         *(

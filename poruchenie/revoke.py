@@ -86,6 +86,9 @@ class Refusal:
     scope: Scope
     quote: str
     confirmed: bool  # False — вопрос «как отменить?»: агент показывает кнопку, а не отменяет молча
+    # Отказ без предмета: «стоп», «отмена», «не хочу платить». Посреди неоплаченного заказа это ещё и
+    # отказ от заказа — ответ о нём (`Dialog._refuse`), а списания останавливаются всё равно.
+    general: bool = False
 
 
 @dataclass(frozen=True)
@@ -104,13 +107,13 @@ def _normalize(text: str) -> str:
     return " ".join(text.lower().replace("ё", "е").split())
 
 
-def _found(normalized: str) -> tuple[bool, bool]:
-    """Отказ от карты и от подписки в одной форме текста."""
+def _found(normalized: str) -> tuple[bool, bool, bool]:
+    """Отказ от карты, от подписки и отказ платить вообще — в одной форме текста."""
     everything = any(re.search(p, normalized) for p in ALL_PATTERNS)
     goods = GREETING_CARD.sub("открытку", normalized)
     card = everything or any(re.search(p, goods) for p in CARD_PATTERNS)
     subscription = everything or any(re.search(p, normalized) for p in SUBSCRIPTION_PATTERNS)
-    return card, subscription
+    return card, subscription, everything
 
 
 def detect(text: str) -> Refusal | None:
@@ -123,15 +126,15 @@ def detect(text: str) -> Refusal | None:
     for normalized in variants:
         words = re.findall(r"\w+", normalized)
         if words and all(word in STOP_WORDS for word in words):  # «стоп», «стоп, хватит!»
-            return Refusal("both", text, confirmed=True)
+            return Refusal("both", text, confirmed=True, general=True)
     found = [_found(normalized) for normalized in variants]
-    card = any(card for card, _ in found)
-    subscription = any(subscription for _, subscription in found)
+    card = any(card for card, _, _ in found)
+    subscription = any(subscription for _, subscription, _ in found)
     if not card and not subscription:
         return None
     scope: Scope = "both" if card and subscription else "card" if card else "subscription"
     question = any(QUESTION.match(normalized) is not None for normalized in variants)
-    return Refusal(scope, text, confirmed=not question)
+    return Refusal(scope, text, confirmed=not question, general=any(every for _, _, every in found))
 
 
 def apply(state: Autopay, refusal: Refusal) -> Autopay:

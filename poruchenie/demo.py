@@ -49,7 +49,7 @@ from poruchenie.mcp import McpClient, Outcome
 from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport, WallClock
 from poruchenie.money import format_amount
 from poruchenie.nlu import clarify, parse
-from poruchenie.owner import alarms, build_report, funnel, funnel_lines, model_cost, render, renewals
+from poruchenie.owner import alarms, build_report, funnel, funnel_lines, lapses, model_cost, render, renewals
 from poruchenie.pricing import CartItem, PricedCart, price_cart
 from poruchenie.receipt import Customer, payment_arguments
 from poruchenie.reconcile import (
@@ -593,6 +593,13 @@ def run_owner_day(say: Say) -> int:
     report = build_report(day.client, since=since, now=day.clock.now())
     path = funnel_lines(funnel(day.journal, since=since), zone=day.zone)
     cost, warned = model_cost(day.journal, since=since), alarms(day.journal, since=since)
-    for line in render(report, cost, warned, path, renewals(day.journal, since=since)):
+    for line in render(
+        report,
+        cost,
+        warned,
+        path,
+        renewals(day.journal, since=since),
+        lapsed=lapses(day.journal, since=since),
+    ):
         say(line)
     return 0

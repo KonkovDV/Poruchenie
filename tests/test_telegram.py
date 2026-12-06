@@ -668,6 +668,18 @@ def test_receipt_unlike_the_mandate_is_never_paid_and_staff_hear_of_it() -> None
     assert payment not in [watch.payment_id for watch in stand.bot.watchlist.open]
 
 
+def test_after_a_no_the_bot_neither_reminds_nor_offers_the_closed_link_again() -> None:
+    """«Передумал» после ссылки: ни напоминания, ни новой карточки — только что ссылка закрыта без денег."""
+    stand = Stand()
+    stand.click(stand.order())
+    [answer] = stand.write("передумал")
+    assert answer["text"].startswith("Хорошо. Ссылка ничего не спишет")
+    stand.wait(65 * 60)  # срок напоминания прошёл, ЮKassa закрыла ссылку на 62-й минуте
+    texts = stand.texts()
+    assert REMINDER_TEXT not in texts and texts[-1] == EXPIRED_FACT
+    assert stand.dialog().mandate is None and not any(NO_NEW_LINK in text for text in stand.texts(STAFF))
+
+
 def test_closed_link_brings_the_same_order_back_and_the_new_link_is_paid() -> None:
     """Ссылку не оплатили: одно напоминание, а когда ЮKassa закрыла платёж — тот же заказ новым
     поручением, без сотрудника. Прежний платёж закрыт, поэтому новая ссылка второй оплаты не даёт."""

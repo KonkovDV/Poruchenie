@@ -919,6 +919,10 @@ class TelegramBot:
                 self._alarm(chat_id, message.text)
                 continue
             chat = self.chats.get(chat_id)
+            if chat is not None and message.kind == "reminder" and chat.dialog.declined is not None:
+                # «Я подумаю», «передумал»: об оплате агент не напоминает — к заказу покупатель вернётся сам.
+                self._log(f"чат {chat_id}: напоминание об оплате не отправлено — покупатель отложил заказ")
+                continue
             if chat is not None and message.kind in ("money_received", "paid", "mismatch", "offer_new_link"):
                 self._drop_keyboard(chat)  # кнопка оплаты на симуляторе больше не нужна
             if chat is not None and message.kind == "paid":

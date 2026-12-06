@@ -259,7 +259,7 @@ def run_owner_live(directory: Path, *, hours: float, journal: Path | None = None
         _say(f"Внимание: {PRODUCTION_HINT}.")
     zone = timezone(timedelta(hours=shop.utc_offset_hours))
     view = _journal_view(journal, since=since, zone=zone) if journal else _JournalView()
-    for line in render(report, view.model, view.warnings, view.path, view.renewed):
+    for line in render(report, view.model, view.warnings, view.path, view.renewed, lapsed=view.lapsed):
         _say(line)
     return 1 if report.incomplete else 0
 
@@ -272,12 +272,20 @@ class _JournalView:
     warnings: tuple[str, ...] = ()
     path: tuple[str, ...] = ()
     renewed: Mapping[str, bool] = field(default_factory=dict)  # снимает тревогу — только по проверенному
+    lapsed: Mapping[str, str] = field(default_factory=dict)  # тоже: ссылки, закрытые после отказа
 
 
 def _journal_view(path: Path, *, since: datetime, zone: timezone) -> _JournalView:
     """Журнал бота для сводки: только чтение и только после проверки цепочки и HMAC."""
     from poruchenie.journal import open_file  # noqa: PLC0415
-    from poruchenie.owner import alarms, funnel, funnel_lines, model_cost, renewals  # noqa: PLC0415
+    from poruchenie.owner import (  # noqa: PLC0415
+        alarms,
+        funnel,
+        funnel_lines,
+        lapses,
+        model_cost,
+        renewals,
+    )
 
     try:
         journal = open_file(path, os.environ, lock=False)
@@ -292,6 +300,7 @@ def _journal_view(path: Path, *, since: datetime, zone: timezone) -> _JournalVie
             warnings=tuple(alarms(journal, since=since)),
             path=tuple(funnel_lines(funnel(journal, since=since), zone=zone)),
             renewed=renewals(journal, since=since),
+            lapsed=lapses(journal, since=since),
         )
     finally:
         journal.close()
