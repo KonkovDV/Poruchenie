@@ -126,6 +126,7 @@ class FakeTelegram(urllib.request.HTTPSHandler):
         self.chats: dict[int, list[dict[str, Any]]] = {}  # что бот написал в каждый чат
         self.answered: list[str] = []
         self.polls = 0
+        self.webhook = ""  # адрес webhook бота: пока он задан, настоящий Telegram отклоняет getUpdates
         self._pending: list[dict[str, Any]] = []
         self._update = 1
         self._message = 1000
@@ -206,6 +207,7 @@ class FakeTelegram(urllib.request.HTTPSHandler):
     def _handlers(self) -> dict[str, Callable[[dict[str, Any]], Any]]:
         return {
             "getMe": lambda _: {"id": 4242, "is_bot": True, "first_name": "Цветы", "username": BOT_NAME},
+            "getWebhookInfo": lambda _: {"url": self.webhook, "pending_update_count": len(self._pending)},
             "getUpdates": self._get_updates,
             "sendMessage": self._send_message,
             "answerCallbackQuery": self._answer,
@@ -993,6 +995,21 @@ def test_command_stops_without_a_token_or_when_telegram_refuses_it() -> None:
     assert run_telegram_command(said.append, FLOWERS, environ={TOKEN_ENV: TOKEN}, network=fake) == 1
     assert said[-1].startswith("Telegram не принял бота: getMe: HTTP 401")
     assert not any(TOKEN in line for line in said)
+
+
+def test_a_bot_with_a_webhook_is_refused_before_the_first_buyer() -> None:
+    """Webhook у бота — getUpdates отклоняется: отказ до старта, а не молчание бота со сбоями опроса."""
+    said: list[str] = []
+    fake = FakeTelegram()
+    fake.webhook = "https://shop.example/hook/s3cr3t-path"
+    fake.write(BUYER, "здравствуйте")
+    assert run_telegram_command(said.append, FLOWERS, environ={TOKEN_ENV: TOKEN}, network=fake) == 1
+    assert said[-1].startswith(
+        "Telegram не принял бота: getWebhookInfo: у бота задан webhook на shop.example:"
+    )
+    assert "deleteWebhook" in said[-1] and not any("s3cr3t" in line for line in said)  # путь не выводится
+    assert fake.polls == 0 and BUYER not in fake.chats  # ни одного опроса, покупатель не брошен на полуслове
+    assert fake.calls("deleteWebhook") == []  # чужой webhook бот сам не снимает
 
 
 def test_telegram_command_needs_the_data_folder(

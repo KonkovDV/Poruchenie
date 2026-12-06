@@ -492,11 +492,28 @@ class TelegramBot:
     # --- цикл -----------------------------------------------------------------------------
 
     def start(self) -> str:
-        """Проверка токена (`getMe`) и имя бота: в группе команды пишут как /resume@имя_бота."""
+        """Проверка токена (`getMe`) и имя бота: в группе команды пишут как /resume@имя_бота.
+
+        Потом — нет ли у бота webhook (`getWebhookInfo`): пока он задан, Telegram отклоняет `getUpdates`,
+        и бот молчал бы, оставляя в выводе только сбои опроса. Отказ — до первого покупателя. Webhook
+        не снимается сам: его мог поставить другой сервис магазина. Адрес не выводится — только хост:
+        в пути webhook часто лежит секрет.
+        """
         me = self.api.call("getMe")
         username = me.get("username") if isinstance(me, dict) else None
         if not isinstance(username, str):
             raise TelegramError("getMe", "unknown", "в ответе нет имени бота")
+        hook = self.api.call("getWebhookInfo")
+        url = hook.get("url") if isinstance(hook, dict) else None
+        if isinstance(url, str) and url:
+            host = urllib.parse.urlsplit(url).hostname or "адрес не разобран"
+            raise TelegramError(
+                "getWebhookInfo",
+                "refused",
+                f"у бота задан webhook на {host}: пока он есть, Telegram отклоняет getUpdates. "
+                "Если webhook не нужен — снимите его методом deleteWebhook, "
+                "иначе возьмите для «Поручения» отдельного бота",
+            )
         self.username = username
         if self.staff is None:
             self._log(NO_STAFF)
