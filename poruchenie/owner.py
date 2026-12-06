@@ -6,8 +6,11 @@
 покупателю можно предложить новую; возврат ещё в работе. Если список прочитан не целиком,
 сводка так и говорит, а не делает вид, что всё сошлось.
 
-Расход модели сводка берёт из журнала разговоров (`dialog.turn`): сколько стоила модель
-за день и сколько это на один оплаченный заказ.
+Из журнала разговоров сводка берёт расход модели (`dialog.turn`) — сколько стоила модель за день
+и на один оплаченный заказ — и путь заказов (`funnel`): разговор → карточка поручения →
+«Подтверждаю» → «Оплачено», сколько оплачено без сотрудника и где застряли деньги — карточку не
+подтвердили или подтвердили, а оплаты нет. Список «кому написать сегодня» — до пяти таких заказов,
+самые крупные первыми.
 
 Сводка только читает: `ReadOnly` пропускает к серверу три списка и останавливает любой другой
 инструмент до отправки. Поэтому `owner-report --live` можно ставить в расписание (cron).
@@ -17,10 +20,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Literal
 
 from poruchenie.journal import Journal
 from poruchenie.mcp import Caller, Outcome, fetch_all
@@ -111,6 +114,141 @@ def model_cost(journal: Journal, *, since: datetime) -> ModelCost:
         answers += entry.payload.get("by") == "model"
         rub += Decimal(str(entry.payload.get("rub", "0")))
     return ModelCost(rub, answers, len(dialogs))
+
+
+STUCK_SHOWN = 5  # «кому написать сегодня» — не длиннее пяти строк
+
+
+@dataclass(frozen=True)
+class Stuck:
+    """Заказ, на котором остановились деньги: последнее поручение разговора и где оно стоит."""
+
+    ref: str  # разговор
+    buyer: str  # как в поручении: канал и номер в нём, например tg:100200300
+    at: datetime  # когда выпущено последнее поручение
+    total: Decimal
+    what: str  # позиции поручения словами
+    stage: Literal["card", "confirmed"]  # карточка без «Подтверждаю» или подтверждено, а «Оплачено» нет
+
+
+@dataclass(frozen=True)
+class Funnel:
+    """Путь заказов по журналу разговоров: от первой реплики до «Оплачено»."""
+
+    dialogs: int
+    carded: int  # разговоров, где код выпустил карточку поручения
+    confirmed: int  # где покупатель нажал «Подтверждаю»
+    paid: int  # где пришло «Оплачено» после чека
+    unattended: int  # оплачено без вызова сотрудника
+    stuck: tuple[Stuck, ...]  # последние поручения без «Оплачено», крупные первыми
+
+
+@dataclass
+class _Talk:
+    turns: bool = False
+    carded: bool = False
+    confirmed: bool = False
+    paid: bool = False
+    staff: bool = False
+    last: Mapping[str, Any] = field(default_factory=dict)  # последнее поручение разговора
+    last_at: datetime | None = None
+    last_confirmed: bool = False
+
+
+def funnel(journal: Journal, *, since: datetime) -> Funnel:
+    """Разговоры с `since` по журналу: сколько дошло до карточки, «Подтверждаю» и «Оплачено».
+
+    Где застряли деньги — по последнему поручению разговора без «Оплачено»: карточку не подтвердили
+    или подтвердили, а оплаты нет (ссылка не оплачена, исход платежа проверяется, касса не совпала).
+    Позвал покупатель сотрудника — оплата этого разговора не считается оплатой без сотрудника.
+    """
+    talks: dict[str, _Talk] = {}
+    for entry in journal.entries():
+        at = datetime.fromisoformat(entry.at)
+        if at < since:
+            continue
+        talk = talks.setdefault(entry.ref, _Talk())
+        payload = entry.payload
+        if entry.kind == "dialog.turn":
+            talk.turns = True
+        elif entry.kind == "mandate.issued" and isinstance(doc := payload.get("doc"), Mapping):
+            talk.carded, talk.last, talk.last_at, talk.last_confirmed = True, doc, at, False
+        elif entry.kind == "mandate.confirmed":
+            talk.confirmed = talk.last_confirmed = True
+        elif entry.kind == "dialog.paid":
+            talk.paid = True
+        elif entry.kind == "handoff.requested":
+            talk.staff = True
+    dialogs = {ref: talk for ref, talk in talks.items() if talk.turns}
+    stuck = [
+        Stuck(
+            ref,
+            str(talk.last.get("buyer", "")),
+            talk.last_at,
+            _total(talk.last),
+            _items(talk.last),
+            "confirmed" if talk.last_confirmed else "card",
+        )
+        for ref, talk in dialogs.items()
+        if talk.carded and not talk.paid and talk.last_at is not None
+    ]
+    stuck.sort(key=lambda s: (-s.total, s.at, s.ref))
+    return Funnel(
+        dialogs=len(dialogs),
+        carded=sum(talk.carded for talk in dialogs.values()),
+        confirmed=sum(talk.confirmed for talk in dialogs.values()),
+        paid=sum(talk.paid for talk in dialogs.values()),
+        unattended=sum(talk.paid and not talk.staff for talk in dialogs.values()),
+        stuck=tuple(stuck),
+    )
+
+
+def _total(doc: Mapping[str, Any]) -> Decimal:
+    try:
+        value = Decimal(str(doc.get("total", "0")))
+    except InvalidOperation:
+        return ZERO
+    return value if value.is_finite() else ZERO
+
+
+def _items(doc: Mapping[str, Any]) -> str:
+    items = doc.get("items")
+    lines = [item for item in items if isinstance(item, Mapping)] if isinstance(items, list) else []
+    return ", ".join(f"{item.get('title')} × {item.get('qty')}" for item in lines) or "состав не записан"
+
+
+def funnel_lines(found: Funnel, *, zone: timezone) -> list[str]:
+    """Путь заказов, где застряли деньги и кому написать сегодня — словами владельца."""
+    if not found.dialogs:
+        return []
+    lines = [
+        f"Путь заказов: разговоров {found.dialogs} → карточка {found.carded} → «Подтверждаю» "
+        f"{found.confirmed} → «Оплачено» {found.paid}; без сотрудника оплачено {found.unattended} "
+        f"из {found.paid}."
+    ]
+    cards = [s for s in found.stuck if s.stage == "card"]
+    unpaid = [s for s in found.stuck if s.stage == "confirmed"]
+    parts = [
+        f"{label} — {len(group)} на {format_amount(sum((s.total for s in group), start=ZERO))} ₽"
+        for label, group in (("карточка без «Подтверждаю»", cards), ("подтверждено, оплаты нет", unpaid))
+        if group
+    ]
+    if not parts:
+        return lines
+    lines.append("Где застряли деньги: " + "; ".join(parts) + ".")
+    lines.append("Кому написать сегодня:")
+    for s in found.stuck[:STUCK_SHOWN]:
+        when = s.at.astimezone(zone)
+        state = (
+            "карточка не подтверждена — можно спросить, что остановило"
+            if s.stage == "card"
+            else "подтверждено, оплаты нет — ссылка не оплачена или платёж проверяется"
+        )
+        lines.append(
+            f"  — {s.buyer or 'покупатель'}, {when:%d.%m %H:%M}: {s.what}, {format_amount(s.total)} ₽ — "
+            f"{state} (разговор {s.ref})"
+        )
+    return lines
 
 
 def _kopecks(rub: Decimal) -> str:
@@ -209,8 +347,13 @@ def _expired(p: Row) -> str:
     return f"ссылка истекла без оплаты: «{description}» — агент предложит новую после подтверждения"
 
 
-def render(report: OwnerReport, model: ModelCost | None = None, warnings: Sequence[str] = ()) -> list[str]:
-    """Сводка словами владельца: сначала итог и расход модели, потом то, где нужно действие."""
+def render(
+    report: OwnerReport,
+    model: ModelCost | None = None,
+    warnings: Sequence[str] = (),
+    path: Sequence[str] = (),
+) -> list[str]:
+    """Сводка словами владельца: итог, расход модели, путь заказов (`funnel_lines`), потом действия."""
     lines = [
         f"Оплачено заказов: {len(report.paid)} на {format_amount(report.paid_total)} ₽; "
         f"возвращено {format_amount(report.refunded_total)} ₽.",
@@ -231,6 +374,7 @@ def render(report: OwnerReport, model: ModelCost | None = None, warnings: Sequen
             f"Модель стоила {_kopecks(model.rub)} ₽ — {per_order} "
             f"(разговоров: {model.dialogs}, ответов модели: {model.answers})."
         )
+    lines += path
     actions = [
         *warnings,
         *(_no_receipt(p) for p in report.without_receipt),

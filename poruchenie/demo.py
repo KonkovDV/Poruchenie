@@ -49,7 +49,7 @@ from poruchenie.mcp import McpClient, Outcome
 from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport, WallClock
 from poruchenie.money import format_amount
 from poruchenie.nlu import clarify, parse
-from poruchenie.owner import alarms, build_report, model_cost, render
+from poruchenie.owner import alarms, build_report, funnel, funnel_lines, model_cost, render
 from poruchenie.pricing import CartItem, PricedCart, price_cart
 from poruchenie.receipt import Customer, payment_arguments
 from poruchenie.reconcile import (
@@ -393,6 +393,7 @@ class _Day:
         self.ledger = Ledger(journal=self.journal, clock=self.clock.now)
         self.watchlist = Watchlist()
         self.buyers: list[tuple[datetime, _Sale]] = []  # кто и когда заплатит по ссылке
+        self.dialogs: dict[str, Dialog] = {}  # разговор по платежу: «Оплачено» отмечается и в нём
         self.said: Counter[str] = Counter()
         self.zone = timezone(timedelta(hours=self.shop.utc_offset_hours))
 
@@ -444,6 +445,7 @@ class _Day:
         sale = _Sale(dialog.mandate.id, dialog.payment_id, dialog.cart)
         policy, offset = self.shop.policy, self.shop.utc_offset_hours
         self.watchlist.add(PaymentWatch(expected, self.clock.now(), policy, offset))
+        self.dialogs[sale.payment_id] = dialog
         if paid_after is not None:
             self.buyers.append((self.clock.now() + timedelta(minutes=paid_after), sale))
         title, total = sale.cart.lines[0].title, format_amount(sale.cart.total)
@@ -453,6 +455,28 @@ class _Day:
             f"модель — {rub(dialog.conversation.rub)} ₽."
         )
         return sale
+
+    def abandon(self, *, at: int, buyer: str) -> None:
+        """Покупатель собрал корзину до карточки поручения и не нажал «Подтверждаю»: денег нет."""
+        self.live_until(at)
+        dialog = Dialog(
+            self.shop,
+            buyer=buyer,
+            channel=CHANNEL,
+            journal=self.journal,
+            clock=self.clock.now,
+            caller=self.client,
+            ledger=self.ledger,
+        )
+        for text in ORDER_PHRASES:
+            dialog.hear(text)
+        if dialog.mandate is None or dialog.cart is None:
+            raise DemoError("разговор не дошёл до карточки поручения")
+        total = format_amount(dialog.cart.total)
+        self.say(
+            f"{self.time()} Разговор {dialog.ref}: покупатель {buyer} собрал заказ на {total} ₽ "
+            f"до карточки поручения и не нажал «{CONFIRM}»."
+        )
 
     def live_until(self, minute: int) -> None:
         """Агент сам ведёт все открытые платежи до этой минуты дня; покупатели платят в свой срок."""
@@ -471,6 +495,8 @@ class _Day:
             receipts = functools.partial(read_receipts, self.client)
             for watch, message in self.watchlist.run(self.clock.now(), payment, receipts):
                 self.said[message.kind] += 1
+                if message.kind == "paid" and (dialog := self.dialogs.get(watch.payment_id)) is not None:
+                    dialog.mark_paid()
                 whom = "покупателю " + watch.mandate_id if message.to == "buyer" else "владельцу"
                 self.say(f"{self.time()} Агент → {whom}: «{message.text}»")
             due = self.watchlist.due(self.clock.now())
@@ -545,6 +571,7 @@ def run_owner_day(say: Say) -> int:
     day.card(first)
     day.clock.advance(60)
     day.press(first, "Владелец нажал «Вернуть» ещё раз", Selection(delivery=True))
+    day.abandon(at=100, buyer="tg:100200301")
     day.order("tulip-15", at=130)
     day.order("spring-box", at=160, paid_after=1)
     day.live_until(180)
@@ -558,6 +585,7 @@ def run_owner_day(say: Say) -> int:
     say("Сводка владельцу через MCP: get_payments, get_receipts и get_refunds по всем страницам.")
     since = day.start - timedelta(minutes=1)
     report = build_report(day.client, since=since, now=day.clock.now())
-    for line in render(report, model_cost(day.journal, since=since), alarms(day.journal, since=since)):
+    path = funnel_lines(funnel(day.journal, since=since), zone=day.zone)
+    for line in render(report, model_cost(day.journal, since=since), alarms(day.journal, since=since), path):
         say(line)
     return 0

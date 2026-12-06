@@ -1,15 +1,23 @@
+import secrets
+import sqlite3
 from collections.abc import Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from poruchenie.__main__ import main
 from poruchenie.demo import run_owner_day
+from poruchenie.demo_dialog import ORDER_PHRASES
+from poruchenie.dialog import CONFIRM, Dialog
+from poruchenie.gateway import Ledger
+from poruchenie.journal import KEY_ENV, Journal, open_file
 from poruchenie.mcp import McpClient, Outcome
 from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport
-from poruchenie.owner import ModelCost, ReadOnly, build_report, render
+from poruchenie.owner import ModelCost, ReadOnly, build_report, funnel, funnel_lines, render
+from poruchenie.shop import load_shop
 
 
 def test_owner_day_finds_every_case() -> None:
@@ -18,12 +26,15 @@ def test_owner_day_finds_every_case() -> None:
     text = "\n".join(lines)
     assert "Оплачено заказов: 2 на 6980.00 ₽; возвращено 350.00 ₽." in text
     assert "Разговор D-" in text and "модель собрала корзину и поручение" in text
-    assert "на оплаченный заказ (разговоров: 1, ответов модели: 2)." in text
+    assert "на оплаченный заказ (разговоров: 2, ответов модели: 2)." in text
     assert "«Вернуть» доставку по первому заказу: Возврат 350.00 ₽ оформлен с чеком возврата." in text
     assert "«Вернуть» ещё раз — отказ: эти позиции уже возвращены: доставка" in text
     assert "чек не зарегистрирован" in text
     assert "ссылка не оплачена 50 мин" in text
     assert "ссылка истекла без оплаты" in text
+    assert "Путь заказов: разговоров 2 → карточка 2 → «Подтверждаю» 1 → «Оплачено» 1" in text
+    assert "Где застряли деньги: карточка без «Подтверждаю» — 1 на 3340.00 ₽." in text
+    assert "  — tg:100200301, 05.12 16:40: Букет из 7 розовых пионов × 1, 3340.00 ₽ — карточка не" in text
 
 
 def test_agent_watches_every_payment_and_owner_refunds_from_the_card() -> None:
@@ -184,3 +195,123 @@ def test_live_report_runs_on_a_server_that_answers_like_the_shop(
     assert "Сводка «" in out and "за 6 ч" in out
     assert set(calls) <= {"get_payments", "get_receipts", "get_refunds"}
     assert "test-token-not-real" not in out
+
+
+SHOP = load_shop(Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers")
+MSK = timezone(timedelta(hours=3))
+
+
+class _Shop:
+    """Разговоры покупателей на симуляторе кассы с общим журналом и шлюзом денег, как в боте."""
+
+    def __init__(self, journal: Journal | None = None) -> None:
+        self.clock = FakeClock()
+        self.client = McpClient(SimulatorTransport(McpSimulator(self.clock)), sleep=lambda _: None)
+        self.client.connect()
+        self.journal = journal or Journal(sqlite3.connect(":memory:"), secrets.token_bytes(32))
+        self.ledger = Ledger(journal=self.journal, clock=self.clock.now)
+        self.start = self.clock.now()
+
+    def dialog(self, buyer: str, *texts: str, confirm: bool = False) -> Dialog:
+        self.clock.advance(60)
+        dialog = Dialog(
+            SHOP,
+            buyer=buyer,
+            channel="telegram",
+            journal=self.journal,
+            clock=self.clock.now,
+            caller=self.client,
+            ledger=self.ledger,
+        )
+        for text in texts:
+            dialog.hear(text)
+        if confirm:
+            dialog.press(CONFIRM)
+        return dialog
+
+
+def test_path_of_orders_and_stuck_money_come_from_the_journal() -> None:
+    """Сколько разговоров дошло до карточки, «Подтверждаю» и «Оплачено», и где застряли деньги."""
+    shop = _Shop()
+    shop.dialog("tg:1", *ORDER_PHRASES, confirm=True).mark_paid()  # оплачено без сотрудника
+    abandoned = shop.dialog("tg:2", *ORDER_PHRASES)  # карточка без «Подтверждаю»
+    unpaid = shop.dialog("tg:3", *ORDER_PHRASES, confirm=True)  # ссылка не оплачена
+    helped = shop.dialog("tg:4", *ORDER_PHRASES, confirm=True)
+    helped.hear("позовите человека")
+    helped.mark_paid()  # оплачено, но с сотрудником
+    shop.dialog("tg:5", "здравствуйте")  # до карточки не дошёл
+    found = funnel(shop.journal, since=shop.start)
+    assert (found.dialogs, found.carded, found.confirmed, found.paid, found.unattended) == (5, 4, 3, 2, 1)
+    assert [(s.ref, s.buyer, s.stage) for s in found.stuck] == [
+        (abandoned.ref, "tg:2", "card"),
+        (unpaid.ref, "tg:3", "confirmed"),
+    ]
+    lines = funnel_lines(found, zone=MSK)
+    assert lines[:3] == [
+        "Путь заказов: разговоров 5 → карточка 4 → «Подтверждаю» 3 → «Оплачено» 2; без сотрудника "
+        "оплачено 1 из 2.",
+        "Где застряли деньги: карточка без «Подтверждаю» — 1 на 3340.00 ₽; подтверждено, оплаты нет — "
+        "1 на 3340.00 ₽.",
+        "Кому написать сегодня:",
+    ]
+    assert lines[3].startswith("  — tg:2, 05.12 ") and lines[3].endswith(f"(разговор {abandoned.ref})")
+    assert "Букет из 7 розовых пионов × 1, 3340.00 ₽ — карточка не подтверждена" in lines[3]
+    assert "подтверждено, оплаты нет — ссылка не оплачена или платёж проверяется" in lines[4]
+    assert funnel(shop.journal, since=shop.clock.now() + timedelta(minutes=1)).dialogs == 0
+    assert funnel_lines(funnel(shop.journal, since=shop.clock.now() + timedelta(minutes=1)), zone=MSK) == []
+
+
+def test_who_to_write_today_is_five_largest_first() -> None:
+    journal = Journal(sqlite3.connect(":memory:"), secrets.token_bytes(32))
+    start = datetime(2026, 12, 5, 9, 0, tzinfo=UTC)
+    for n, total in enumerate((1200, 9900, 500, 3340, 7000, 2500, 9900)):
+        ref, at = f"D-{n}", start + timedelta(minutes=n)
+        journal.append("dialog.turn", ref, {"by": "rules"}, now=at)
+        doc = {"buyer": f"tg:{n}", "total": f"{total}.00", "items": [{"title": "Букет", "qty": 1}]}
+        journal.append("mandate.issued", ref, {"mandate": f"M-{n}", "doc": doc}, now=at)
+    lines = funnel_lines(funnel(journal, since=start), zone=MSK)
+    shown = [line for line in lines if line.startswith("  — ")]
+    assert [line.split(",")[0].removeprefix("  — ") for line in shown] == [
+        "tg:1",
+        "tg:6",
+        "tg:4",
+        "tg:3",
+        "tg:5",
+    ]
+    assert "карточка без «Подтверждаю» — 7 на 34340.00 ₽" in lines[1]
+
+
+def test_live_report_reads_the_bot_journal_without_taking_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """`owner-report --live --journal`: журнал бота только читается — путь заказов и расход модели."""
+    simulator = McpSimulator(FakeClock())
+
+    def transport(url: str, token_env: str, **_: object) -> SimulatorTransport:
+        return SimulatorTransport(simulator)
+
+    monkeypatch.setenv("POR_MCP_TOKEN_FLOWERS", "test-token-not-real")
+    monkeypatch.setattr("poruchenie.mcp.HttpTransport", transport)
+    key = secrets.token_hex(32)
+    monkeypatch.setenv(KEY_ENV, key)
+    path = tmp_path / "journal.db"
+    journal = open_file(path, {KEY_ENV: key})
+    now = datetime.now(UTC)
+    doc = {"buyer": "tg:7", "total": "3340.00", "items": [{"title": "Букет из 7 розовых пионов", "qty": 1}]}
+    journal.append("dialog.turn", "D-1", {"by": "rules", "rub": "0"}, now=now)
+    journal.append("mandate.issued", "D-1", {"mandate": "M-1", "doc": doc}, now=now)
+    journal.commit()
+    journal.close()
+
+    assert main(["owner-report", "--live", "--since", "6", "--journal", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "Путь заказов: разговоров 1 → карточка 1 → «Подтверждаю» 0 → «Оплачено» 0" in out
+    assert "  — tg:7, " in out and "Модель стоила 0.00 ₽ — оплаченных заказов нет" in out
+
+    db = sqlite3.connect(path)  # правка в обход журнала: цепочка и HMAC больше не сходятся
+    db.execute("UPDATE journal SET payload = replace(payload, '3340.00', '1.00')")
+    db.commit()
+    db.close()
+    assert main(["owner-report", "--live", "--since", "6", "--journal", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "журнал journal.db не сходится" in out and "Путь заказов" not in out

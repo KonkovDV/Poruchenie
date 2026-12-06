@@ -28,7 +28,7 @@ import os
 import sys
 import time
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -39,6 +39,7 @@ from poruchenie.shop import PLATFORM, Shop, ShopConfigError, load_shop
 
 if TYPE_CHECKING:
     from poruchenie.mcp import McpClient
+    from poruchenie.owner import ModelCost
 
 DEMO_SHOP = Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers"
 # Демо-магазин и снимок tools/list лежат в data/ репозитория, а не в колесе пакета.
@@ -214,8 +215,12 @@ def run_probe_command(directory: Path, *, live: bool, write: Path | None) -> int
     return 0 if report.ok else 1
 
 
-def run_owner_live(directory: Path, *, hours: float) -> int:
-    """Сводка по тестовому магазину за `hours` часов: только чтения, ничего не создаёт и не меняет."""
+def run_owner_live(directory: Path, *, hours: float, journal: Path | None = None) -> int:
+    """Сводка по магазину за `hours` часов: только чтения, ничего не создаёт и не меняет.
+
+    С `journal` — ещё и журнал бота (`telegram --journal`): расход модели, тревоги и путь заказов.
+    Файл открывается только на чтение и без блокировки, бот может работать дальше.
+    """
     from poruchenie.kassa_api import kassa_client, kassa_label, kassa_secret_missing  # noqa: PLC0415 — сеть
     from poruchenie.mcp_schema import PRODUCTION_HINT  # noqa: PLC0415
     from poruchenie.owner import ReadOnly, build_report, render  # noqa: PLC0415
@@ -231,13 +236,37 @@ def run_owner_live(directory: Path, *, hours: float) -> int:
     tools = client.connect()
     pinned = "совпадает со снимком" if tools.matches else "отличается от снимка"
     now = datetime.now(UTC)
-    report = build_report(ReadOnly(client), since=now - timedelta(hours=hours), now=now)
+    since = now - timedelta(hours=hours)
+    report = build_report(ReadOnly(client), since=since, now=now)
     _say(f"Сводка «{shop.name}» за {hours:g} ч, касса {kassa_label(shop)}; tools/list {pinned}.")
     if tools.production_server:
         _say(f"Внимание: {PRODUCTION_HINT}.")
-    for line in render(report):
+    zone = timezone(timedelta(hours=shop.utc_offset_hours))
+    model, warnings, path = _journal_view(journal, since=since, zone=zone) if journal else (None, [], [])
+    for line in render(report, model, warnings, path):
         _say(line)
     return 1 if report.incomplete else 0
+
+
+def _journal_view(
+    path: Path, *, since: datetime, zone: timezone
+) -> tuple[ModelCost | None, list[str], list[str]]:
+    """Журнал бота для сводки: только чтение и только после проверки цепочки и HMAC."""
+    from poruchenie.journal import open_file  # noqa: PLC0415
+    from poruchenie.owner import alarms, funnel, funnel_lines, model_cost  # noqa: PLC0415
+
+    try:
+        journal = open_file(path, os.environ, lock=False)
+    except ValueError as exc:
+        return None, [f"журнал не прочитан, расхода модели и пути заказов нет: {exc}"], []
+    try:
+        if problems := journal.verify():
+            note = f"журнал {path.name} не сходится ({len(problems)}): по нему не считаю — `journal verify`"
+            return None, [note], []
+        lines = funnel_lines(funnel(journal, since=since), zone=zone)
+        return model_cost(journal, since=since), alarms(journal, since=since), lines
+    finally:
+        journal.close()
 
 
 class _StopError(Exception):
@@ -410,6 +439,21 @@ def verify_journal(path: Path, anchor: str | None) -> int:
     return 0
 
 
+def _owner_arguments(owner: argparse.ArgumentParser) -> None:
+    owner.add_argument(
+        "--live",
+        action="store_true",
+        help="живая касса ЮKassa: только чтение списков, токен в окружении",
+    )
+    owner.add_argument(
+        "--since", type=float, default=24.0, help="за сколько часов с --live (по умолчанию 24)"
+    )
+    owner.add_argument("--shop", type=Path, default=DEMO_SHOP, help="папка магазина для --live")
+    owner.add_argument(
+        "--journal", type=Path, help="с --live: журнал бота (только чтение) — расход модели и путь заказов"
+    )
+
+
 def _run(argv: Sequence[str] | None) -> int:
     parser = argparse.ArgumentParser(prog="poruchenie", description="ИИ-продавец для магазинов ЮKassa")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -428,16 +472,7 @@ def _run(argv: Sequence[str] | None) -> int:
     verify = journal_commands.add_parser("verify", help="проверить журнал; с --anchor — и обрезку хвоста")
     verify.add_argument("path", type=Path, help="файл журнала")
     verify.add_argument("--anchor", help="отпечаток «номер:хеш», снятый раньше")
-    owner = commands.add_parser("owner-report", help="сводка владельцу через MCP: оплаты, чеки, возвраты")
-    owner.add_argument(
-        "--live",
-        action="store_true",
-        help="живая касса ЮKassa: только чтение списков, токен в окружении",
-    )
-    owner.add_argument(
-        "--since", type=float, default=24.0, help="за сколько часов с --live (по умолчанию 24)"
-    )
-    owner.add_argument("--shop", type=Path, default=DEMO_SHOP, help="папка магазина для --live")
+    _owner_arguments(commands.add_parser("owner-report", help="сводка владельцу: оплаты, чеки, возвраты"))
     probe = commands.add_parser("probe", help="проба всех девяти инструментов MCP ЮKassa")
     probe.add_argument("--live", action="store_true", help="живой сервер MCP ЮKassa вместо симулятора")
     probe.add_argument("--write", type=Path, help="записать отчёт в markdown, например docs/MCP_FACTS.md")
@@ -488,7 +523,9 @@ def _run(argv: Sequence[str] | None) -> int:
         "dialog": lambda: _dialog(
             real_model=args.model, llm_file=args.llm, html=args.html, live=args.live, chat=args.chat
         ),
-        "owner-report": lambda: run_owner_live(args.shop, hours=args.since) if args.live else _owner_day(),
+        "owner-report": lambda: (
+            run_owner_live(args.shop, hours=args.since, journal=args.journal) if args.live else _owner_day()
+        ),
         "stand": lambda: _stand(args.host, args.port, args.llm, args.daily_rub),
         "handed-over": lambda: handed_over(
             args.shop, args.payment_id, Customer(email=args.email, phone=args.phone)
