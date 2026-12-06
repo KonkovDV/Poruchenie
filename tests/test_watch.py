@@ -25,6 +25,7 @@ from poruchenie.watch import (
     PAID_TEST_TEXT,
     PAID_TEXT,
     PAYMENT_POLLS,
+    PREPAID_NOTE,
     RECEIPT_POLLS,
     Message,
     PaymentWatch,
@@ -146,7 +147,7 @@ def test_paid_only_after_registered_receipt() -> None:
     assert PAID_AT <= received < PAID_AT + timedelta(seconds=4)
     assert paid >= RECEIPT_AT
     assert all("Оплачено" not in m.text for t, m in log if t < paid)
-    assert [m.text for _, m in log] == [MONEY_RECEIVED_TEXT, PAID_TEXT]
+    assert [m.text for _, m in log] == [MONEY_RECEIVED_TEXT, PAID_TEXT + PREPAID_NOTE]
     assert watch.stage == "paid"
     assert watch.done
 
@@ -166,14 +167,14 @@ def test_paid_message_carries_the_fields_for_the_tax_service_app() -> None:
     [paid] = watch.observe_receipts([_receipt("succeeded", **FISCAL)], NOON_MSK + timedelta(seconds=30))
     assert _plain(paid.text) == (
         f"{PAID_TEXT} Для проверки в приложении ФНС «Проверка чеков»: ФН 9286000100001341, ФД 290551002, "
-        "ФП 756525002, 05.12.2026 12:01, приход 7 620 ₽."
+        "ФП 756525002, 05.12.2026 12:01, приход 7 620 ₽." + _plain(PREPAID_NOTE)
     )
     plain = _watch()
     plain.observe_payment(_payment("succeeded"), NOON_MSK)
     [paid] = plain.observe_receipts(
         [_receipt("succeeded", fiscal_attribute="нет")], NOON_MSK + timedelta(seconds=30)
     )
-    assert paid.text == PAID_TEXT
+    assert paid.text == PAID_TEXT + PREPAID_NOTE
 
 
 def test_a_test_kassa_paid_message_calls_the_receipt_an_imitation() -> None:
@@ -181,7 +182,7 @@ def test_a_test_kassa_paid_message_calls_the_receipt_an_imitation() -> None:
     watch = _watch()
     watch.observe_payment(_payment("succeeded", test=True), NOON_MSK)
     [paid] = watch.observe_receipts([_receipt("succeeded", **FISCAL)], NOON_MSK + timedelta(seconds=30))
-    assert paid.text == PAID_TEST_TEXT
+    assert paid.text == PAID_TEST_TEXT + PREPAID_NOTE
     assert "ФН " not in paid.text
     assert "Проверка чеков" not in paid.text
     assert watch.stage == "paid"
@@ -193,8 +194,24 @@ def test_without_the_kassa_mode_the_paid_message_promises_no_letter() -> None:
     watch = _watch()
     watch.observe_payment(mcp, NOON_MSK)
     [paid] = watch.observe_receipts([_receipt("succeeded")], NOON_MSK + timedelta(seconds=30))
-    assert paid.text == PAID_REGISTERED_TEXT
+    assert paid.text == PAID_REGISTERED_TEXT + PREPAID_NOTE
     assert "почт" not in paid.text and "тестов" not in paid.text
+
+
+def test_the_second_receipt_is_explained_only_after_a_prepayment() -> None:
+    """Доставка и самовывоз — предоплата: «Оплачено» говорит, что при получении будет второй чек и денег
+    он не спишет. Товар у покупателя уже в момент оплаты — чек сразу «Полный расчёт», фразы нет."""
+    paid_now = payment_arguments(
+        MANDATE, CART, Customer(email="buyer@example.com"), SHOP, handover="at_payment"
+    )
+    watch = PaymentWatch(
+        Expected.of("pay-1", MANDATE, paid_now), NOON_MSK, SHOP.policy, SHOP.utc_offset_hours
+    )
+    watch.observe_payment(_payment("succeeded"), NOON_MSK)
+    items = [item | {"quantity": float(item["quantity"])} for item in paid_now["receipt"]["items"]]
+    [paid] = watch.observe_receipts([_receipt("succeeded", items=items)], NOON_MSK + timedelta(seconds=30))
+    assert paid.text == PAID_TEXT and "Предоплата" not in paid.text
+    assert "второй чек" in PREPAID_NOTE and "не списывает" in PREPAID_NOTE
 
 
 def test_one_reminder_then_new_link_once_the_kassa_closes_the_old_one() -> None:

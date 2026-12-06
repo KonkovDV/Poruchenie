@@ -82,6 +82,12 @@ PAID_TEST_TEXT = (
 # Режим кассы неизвестен: `get_payment` сервера MCP поля `test` не отдаёт. Письмо не обещается — в тестовом
 # магазине его нет; «зарегистрировала» — это и есть статус чека `succeeded` в ЮKassa.
 PAID_REGISTERED_TEXT = "Оплачено: ЮKassa зарегистрировала чек по заказу."
+# Доставка и самовывоз: первый чек — «Предоплата 100 %», второй магазин выбивает при передаче заказа
+# (`receipt.settlement_receipt`). Без этой фразы второй чек выглядел бы как второе списание.
+PREPAID_NOTE = (
+    " Этот чек — «Предоплата 100\u00a0%». При получении заказа по 54-ФЗ оформляется второй чек — «Полный "
+    "расчёт»; денег он не списывает."
+)
 REMINDER_TEXT = (
     "Напоминаю об оплате: ссылка по-прежнему действует. "
     "Если банк отклонил карту, по той же ссылке можно заплатить другой картой."
@@ -239,10 +245,11 @@ class PaymentWatch:
         """«Оплачено» по режиму кассы. ФН, ФД и ФП — сразу в сообщении: чек проверяется в приложении ФНС,
         не дожидаясь письма. У тестовой кассы чек — имитация: проверять в ФНС нечего, письма нет.
         """
+        note = PREPAID_NOTE if _prepaid(receipt) else ""
         if self._test is True:
-            return PAID_TEST_TEXT
+            return PAID_TEST_TEXT + note
         fields = check_fields(Fiscal.of(receipt), self._zone, display_rub(self._expected.amount))
-        return (PAID_TEXT if self._test is False else PAID_REGISTERED_TEXT) + fields
+        return (PAID_TEXT if self._test is False else PAID_REGISTERED_TEXT) + fields + note
 
     def observe_receipts(self, receipts: Sequence[View] | None, now: datetime) -> list[Message]:
         """Чеки из `get_receipts(payment_id)`; None — прочитать не удалось. Ждём чек прихода.
@@ -457,6 +464,16 @@ class PaymentWatch:
         self._done = True
         self._next_payment_read = self._next_receipt_read = None
         self._reminder_at = None
+
+
+def _prepaid(receipt: View) -> bool:
+    """Чек прихода — предоплата: товар получат после оплаты, второй чек «Полный расчёт» ещё впереди."""
+    items = receipt.get("items")
+    return (
+        isinstance(items, list)
+        and bool(items)
+        and all(isinstance(item, Mapping) and item.get("payment_mode") == "full_prepayment" for item in items)
+    )
 
 
 def _cancel_reason(payment: View) -> str | None:
