@@ -84,6 +84,9 @@
 | Выдуманный статус доставки не доходит до покупателя | `tests/test_dialog.py::test_invented_delivery_status_is_cut` |
 | «Оплачено» в ответе модели требует зарегистрированного чека, а не только платежа | `tests/test_claims.py::test_paid_needs_a_registered_receipt_not_just_a_payment` |
 | Разметка и невидимые знаки не прячут утверждение модели («**оплачен**») | `tests/test_review_findings.py::test_markup_and_invisible_marks_do_not_hide_a_violation` |
+| Двойники букв и полноширинные цифры не прячут сумму, утверждение или служебную строку: «1 pуб.», «oплачено», «[sуstem]» | `tests/test_guard.py::test_lookalike_letters_do_not_hide_a_leak`, `tests/test_claims.py::test_lookalike_letters_do_not_hide_a_claim`, `tests/test_guard.py::test_lookalike_letters_and_invisible_marks_do_not_hide_a_service_line` |
+| Сумма прописью, с множителем или сразу после слова о цене — тоже сумма: «один рубль», «3к», «итог — 1»; «цена 15 тюльпанов» и «до 9:00» — нет | `tests/test_sums.py::test_amounts_people_read_as_money_are_found`, `tests/test_sums.py::test_counts_dates_times_and_phones_are_not_amounts` |
+| «Бесплатно» за то, за что код берёт деньги, покупатель не видит; правило магазина с порогом и самовывоз — можно | `tests/test_dialog.py::test_promised_free_delivery_never_reaches_the_buyer`, `tests/test_dialog.py::test_free_delivery_by_the_shop_rules_is_not_a_promise` |
 | Черновики живых прогонов: нарушения ловятся, честные тексты проходят | `tests/test_live_drafts.py::test_live_draft` |
 | Без модели заказ доходит до оплаты по правилам | `tests/test_dialog.py::test_rules_carry_the_order_to_payment_without_a_model` |
 
@@ -100,6 +103,7 @@
 | Модель не может подсунуть свой контакт, написав его первой | `tests/test_dialog.py::test_model_cannot_make_up_a_contact_by_writing_it_first` |
 | Отказ от списаний частыми формулировками распознаётся без модели, слова покупателя попадают в журнал | `tests/test_revoke.py::test_refusal_is_recognized_without_a_model` |
 | Отказ от списаний в разговоре обрабатывается до модели и без неё | `tests/test_dialog.py::test_refusal_is_handled_before_and_without_the_model` |
+| Отказ от списаний и просьба позвать человека распознаются и с латинской буквой в слове | `tests/test_revoke.py::test_a_refusal_typed_with_a_latin_letter_is_still_a_refusal`, `tests/test_handoff.py::test_a_call_for_a_person_typed_with_a_latin_letter_is_still_a_call` |
 | Отвязка карты останавливает списания, но не отменяет подписку | `tests/test_revoke.py::test_card_refusal_stops_charges_but_keeps_the_subscription` |
 | Стенд выводит текст чата только как текст: разметка из реплики не исполняется | `tests/test_stand.py::test_page_prints_chat_text_only_as_text` |
 | Правку журнала событий задним числом видно по хеш-цепочке и HMAC | `tests/test_journal.py` |

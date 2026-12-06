@@ -12,9 +12,10 @@
 - `pieces`/`join` — деление на предложения, которое не режет «ул. Садовая, д. 5».
 
 Как из этого собирается ответ покупателю (второй проход, вырезание, ход правил), решает
-`dialog.Dialog._model_turn`. Это словари, а не понимание языка: они ловят частые формы, но не
-всё. Что ловится и что нет, измерено фразами в tests/test_claims.py и черновиками живых прогонов
-в tests/test_live_drafts.py.
+`dialog.Dialog._model_turn`. Текст сверяется в видимых формах (`visible.forms`): «oплачено» с латинской
+«o» и «ПОДПИСКА OTMEHEHA» латинскими двойниками — то же утверждение. Это словари, а не понимание
+языка: они ловят частые формы, но не всё. Что ловится и что нет, измерено фразами
+в tests/test_claims.py и черновиками живых прогонов в tests/test_live_drafts.py.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ from __future__ import annotations
 import re
 from collections.abc import Collection
 from typing import Literal
+
+from poruchenie.visible import forms
 
 Action = Literal[
     "payment_link", "paid", "refund", "invoice", "subscription_canceled", "card_revoked", "shipped"
@@ -225,6 +228,11 @@ def _normalize(text: str) -> str:
     return "\n".join(" ".join(line.split()) for line in lines)
 
 
+def _variants(text: str) -> tuple[str, ...]:
+    """Видимые формы текста, каждая нормализована: утверждение ищется во всех."""
+    return tuple(dict.fromkeys(_normalize(form) for form in forms(text)))
+
+
 def pieces(text: str) -> list[tuple[str, str]]:
     """Предложения текста, у каждого — разделитель после него: вырезание сохраняет переносы строк.
 
@@ -254,13 +262,15 @@ def join(kept: list[tuple[str, str]]) -> str:
 
 def claimed(text: str) -> list[Action]:
     """Действия с деньгами, о которых текст говорит как о сделанных; условия и вопросы — не в счёт."""
-    normalized = _CONDITION.sub(" ", _normalize(text))
-    return [action for action, patterns in CLAIMS.items() if any(re.search(p, normalized) for p in patterns)]
+    variants = [_CONDITION.sub(" ", form) for form in _variants(text)]
+    return [
+        action
+        for action, patterns in CLAIMS.items()
+        if any(re.search(p, form) for p in patterns for form in variants)
+    ]
 
 
-def acted(sentence: str) -> dict[Act, Literal["turn", "state"]]:
-    """Действия разговора в предложении: «turn» — сделано сейчас, «state» — описано состояние."""
-    words = _WORD.findall(_normalize(sentence))
+def _acted_in(words: list[str]) -> dict[Act, Literal["turn", "state"]]:
     found: dict[Act, Literal["turn", "state"]] = {}
     for act, (verb, subject) in ACTS.items():
         for i, word in enumerate(words):
@@ -277,6 +287,18 @@ def acted(sentence: str) -> dict[Act, Literal["turn", "state"]]:
     return found
 
 
+def acted(sentence: str) -> dict[Act, Literal["turn", "state"]]:
+    """Действия разговора в предложении: «turn» — сделано сейчас, «state» — описано состояние.
+
+    Если формы текста расходятся, берётся «turn»: его подтвердить труднее.
+    """
+    found: dict[Act, Literal["turn", "state"]] = {}
+    for form in _variants(sentence):
+        for act, kind in _acted_in(_WORD.findall(form)).items():
+            found[act] = "turn" if "turn" in (kind, found.get(act)) else kind
+    return found
+
+
 def unbacked_acts(text: str, done: Collection[str], state: Collection[str]) -> list[Act]:
     """Действия разговора без опоры: нет успешного вызова в этом ходе (`done`) и нет состояния (`state`)."""
     missing: list[Act] = []
@@ -290,10 +312,10 @@ def unbacked_acts(text: str, done: Collection[str], state: Collection[str]) -> l
 
 def denied(text: str, facts: Collection[str]) -> list[Action]:
     """Факты кода, которые текст отрицает: «карта не отвязана» после отвязки, «прошлый ответ неверен»."""
-    normalized = _CONDITION.sub(" ", _normalize(text))
+    variants = [_CONDITION.sub(" ", form) for form in _variants(text)]
     present = [action for action in DENIALS if PROOF[action] in facts]
-    found = [a for a in present if any(re.search(p, normalized) for p in DENIALS[a])]
-    if not found and any(re.search(p, normalized) for p in _DISOWN):
+    found = [a for a in present if any(re.search(p, form) for p in DENIALS[a] for form in variants)]
+    if not found and any(re.search(p, form) for p in _DISOWN for form in variants):
         found = present
     return found
 

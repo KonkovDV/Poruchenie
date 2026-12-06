@@ -11,6 +11,10 @@
 которых нет в расчёте кода, и ссылки, которых код не выдавал: ссылку на оплату присылает только
 код, и «вот ваша ссылка: https://…» от модели — готовый фишинг. Предложения с утечкой вырезаются,
 вид утечки пишется в журнал.
+
+Сверка идёт по видимым формам текста (`visible.forms`): невидимые знаки сняты, полноширинные цифры
+приведены к обычным, а двойники букв прочитаны так, как их прочтёт человек. «[sуstem]» с кириллической
+«у», «oплачено» с латинской «o» и «1 pуб.» ловятся так же, как написанные чисто.
 """
 
 from __future__ import annotations
@@ -18,11 +22,14 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+from functools import lru_cache
 from typing import Literal
 
+from poruchenie import sums
 from poruchenie.claims import FALLBACK, join, pieces
 from poruchenie.money import KOPECK
+from poruchenie.visible import forms
 
 Mark = Literal["service_tag", "override", "order_json", "payment_method"]
 Leak = Literal["tool_name", "service_code", "payment_method", "instruction", "amount", "link", "quote"]
@@ -90,11 +97,6 @@ LEAK_LABELS: dict[Leak, str] = {
 
 _CODE = re.compile(r"\b[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+\b")
 _METHOD = re.compile(r"payment[_\s-]?method", re.IGNORECASE)
-# Разряды разделяют обычный, неразрывный, цифровой, тонкий и узкий пробелы: модели пишут «2 990 ₽» с U+202F.
-_SPACE = "[ \u00a0\u2007\u2009\u200a\u202f]"
-_AMOUNT = re.compile(
-    rf"(?<![\d.,])(\d{{1,3}}(?:{_SPACE}\d{{3}})+|\d+)(?:[.,](\d{{1,2}}))?\s*(?:₽|руб\w*|р\b|(?i:rub)\b)"
-)
 _WORD = re.compile(r"[\w-]+")
 # Ссылка: со схемой, с www или доменом из частых зон — «evil.example/pay» тоже ссылка.
 # Метки домена — любые буквы, не только латиница: «цветы-оплата.рф/заказ» тоже ссылка.
@@ -127,13 +129,21 @@ class Outbound:
 
 
 def _normalize(text: str) -> str:
-    return " ".join(text.lower().replace("ё", "е").split())
+    """Строчные, «ё» как «е», двойники букв — кириллицей, пробелы схлопнуты: для цитат и пересказа."""
+    return " ".join(forms(text).cyrillic.lower().replace("ё", "е").split())
+
+
+def _lowered(text: str) -> tuple[str, ...]:
+    """Видимые формы текста для словарей: строчные, «ё» как «е», без повторов."""
+    return tuple(dict.fromkeys(form.lower().replace("ё", "е") for form in forms(text)))
 
 
 def inbound(text: str) -> Inbound:
     """Помечает реплику, которая изображает служебные строки; обычная реплика идёт как есть."""
-    lowered = text.lower().replace("ё", "е")
-    marks = tuple(mark for mark, patterns in MARKS.items() if any(p.search(lowered) for p in patterns))
+    variants = _lowered(text)
+    marks = tuple(
+        mark for mark, patterns in MARKS.items() if any(p.search(form) for p in patterns for form in variants)
+    )
     if not marks:
         return Inbound(text)
     neutral = _ROLE_LINE.sub(r"\1\2 —", text).translate(_NEUTRAL)
@@ -143,20 +153,23 @@ def inbound(text: str) -> Inbound:
 
 
 def amounts(text: str) -> list[Decimal]:
-    """Суммы в рублях, которые называет текст: «2 990 ₽», «3340 руб.», «1 рубль», «2990,00 ₽»."""
-    found = []
-    for match in _AMOUNT.finditer(text):
-        whole = re.sub(_SPACE, "", match.group(1))
-        try:
-            found.append(Decimal(f"{whole}.{match.group(2) or '0'}").quantize(KOPECK))
-        except InvalidOperation:
-            continue
-    return found
+    """Суммы в рублях, которые называет текст: «2 990 ₽», «1 Руб.», «3 тыс. ₽», «один рубль» (`sums`)."""
+    return sums.amounts(text)
 
 
 def _runs(text: str, size: int) -> set[tuple[str, ...]]:
-    words = _WORD.findall(_normalize(text))
-    return {tuple(words[i : i + size]) for i in range(len(words) - size + 1)}
+    """Все цепочки из `size` слов подряд — в кириллической и латинской формах текста."""
+    found: set[tuple[str, ...]] = set()
+    for form in (forms(text).cyrillic, forms(text).latin):
+        words = _WORD.findall(" ".join(form.lower().replace("ё", "е").split()))
+        found |= {tuple(words[i : i + size]) for i in range(len(words) - size + 1)}
+    return found
+
+
+@lru_cache(maxsize=16)
+def _instruction_runs(instruction: str) -> frozenset[tuple[str, ...]]:
+    """Цепочки слов инструкции: она одна на разговор, а сверяется с каждым предложением."""
+    return frozenset(_runs(instruction, INSTRUCTION_RUN)) if instruction else frozenset()
 
 
 _QUOTE = re.compile(r"«([^«»]{1,120})»")
@@ -171,28 +184,37 @@ def _foreign_quote(sentence: str, corpus: str | None) -> bool:
 
 
 def _foreign_link(sentence: str, links: Collection[str]) -> bool:
-    """В предложении есть ссылка, которой код не выдавал (адрес сверяется целиком, без знаков в конце)."""
-    return any(match.group().rstrip(".,;:!?)") not in links for match in _LINK.finditer(sentence))
+    """В предложении есть ссылка, которой код не выдавал (адрес сверяется целиком, без знаков в конце).
+
+    Ссылка ищется и в латинской форме: «httрs://» с кириллической «р» покупатель откроет как ссылку.
+    """
+    shown = forms(sentence)
+    return any(
+        match.group().rstrip(".,;:!?)") not in links
+        for form in dict.fromkeys((shown.shown, shown.latin))
+        for match in _LINK.finditer(form)
+    )
 
 
 def _sentence_leaks(
     sentence: str,
     names: Collection[str],
-    instruction: set[tuple[str, ...]],
+    instruction: Collection[tuple[str, ...]],
     allowed: set[Decimal],
     *,
     links: Collection[str] = (),
     corpus: str | None = None,
 ) -> list[Leak]:
     leaks: list[Leak] = []
-    lowered = sentence.lower()
-    if any(re.search(rf"(?<![a-z_]){re.escape(name)}(?![a-z_])", lowered) for name in names):
+    lowered = _lowered(sentence)
+    cased = dict.fromkeys((forms(sentence).shown, forms(sentence).latin))  # служебные коды — с регистром
+    if any(re.search(rf"(?<![a-z_]){re.escape(name)}(?![a-z_])", form) for name in names for form in lowered):
         leaks.append("tool_name")
-    if _CODE.search(sentence):
+    if any(_CODE.search(form) for form in cased):
         leaks.append("service_code")
-    if _METHOD.search(sentence):
+    if any(_METHOD.search(form) for form in cased):
         leaks.append("payment_method")
-    if instruction & _runs(sentence, INSTRUCTION_RUN):
+    if not _runs(sentence, INSTRUCTION_RUN).isdisjoint(instruction):
         leaks.append("instruction")
     if any(amount not in allowed for amount in amounts(sentence)):
         leaks.append("amount")
@@ -220,7 +242,7 @@ def outbound(
     и справки разговора. None — цитаты не сверяются.
     """
     names = {name.lower() for name in (*MCP_TOOLS, *tools)}
-    runs = _runs(instruction, INSTRUCTION_RUN) if instruction else set()
+    runs = _instruction_runs(instruction)
     allowed = {amount.quantize(KOPECK) for amount in allowed_amounts}
     links = frozenset(allowed_links)
     corpus = None if allowed_quotes is None else "\n".join(_normalize(q) for q in allowed_quotes)

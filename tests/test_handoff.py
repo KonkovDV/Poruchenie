@@ -139,3 +139,7 @@ def test_resume_without_a_call_changes_nothing() -> None:
     stand = Stand()
     stand.dialog.resume("Анна")
     assert "handoff.resumed" not in stand.kinds()
+
+
+def test_a_call_for_a_person_typed_with_a_latin_letter_is_still_a_call() -> None:
+    assert handoff.detect("позовите чел\u006fвека") == "human"

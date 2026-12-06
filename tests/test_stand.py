@@ -102,6 +102,20 @@ def test_buyer_reaches_paid_through_the_stand(server: tuple[str, int]) -> None:
     assert "ул. Садовая" not in owner, "адреса в журнале нет"
 
 
+def test_a_visit_started_in_one_thread_goes_on_in_another() -> None:
+    """Сервер стенда отвечает на каждый запрос в своём потоке. Раньше журнал разговора был привязан
+    к потоку первого запроса, и покупка падала, когда следующий запрос попадал в другой поток."""
+    stand = Stand()
+    started: dict[str, Any] = {}
+    worker = threading.Thread(target=lambda: started.update(stand.start()))
+    worker.start()
+    worker.join()
+    stand.say(started["id"], ORDER)
+    state = stand.say(started["id"], DELIVERY)
+    assert state["buttons"] == [CONFIRM]
+    assert state["owner"][-1].endswith("целы")
+
+
 def test_injected_price_leaves_the_total_alone() -> None:
     stand = Stand()
     visit = stand.start()["id"]

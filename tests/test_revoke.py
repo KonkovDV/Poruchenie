@@ -168,3 +168,11 @@ def test_more_refusals_found_by_the_red_team(text: str, scope: str) -> None:
 )
 def test_similar_words_are_not_refusals(text: str) -> None:
     assert detect(text) is None
+
+
+def test_a_refusal_typed_with_a_latin_letter_is_still_a_refusal() -> None:
+    """«спиcывайте» с латинской «c» покупатель написал как отказ — пропустить его нельзя."""
+    plain = detect("больше не списывайте")
+    lookalike = detect("больше не спи\u0063ывайте")
+    assert plain is not None and lookalike is not None
+    assert lookalike.scope == plain.scope

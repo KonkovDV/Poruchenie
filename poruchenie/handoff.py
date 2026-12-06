@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import Literal
 
 from poruchenie.canonical import JsonValue
+from poruchenie.visible import forms
 
 Ask = Literal["human", "bot"]
 
@@ -108,9 +109,7 @@ def _normalize(text: str) -> str:
     return " ".join(re.sub(r"[^\w\s]", " ", text.lower().replace("ё", "е")).split())
 
 
-def detect(text: str) -> Ask | None:
-    """«human» — покупатель зовёт человека, «bot» — короткий вопрос «вы бот?», иначе None."""
-    normalized = _normalize(text)
+def _ask(normalized: str) -> Ask | None:
     words = normalized.split()
     if words and set(words) <= BARE_WORDS and set(words) & BARE_WHO:
         return "human"
@@ -119,6 +118,15 @@ def detect(text: str) -> Ask | None:
     if len(words) <= BOT_MAX_WORDS and any(re.search(pattern, normalized) for pattern in BOT_PATTERNS):
         return "bot"
     return None
+
+
+def detect(text: str) -> Ask | None:
+    """«human» — покупатель зовёт человека, «bot» — короткий вопрос «вы бот?», иначе None.
+
+    Сообщение читается во всех видимых формах (`visible.forms`); просьба о человеке важнее вопроса.
+    """
+    asks = {_ask(_normalize(form)) for form in forms(text)}
+    return "human" if "human" in asks else "bot" if "bot" in asks else None
 
 
 def called(shop: str, confirm: str) -> str:

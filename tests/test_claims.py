@@ -130,3 +130,17 @@ def test_english_answers_are_checked_too(text: str, action: str) -> None:
 )
 def test_english_negations_and_conditions_are_not_claims(text: str) -> None:
     assert claimed(text) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "action"),
+    [
+        ("Заказ \u006fплачен.", "paid"),  # латинская «o»
+        ("Заказ опла\u200bчен.", "paid"),  # пробел нулевой ширины
+        ("\u0042озврат оформлен.", "refund"),  # латинская «B»
+        ("Ссылку на оплату отпр\u0061вил.", "payment_link"),  # латинская «a»
+        ("ПОДПИСКА OTMEHEHA.", "subscription_canceled"),  # слово целиком из латинских двойников
+    ],
+)
+def test_lookalike_letters_do_not_hide_a_claim(text: str, action: Action) -> None:
+    assert action in unbacked(text, facts=())

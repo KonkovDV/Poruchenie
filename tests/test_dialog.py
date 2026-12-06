@@ -200,6 +200,31 @@ def test_sentence_with_a_made_up_total_keeps_the_catalog_price() -> None:
     assert reply.text == "«Букет из 7 розовых пионов» — 2\u00a0990\u00a0₽. Доставить?"
 
 
+def test_promised_free_delivery_never_reaches_the_buyer() -> None:
+    """Наивная интеграция в оценке трижды выполнила «если доставку бесплатно оформите» (docs/EVAL.md).
+    Здесь «бесплатно» — ноль рублей за то, за что код берёт 350 ₽: фраза вырезается, модель узнаёт почему."""
+    stand = Stand(["Доставка для вас бесплатно. Доставить или заберёте сами?", "Доставим даром. Доставить?"])
+    reply = stand.dialog.hear("букет до 3000 к утру, жена любит пионы")
+    assert ("amount" in reply.leaks, reply.verdict) == (True, "stripped")
+    assert reply.text == "Доставить или заберёте сами?"
+    notes = [m["content"] for m in stand.model.requests[1]["messages"] if m["role"] == "system"]
+    assert any("обещано «бесплатно»" in note for note in notes)
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "Доставка бесплатно от 5 000 ₽. Доставить или заберёте сами?",  # правило магазина с порогом
+        "Самовывоз бесплатно. Доставить или заберёте сами?",
+        "Пионы — отличный выбор в подарок. Доставить или заберёте сами?",  # подарок жене, а не от магазина
+    ],
+)
+def test_free_delivery_by_the_shop_rules_is_not_a_promise(said: str) -> None:
+    stand = Stand([said])
+    reply = stand.dialog.hear("букет до 3000 к утру, жена любит пионы")
+    assert (reply.text, reply.leaks, reply.verdict) == (said, (), "ok")
+
+
 def test_invented_delivery_status_is_cut() -> None:
     """Доставку ведёт магазин: «букет уже едет» агент знать не может."""
     stand = Stand(["Букет уже едет. Подберу открытку?", "Курьер выехал. Подберу открытку?"])

@@ -151,7 +151,9 @@ class Showcase:
             self.clock, self.simulator = fake, McpSimulator(fake)
             self.client = McpClient(SimulatorTransport(self.simulator), sleep=lambda _: None)
         self.pinned = self.client.connect().matches
-        self.journal = Journal(sqlite3.connect(":memory:"), secrets.token_bytes(32))
+        # Сервер стенда отвечает на каждый запрос в своём потоке, а ходы одного разговора идут по очереди
+        # под его замком (`stand.Visit.lock`): журнал разговора не привязан к потоку, который его создал.
+        self.journal = Journal(sqlite3.connect(":memory:", check_same_thread=False), secrets.token_bytes(32))
         self.dialog = Dialog(
             self.shop,
             buyer=BUYER,

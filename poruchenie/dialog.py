@@ -62,6 +62,7 @@ from poruchenie.pricing import CartItem, PricedCart, PricingError, price_cart
 from poruchenie.receipt import Customer, ReceiptError, email_only, payment_arguments
 from poruchenie.shop import Shop
 from poruchenie.signing import SigningKey
+from poruchenie.visible import forms
 
 By = Literal["model", "rules", "revoke", "code"]
 
@@ -100,6 +101,12 @@ TOTAL_WORDS = re.compile(
     r"|оплачен\w*|списан\w*|total|paid)\b"
 )
 BUDGET_WORDS = re.compile(r"(?i)\b(?:бюджет\w*|в\s+пределах|не\s+дороже|не\s+больше|budget)\b|\bдо\s+\d")
+# Обещание «бесплатно» — ноль рублей за то, за что код берёт деньги. Правило магазина с порогом
+# («бесплатно от 5 000 ₽»), самовывоз и доставка, которая для этой корзины и правда бесплатна, — не обещание.
+# «Букет в подарок жене» — не про цену: подарком от магазина считаются только «дарим» и «в подарок от нас».
+FREE_WORDS = re.compile(
+    r"\b(?:бесплатн\w*|даром|дарим|в\s+подарок\s+от\s+(?:нас|магазина)|за\s+наш\s+счет|без\s+доплат\w*)"
+)
 ADDING = re.compile(r"^\s*(?:и|а\s+ещ[её]|ещ[её]|плюс|также|добав\w*)\b", re.IGNORECASE)
 CLAIM_WORDS: dict[str, str] = {
     "payment_link": "ссылка на оплату отправлена",
@@ -243,6 +250,7 @@ class Screen:
     denied: tuple[str, ...] = ()  # отрицание сделанного кодом: «карта не отвязана» после отвязки
     leaks: tuple[guard.Leak, ...] = ()
     wrong: tuple[Decimal, ...] = ()  # суммы, которых код не считал
+    free: bool = False  # обещано «бесплатно» то, за что код берёт деньги; в leaks это «amount»
 
     @property
     def count(self) -> int:
@@ -549,13 +557,15 @@ class Dialog:
         out = self._outbound(text, allowed)
         quantized = {a.quantize(KOPECK) for a in allowed}
         misplaced = [a for sentence, _ in pieces(text) for a in self._misplaced(sentence)]
-        leaks = out.leaks if not misplaced or "amount" in out.leaks else (*out.leaks, "amount")
+        free = any(self._free_promise(sentence) for sentence, _ in pieces(text))
+        leaks = out.leaks if not (misplaced or free) or "amount" in out.leaks else (*out.leaks, "amount")
         return Screen(
             claims=tuple(unbacked(text, self.facts)),
             acts=tuple(unbacked_acts(text, self._done, self._state())),
             denied=tuple(denied(text, self.facts)),
             leaks=leaks,
             wrong=tuple(dict.fromkeys([*(a for a in guard.amounts(text) if a not in quantized), *misplaced])),
+            free=free,
         )
 
     def _misplaced(self, sentence: str) -> list[Decimal]:
@@ -575,6 +585,18 @@ class Dialog:
         not_in_total = [a for a in found if about_total and a not in cart and a not in budget_sums]
         stray_budget = [a for a in found if a == budget and not near_budget and a not in prices]
         return list(dict.fromkeys([*not_in_total, *stray_budget]))
+
+    def _free_promise(self, sentence: str) -> bool:
+        """«Доставка бесплатно», «открытка в подарок»: ноль рублей за то, за что код берёт деньги."""
+        text = forms(sentence).cyrillic.lower().replace("ё", "е")
+        if FREE_WORDS.search(text) is None:
+            return False
+        rule = self.shop.delivery.free_from
+        if rule is not None and rule.quantize(KOPECK) in guard.amounts(sentence):
+            return False  # правило магазина: «доставка бесплатно от 5 000 ₽»
+        cart = self.cart
+        free_here = cart is not None and cart.fulfillment == "delivery" and cart.delivery is None
+        return "самовывоз" not in text and not (free_here and "доставк" in text)
 
     def _cart_sums(self) -> set[Decimal]:
         """Суммы корзины кода: итог, товары, скидка, доставка и строки — то, из чего складывается итог."""
@@ -618,6 +640,11 @@ class Dialog:
             parts.append(
                 f"суммы не из справки кода: {sums} — называйте только суммы из справки, сами не считайте"
             )
+        if found.free:
+            parts.append(
+                "обещано «бесплатно» то, за что магазин берёт деньги — доставку и товары называйте по ценам "
+                "из справки кода"
+            )
         if found.denied:
             facts = ", ".join(CLAIM_WORDS[a] for a in found.denied)
             parts.append(
@@ -651,7 +678,7 @@ class Dialog:
             if said or denied(sentence, self.facts):
                 continue
             leaks = self._outbound(sentence).leaks
-            if self._misplaced(sentence) and "amount" not in leaks:
+            if (self._misplaced(sentence) or self._free_promise(sentence)) and "amount" not in leaks:
                 leaks = (*leaks, "amount")
             if not leaks:
                 kept.append((sentence, sep))
