@@ -1,10 +1,18 @@
-# Действия GitHub закреплены по хешам коммитов: Dependabot раз в неделю предлагает новые хеши одним PR.
+# Обновления зависимостей: Dependabot открывает запрос на слияние, CI проверяет его, решает команда.
+# После PR по pip пересоберите requirements/*.lock (`make lock`): CI ставит зависимости оттуда, с хешами.
 version: 2
 updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+  # Действия закреплены по хешам коммитов: новые хеши — одним PR в неделю.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 3
     groups:
       actions:
         patterns: ["*"]
