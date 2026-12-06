@@ -4,4 +4,6 @@
 
 Зависимости распространяются под собственными лицензиями: `cryptography` — Apache-2.0 или BSD-3-Clause, `PyYAML` — MIT.
 
-Инструменты разработки и проверки в пакет не входят и ставятся отдельно, тоже под собственными лицензиями: `pytest`, `ruff`, `mypy` — MIT, `hypothesis` — MPL-2.0, `types-PyYAML` — Apache-2.0; робот-покупатель `scripts/pay_test.cjs` — `playwright`, Apache-2.0.
+Инструменты разработки и проверки в пакет не входят и ставятся отдельно, тоже под собственными лицензиями: `pytest`, `ruff`, `mypy` — MIT, `hypothesis` — MPL-2.0, `types-PyYAML` — Apache-2.0; робот-покупатель `scripts/pay_test.cjs` и проверка сайта `scripts/site_check.cjs` — `playwright`, Apache-2.0.
+
+Сайт без сервера ([docs/SITE.md](docs/SITE.md)) Pyodide не распространяет: страница стенда загружает его с jsDelivr прямо в браузер посетителя. Pyodide — MPL-2.0; Python и пакеты внутри него — под собственными лицензиями.

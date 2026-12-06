@@ -31,3 +31,6 @@ htmlcov/
 
 # Робот-покупатель: зависимости Node ставятся в scripts/ командой npm ci
 node_modules/
+
+# Сайт собирает scripts/build_site.py, в репозиторий он не попадает
+_site/

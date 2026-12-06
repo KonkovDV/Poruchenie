@@ -1,6 +1,11 @@
 "use strict";
 
 // Текст посетителя и модели выводится только через textContent: разметка из чата не исполняется.
+//
+// Транспорт стенда — сервер `python -m poruchenie stand` (HTTP) или Python в браузере (Pyodide) на
+// статическом сайте. Сайт собирает scripts/build_site.py: в заголовок страницы он кладёт адрес Pyodide,
+// список пакетов и архив с пакетом «Поручения». Оба транспорта приходят в одну функцию stand.answer:
+// те же методы Stand, те же ответы и те же ошибки.
 const $ = (id) => document.getElementById(id);
 const WHO = {
   buyer: "Покупатель",
@@ -10,8 +15,17 @@ const WHO = {
   revoke: "Агент · словарь отказа",
   watch: "Агент · наблюдение за оплатой",
 };
+// Куда распаковать архив: пакет poruchenie и папка data/ рядом с ним, как в репозитории.
+const APP = "/home/pyodide/app";
+// Доли файлов Pyodide в загрузке около 9 МБ — только для полосы загрузки; остальные файлы — по 1.
+const SHARES = [
+  ["pyodide.asm.wasm", 40],
+  ["python_stdlib.zip", 29],
+  ["cryptography", 25],
+];
 let visit = null;
 let busy = false;
+let call = null;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -27,15 +41,141 @@ function button(label, className, onClick) {
   return node;
 }
 
-async function api(path, body) {
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body || {}),
+function meta(name) {
+  const node = document.querySelector(`meta[name="${name}"]`);
+  return node ? node.content : "";
+}
+
+// Сервер стенда: действие — POST с телом JSON на /api/…, ответ — JSON.
+function viaHttp() {
+  return async (path, body) => {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || String(response.status));
+    return data;
+  };
+}
+
+// Статический сайт: тот же путь и то же тело уходят в stand.browser_call внутри Pyodide.
+function viaPyodide(indexURL) {
+  const packages = meta("poruchenie-packages").split(" ").filter(Boolean);
+  const ready = boot(indexURL, packages, meta("poruchenie-bundle"));
+  return async (path, body) => {
+    const answer = await ready;
+    let reply;
+    try {
+      reply = JSON.parse(answer(path, JSON.stringify(body)));
+    } catch (error) {
+      console.error(error);
+      throw new Error("Python в браузере упал на этом действии, подробности — в консоли");
+    }
+    if (reply.status !== 200) throw new Error(reply.data.error || String(reply.status));
+    return reply.data;
+  };
+}
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = src;
+    script.crossOrigin = "anonymous";
+    script.addEventListener("load", resolve);
+    script.addEventListener("error", () => reject(new Error(`не загрузился ${src}`)));
+    document.head.append(script);
   });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || String(response.status));
-  return data;
+}
+
+// Дать браузеру нарисовать полосу до шага на Python, который держит страницу.
+function nextFrame() {
+  return new Promise((resolve) => {
+    requestAnimationFrame(() => setTimeout(resolve, 0));
+    setTimeout(resolve, 100);
+  });
+}
+
+// Каждый скачанный файл Pyodide двигает полосу на свою долю.
+function watchFiles(prefix, onShare) {
+  if (typeof PerformanceObserver === "undefined") return () => {};
+  const seen = new Set();
+  const observer = new PerformanceObserver((list) => {
+    list.getEntries().forEach((entry) => {
+      if (!entry.name.startsWith(prefix) || seen.has(entry.name)) return;
+      seen.add(entry.name);
+      const file = entry.name.slice(prefix.length);
+      const share = SHARES.find(([name]) => file.startsWith(name));
+      onShare(share ? share[1] : 1);
+    });
+  });
+  try {
+    observer.observe({ type: "resource", buffered: true });
+  } catch {
+    return () => {};
+  }
+  return () => observer.disconnect();
+}
+
+async function boot(indexURL, packages, bundle) {
+  const panel = $("boot");
+  const started = Date.now();
+  let message = "";
+  const show = () => {
+    const seconds = Math.round((Date.now() - started) / 1000);
+    $("boot-text").textContent = seconds > 0 ? `${message} ${seconds}\u00a0с` : message;
+  };
+  const step = (value, text) => {
+    $("boot-bar").value = value;
+    message = text;
+    show();
+  };
+  panel.hidden = false;
+  $("offline").hidden = false;
+  $("status").textContent = "Стенд запускается в браузере.";
+  const timer = setInterval(show, 1000);
+  try {
+    if (typeof WebAssembly !== "object") throw new Error("браузер не поддерживает WebAssembly");
+    const archive = fetch(bundle).then((response) => {
+      if (!response.ok) throw new Error(`архив стенда не загрузился: ${response.status}`);
+      return response.arrayBuffer();
+    });
+    step(2, "Загружаем Python для браузера…");
+    await loadScript(`${indexURL}pyodide.js`);
+    step(5, "Загружаем Python и пакеты: около 9 МБ, один раз — дальше из кэша браузера…");
+    let loaded = 0;
+    const stop = watchFiles(indexURL, (share) => {
+      loaded = Math.min(loaded + share, 100);
+      $("boot-bar").value = 5 + loaded * 0.8;
+    });
+    const pyodide = await loadPyodide({ indexURL, packages });
+    stop();
+    step(85, "Распаковываем код «Поручения» и данные магазина…");
+    pyodide.unpackArchive(await archive, "zip", { extractDir: APP });
+    step(92, "Открываем разговор…");
+    await nextFrame();
+    const answer = pyodide.runPython(
+      `import sys\nsys.path.insert(0, "${APP}")\nfrom poruchenie.stand import browser_call\nbrowser_call()`,
+    );
+    panel.hidden = true;
+    return answer;
+  } catch (error) {
+    panel.classList.add("failed");
+    message =
+      `Python в браузере не запустился: ${error.message}. Обновите страницу. Если не поможет, стенд ` +
+      "запускается у себя: python -m poruchenie stand.";
+    $("boot-text").textContent = message;
+    throw error;
+  } finally {
+    clearInterval(timer);
+  }
+}
+
+function problem(text) {
+  const node = $("problem");
+  node.textContent = text;
+  node.hidden = !text;
 }
 
 function renderChat(steps) {
@@ -96,9 +236,10 @@ async function act(path, body) {
   busy = true;
   document.body.classList.add("busy");
   try {
-    render(await api(path, { id: visit, ...body }));
+    render(await call(path, { id: visit, ...body }));
+    problem("");
   } catch (error) {
-    $("status").textContent = `Не вышло: ${error.message}`;
+    problem(`Не вышло: ${error.message}`);
   } finally {
     busy = false;
     document.body.classList.remove("busy");
@@ -107,19 +248,27 @@ async function act(path, body) {
 
 async function start() {
   try {
-    const data = await api("/api/session");
+    const data = await call("/api/session", {});
     visit = data.id;
     render(data);
+    problem("");
   } catch (error) {
     $("status").textContent = `Стенд не ответил: ${error.message}`;
+    if (!$("boot").classList.contains("failed")) problem(`Стенд не ответил: ${error.message}`);
   }
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  const pyodide = meta("poruchenie-pyodide");
+  call = pyodide ? viaPyodide(pyodide) : viaHttp();
   $("say").addEventListener("submit", (event) => {
     event.preventDefault();
     const text = $("text").value.trim();
     if (!text) return;
+    if (!visit) {
+      problem("Стенд ещё запускается: отправьте реплику, когда появится приветствие.");
+      return;
+    }
     $("text").value = "";
     act("/api/say", { text });
   });

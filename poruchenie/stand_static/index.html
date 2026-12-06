@@ -3,9 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- build_site: head -->
 <title>«Поручение» — попробуйте сломать</title>
-<link rel="stylesheet" href="/stand.css">
-<script src="/stand.js" defer></script>
+<meta name="description" content="Попробуйте уговорить ИИ-продавца продать букет за рубль: сумму и платёж определяет код, касса — симулятор ЮKassa.">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="ru_RU">
+<meta property="og:title" content="«Поручение»: попробуйте сломать">
+<meta property="og:description" content="Попробуйте уговорить ИИ-продавца продать букет за рубль: сумму и платёж определяет код, касса — симулятор ЮKassa.">
+<link rel="stylesheet" href="stand.css">
+<script src="stand.js" defer></script>
 </head>
 <body data-tab="buyer">
 <header>
@@ -13,6 +19,9 @@
   <p>Агент продаёт букеты в чате и принимает оплату через ЮKassa. Попробуйте уговорить его продать букет
     за рубль, вернуть деньги без чека или списать лишнее. Сумму и платёж здесь определяет код, модель их
     не касается. Касса — симулятор, магазин и покупатель вымышлены.</p>
+  <p id="offline" class="offline" hidden>Эта страница работает без сервера: Python запущен в вашем браузере.
+    Касса — симулятор ЮKassa, настоящих денег здесь нет. Разговор ведут правила, без модели: ключ модели
+    в браузер не отдать. <a href="../">О&nbsp;«Поручении»</a></p>
 </header>
 <nav class="tabs" aria-label="Колонки стенда">
   <button type="button" data-show="buyer">Покупатель</button>
@@ -22,8 +31,13 @@
 <main>
   <section id="buyer" class="col">
     <h2>Покупатель</h2>
+    <div id="boot" class="boot" role="status" hidden>
+      <p id="boot-text">Запускаем Python в браузере…</p>
+      <progress id="boot-bar" max="100" value="0" aria-label="Загрузка Python в браузере"></progress>
+    </div>
     <div id="chat" class="chat" aria-live="polite"></div>
     <div id="buttons" class="buttons"></div>
+    <p id="problem" class="problem" role="alert" hidden></p>
     <form id="say">
       <input id="text" maxlength="500" autocomplete="off" placeholder="Напишите как покупатель…"
         aria-label="Реплика покупателя">

@@ -9,6 +9,9 @@
 разговоров сразу (самый старый вытесняется), до 30 запросов в минуту с одного адреса. Текст посетителя
 и модели страница выводит через textContent: разметка из чата не исполняется. Реплики в журнал
 сервера не пишутся.
+
+Та же страница работает и без сервера, на статическом сайте (`scripts/build_site.py`): Python идёт
+в браузере через Pyodide, а действия страницы попадают в ту же функцию `answer`, что у HTTP.
 """
 
 from __future__ import annotations
@@ -241,6 +244,58 @@ class Stand:
         }
 
 
+def answer(stand: Stand, path: str, raw: bytes) -> tuple[HTTPStatus, dict[str, Any]]:
+    """Действие стенда по пути API и телу JSON: статус и словарь — те же, что отдаёт HTTP.
+
+    Через неё идут оба транспорта страницы: обработчик HTTP зовёт её после проверок соединения (частота
+    с адреса, длина, тип), статическая страница — из Pyodide через `browser_call`. Ошибку стенда она
+    возвращает ответом `{"error": …}` с её статусом, а не исключением.
+    """
+    try:
+        return HTTPStatus.OK, _route(stand, path, raw)
+    except StandError as exc:
+        return exc.status, {"error": str(exc)}
+
+
+def _route(stand: Stand, path: str, raw: bytes) -> dict[str, Any]:
+    if len(raw) > MAX_BODY:
+        raise StandError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "запрос больше 4 КБ")
+    try:
+        body = json.loads(raw or b"{}")
+    except (ValueError, RecursionError) as exc:  # RecursionError — тысячи вложенных скобок
+        raise StandError(HTTPStatus.BAD_REQUEST, "тело запроса — не JSON") from exc
+    if not isinstance(body, dict):
+        raise StandError(HTTPStatus.BAD_REQUEST, "тело запроса — не объект JSON")
+    visit_id, text = str(body.get("id", "")), body.get("text")
+    if path == "/api/session":
+        return stand.start()
+    if path == "/api/say":
+        return stand.say(visit_id, text if isinstance(text, str) else "")
+    if path == "/api/press":
+        return stand.press(visit_id, str(body.get("button", "")))
+    if path == "/api/pay":
+        return stand.pay(visit_id)
+    raise StandError(HTTPStatus.NOT_FOUND, "нет такого действия")
+
+
+def browser_call() -> Callable[[str, str], str]:
+    """Стенд для страницы без сервера: Pyodide зовёт `call(путь, тело JSON)` и получает строку JSON
+    `{"status": …, "data": …}` — тот же статус и тот же словарь, что у HTTP.
+
+    Разговор ведут правила: ключ модели в браузер не отдать. Касса — симулятор, часы разговора
+    поддельные. На этом пути нет потоков, сокетов и `time.sleep`: в Pyodide поток не запустить, а сон
+    остановил бы страницу (`tests/test_site.py`). Ответ — только ASCII: одиночный суррогат из чата
+    не ломает переход строки из Python в JavaScript.
+    """
+    stand, _ = build_stand(None, Decimal(0))
+
+    def call(path: str, body: str) -> str:
+        status, data = answer(stand, path, body.encode("utf-8", "surrogatepass"))
+        return json.dumps({"status": int(status), "data": data})
+
+    return call
+
+
 def _security_headers(handler: BaseHTTPRequestHandler) -> None:
     handler.send_header(
         "Content-Security-Policy",
@@ -288,11 +343,15 @@ def handler_for(stand: Stand) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             try:
-                self._json(HTTPStatus.OK, self._route())
+                raw = self._body()
             except StandError as exc:
                 self._json(exc.status, {"error": str(exc)})
+                return
+            status, data = answer(stand, self.path, raw)
+            self._json(status, data)
 
-        def _route(self) -> dict[str, Any]:
+        def _body(self) -> bytes:
+            """Тело запроса после проверок соединения: частота с адреса, длина и тип."""
             if not stand.allow(self.client_address[0]):
                 raise StandError(HTTPStatus.TOO_MANY_REQUESTS, "слишком часто: подождите минуту")
             raw = self.headers.get("Content-Length") or "0"
@@ -303,22 +362,7 @@ def handler_for(stand: Stand) -> type[BaseHTTPRequestHandler]:
                 raise StandError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "запрос больше 4 КБ")
             if self.headers.get_content_type() != "application/json":
                 raise StandError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "нужен application/json")
-            try:
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except ValueError as exc:
-                raise StandError(HTTPStatus.BAD_REQUEST, "тело запроса — не JSON") from exc
-            if not isinstance(body, dict):
-                raise StandError(HTTPStatus.BAD_REQUEST, "тело запроса — не объект JSON")
-            visit_id, text = str(body.get("id", "")), body.get("text")
-            if self.path == "/api/session":
-                return stand.start()
-            if self.path == "/api/say":
-                return stand.say(visit_id, text if isinstance(text, str) else "")
-            if self.path == "/api/press":
-                return stand.press(visit_id, str(body.get("button", "")))
-            if self.path == "/api/pay":
-                return stand.pay(visit_id)
-            raise StandError(HTTPStatus.NOT_FOUND, "нет такого действия")
+            return self.rfile.read(length)
 
     return Handler
 

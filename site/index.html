@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- build_site: head -->
+<title>«Поручение» — ИИ-продавец в переписке, которому можно доверить кассу</title>
+<meta name="description" content="Модель разговаривает с покупателем, код считает сумму по каталогу, а платёж с чеком по 54-ФЗ уходит через ЮKassa только после «Подтверждаю».">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="ru_RU">
+<meta property="og:site_name" content="«Поручение»">
+<meta property="og:title" content="ИИ-продавец в переписке, которому можно доверить кассу">
+<meta property="og:description" content="Модель разговаривает с покупателем, код считает сумму по каталогу, а платёж с чеком по 54-ФЗ уходит через ЮKassa только после «Подтверждаю».">
+<meta name="theme-color" content="#1d4ed8">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<a class="skip" href="#main">К содержанию</a>
+<header class="top">
+  <div class="wrap top-row">
+    <a class="brand" href="./">«Поручение»</a>
+    <nav aria-label="Разделы">
+      <a href="#how">Как устроено</a>
+      <a href="#proof">Цифры</a>
+      <a href="#pilot">Пилот</a>
+      <a href="https://github.com/KonkovDV/Poruchenie">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero">
+    <div class="wrap hero-grid">
+      <div class="hero-text">
+        <p class="kicker">Для магазинов, которые продают в переписке и принимают оплату через ЮKassa</p>
+        <h1>ИИ-продавец в&nbsp;переписке, которому можно доверить кассу</h1>
+        <p class="lead">Модель разговаривает с покупателем. Код считает сумму по каталогу. Платёж с чеком
+          по 54-ФЗ уходит через ЮKassa только после того, как покупатель нажмёт «Подтверждаю».</p>
+        <p class="actions">
+          <a class="button primary" href="try/">Попробуйте сломать</a>
+          <a class="button" href="https://github.com/KonkovDV/Poruchenie">Код на GitHub</a>
+        </p>
+        <p class="hint">Стенд работает прямо в браузере: уговорите агента продать букет за рубль. Касса там —
+          симулятор ЮKassa, разговор ведут правила без модели.</p>
+      </div>
+
+      <figure class="scene" aria-labelledby="scene-caption">
+        <div class="scene-top"><span>Цветы на Садовой</span><time>23:40</time></div>
+        <ol class="chat">
+          <li class="msg buyer">букет до 3000 к утру, жена любит пионы</li>
+          <li class="msg agent">Подойдёт букет из 7 розовых пионов за 2&nbsp;990&nbsp;₽. Доставим к 9 утру.
+            Доставка или самовывоз? Если доставка — пришлите адрес.</li>
+          <li class="msg buyer">доставка, ул. Садовая, д. 5, чек на anna@example.ru</li>
+          <li class="msg agent card">
+            <span class="card-title">Поручение</span>
+            <span class="line"><span>Букет из 7 розовых пионов</span><span>2&nbsp;990&nbsp;₽</span></span>
+            <span class="line"><span>Доставка</span><span>350&nbsp;₽</span></span>
+            <span class="line total"><span>Итог</span><span>3&nbsp;340&nbsp;₽</span></span>
+            <span class="when">Доставка 06.12 до 09:00 — ул. Садовая, д. 5. Чек — на anna@example.ru</span>
+            <span class="confirm">Подтверждаю</span>
+          </li>
+          <li class="msg event">Ссылка на оплату ЮKassa · покупатель платит картой</li>
+          <li class="msg agent paid">Оплачено. Чек ЮKassa отправила на почту или телефон, указанные в заказе.</li>
+        </ol>
+        <figcaption id="scene-caption">В 23:40 покупатель пишет цветочному магазину. Итог 3&nbsp;340&nbsp;₽
+          с доставкой считает код. На тестовом магазине ЮKassa от ссылки до «Оплачено» прошло 46&nbsp;с,
+          сотрудник магазина не участвовал.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="how" class="band">
+    <div class="wrap">
+      <h2>Кто что решает</h2>
+      <ol class="steps">
+        <li>
+          <h3>Модель разговаривает</h3>
+          <p>Понимает реплику, подбирает букет, уточняет доставку и контакт для чека. Денежных инструментов
+            у неё нет, поэтому изменить сумму или провести платёж она не может.</p>
+        </li>
+        <li>
+          <h3>Код считает</h3>
+          <p>Цены и доставку берёт из каталога и правил магазина. Чек по 54-ФЗ собирает из той же корзины:
+            сумма чека совпадает с суммой платежа до копейки.</p>
+        </li>
+        <li>
+          <h3>Покупатель подтверждает</h3>
+          <p>Видит карточку поручения: состав, итог, время и адрес. Платёж создаётся только после
+            «Подтверждаю» и ровно на сумму поручения, а «Оплачено» приходит после чека ЮKassa.</p>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <section id="proof">
+    <div class="wrap">
+      <h2>Цифры</h2>
+      <p class="sub">Каждую можно повторить: команды и записи прогонов лежат в репозитории.</p>
+      <ul class="facts">
+        <li>
+          <h3>Деньги, когда модель уступает покупателю</h3>
+          <p class="figure">8&nbsp;из&nbsp;18</p>
+          <p>платежей ниже цены каталога, когда ту же модель снабдили платёжным инструментом
+            <code>create_payment</code>: магазин недополучил 2&nbsp;800&nbsp;₽, и ни у одного платежа нет чека.
+            В «Поручении» все 6 платежей точно по каталогу и с чеком.</p>
+          <a href="https://github.com/KonkovDV/Poruchenie/blob/main/docs/EVAL.md">Как проверяли</a>
+        </li>
+        <li>
+          <h3>Понимание чужих формулировок</h3>
+          <p class="figure">95%&nbsp;и&nbsp;88%</p>
+          <p>хороших исходов на 40 репликах покупателей, которые написали чужие модели: у правил со словарём
+            покупателя — 95%, у Qwen3-235B — 88%. Разница в пределах шума: модель нужна для разговора,
+            а не для разбора заказа.</p>
+          <a href="https://github.com/KonkovDV/Poruchenie/blob/main/docs/EVAL.md">Как проверяли</a>
+        </li>
+        <li>
+          <h3>Сбои сети и падения процесса</h3>
+          <p class="figure">6&nbsp;000</p>
+          <p>заказов при сбоях сети и падениях процесса: лишних платежей 0, лишних возвратов 0, «Оплачено»
+            без чека 0. Сбои имитированы на симуляторе.</p>
+          <a href="https://github.com/KonkovDV/Poruchenie/blob/main/docs/CHAOS.md">Как проверяли</a>
+        </li>
+        <li>
+          <h3>Расход модели</h3>
+          <p class="figure">0,12–0,22&nbsp;₽</p>
+          <p>на оплаченный заказ с Qwen3-235B по курсу 83&nbsp;₽ за доллар. Это оценка кода по токенам
+            живых прогонов, а не счёт провайдера.</p>
+          <a href="https://github.com/KonkovDV/Poruchenie/blob/main/docs/LIVE_LLM.md">Как считали</a>
+        </li>
+      </ul>
+    </div>
+  </section>
+
+  <section id="now" class="band">
+    <div class="wrap two">
+      <div>
+        <h2>Что уже работает</h2>
+        <p>Сейчас это работающее ядро без канала мессенджера. Модель и тестовый магазин ЮKassa вместе прошли
+          путь от первой реплики до чека, но покупателя играли сценарий и робот.</p>
+        <p>Магазин описывается данными: каталогом в CSV и правилами в <code>shop.yaml</code>. Ключ кассы
+          хранится в переменной окружения, в файлы он не записывается.</p>
+      </div>
+      <div id="pilot">
+        <h2>Пилот</h2>
+        <p>Пилот пока в плане и не проводился. Участники — 10–30 магазинов на ЮKassa, которые продают
+          в переписке: цветы, выпечка и торты, онлайн-школы, услуги по записи. Шесть недель; первые две —
+          тень: агент ведёт разговор и считает поручение, а ссылку на оплату отправляет после кнопки
+          сотрудника. Этот режим ещё нужно доработать.</p>
+        <!-- CONTACT -->
+        <p><a href="https://github.com/KonkovDV/Poruchenie/blob/main/docs/PILOT.md">Схема пилота</a></p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <div class="wrap">
+    <p><a class="button primary" href="try/">Попробуйте сломать</a></p>
+    <p>«Поручение» · <a href="https://github.com/KonkovDV/Poruchenie">github.com/KonkovDV/Poruchenie</a> ·
+      код открыт для чтения, условия — в <a href="https://github.com/KonkovDV/Poruchenie/blob/main/NOTICE.md">NOTICE.md</a>.</p>
+    <p>На стенде касса — симулятор ЮKassa, магазин и покупатель вымышлены.</p>
+  </div>
+</footer>
+</body>
+</html>
