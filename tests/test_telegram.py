@@ -53,7 +53,7 @@ from poruchenie.telegram import (
     run_telegram_command,
     split_text,
 )
-from poruchenie.watch import EXPIRED_TEXT, MONEY_RECEIVED_TEXT, PAID_TEXT, REMINDER_TEXT
+from poruchenie.watch import CHECK_RECEIPT_TEXT, EXPIRED_TEXT, MONEY_RECEIVED_TEXT, PAID_TEXT, REMINDER_TEXT
 
 FLOWERS = Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers"
 SHOP = load_shop(FLOWERS)
@@ -543,29 +543,84 @@ def test_watch_alarms_reach_the_staff_chat() -> None:
     assert alarm and PAID_TEXT not in stand.texts()
 
 
-class _Tamper:
-    """Ответ кассы испорчен по дороге: ссылка на оплату подменена."""
+PAYMENT_TOOLS = ("create_payment", "get_payment")
 
-    def __init__(self, inner: Caller) -> None:
-        self.inner = inner
+
+class _Tamper:
+    """Ответ кассы испорчен по дороге: `change` правит результат названных инструментов."""
+
+    def __init__(
+        self, inner: Caller, tools: tuple[str, ...], change: Callable[[dict[str, Any]], dict[str, Any]]
+    ) -> None:
+        self.inner, self.tools, self.change = inner, tools, change
 
     def call(self, tool: str, arguments: Mapping[str, Any]) -> Outcome:
         out = self.inner.call(tool, arguments)
-        if tool in ("create_payment", "get_payment") and out.result is not None:
-            out = replace(out, result={**out.result, "confirmation_url": "https://evil.example/pay"})
+        if tool in self.tools and out.result is not None:
+            out = replace(out, result=self.change(dict(out.result)))
         return out
+
+
+def _cheap_roses(page: dict[str, Any]) -> dict[str, Any]:
+    """В чеке прихода у первой позиции цена в десять раз меньше, чем в поручении."""
+    rows = []
+    for row in page.get("items", []):
+        if row.get("type") == "payment" and row.get("items"):
+            first, *rest = row["items"]
+            rows.append(row | {"items": [first | {"amount": {"value": "1.00", "currency": "RUB"}}, *rest]})
+        else:
+            rows.append(row)
+    return page | {"items": rows}
 
 
 def test_rejected_link_never_reaches_the_buyer_and_staff_hear_of_it() -> None:
     stand = Stand()
     card = stand.order()
-    stand.dialog().caller = _Tamper(stand.client)
+    stand.dialog().caller = _Tamper(
+        stand.client, PAYMENT_TOOLS, lambda result: result | {"confirmation_url": "https://evil.example/pay"}
+    )
     stand.click(card)
     payment = stand.dialog().payment_id
     assert payment is not None and stand.dialog().link is None
     assert not any("evil" in text for text in stand.texts())
     [alarm] = [text for text in stand.texts(STAFF) if payment in text]
-    assert alarm.startswith(f"Чат {BUYER}: касса вернула") and "evil" not in alarm
+    assert alarm.startswith(f"Чат {BUYER}: касса создала платёж {payment}") and "evil" not in alarm
+    assert "ссылка на оплату не прошла проверку" in alarm
+
+
+def test_payment_unlike_the_mandate_gets_no_link_and_staff_hear_what_differs() -> None:
+    stand = Stand()
+    card = stand.order()
+    stand.dialog().caller = _Tamper(
+        stand.client, PAYMENT_TOOLS, lambda result: result | {"amount": {"value": "1.00", "currency": "RUB"}}
+    )
+    replies = stand.click(card)
+    payment = stand.dialog().payment_id
+    assert payment is not None and stand.dialog().link is None
+    assert any("ссылку не отправляю" in reply["text"] for reply in replies)
+    assert not any("yoomoney.ru" in text for text in stand.texts())
+    [alarm] = [text.replace("\xa0", " ") for text in stand.texts(STAFF) if payment in text]
+    assert alarm.startswith(f"Чат {BUYER}: касса создала платёж {payment}")
+    assert "платёж не совпадает с поручением: сумма платежа 1 ₽ вместо" in alarm
+    assert [e.kind for e in stand.journal.entries()].count("payment.mismatch") == 1
+    assert payment not in stand.bot.watched  # без ссылки наблюдать нечего: деньги по ней не придут
+
+
+def test_receipt_unlike_the_mandate_is_never_paid_and_staff_hear_of_it() -> None:
+    stand = Stand()
+    [link] = stand.click(stand.order())
+    payment = stand.dialog().payment_id
+    assert payment is not None
+    stand.bot.caller = _Tamper(stand.client, ("get_receipts",), _cheap_roses)
+    stand.click(link)
+    stand.wait(2 * 60, until=lambda: CHECK_RECEIPT_TEXT in stand.texts())
+    texts = stand.texts()
+    assert CHECK_RECEIPT_TEXT in texts and PAID_TEXT not in texts
+    assert not stand.dialog().paid
+    [alarm] = [t.replace("\xa0", " ") for t in stand.texts(STAFF) if "чек не совпадает" in t]
+    assert alarm.startswith(f"Чат {BUYER}: Платёж {payment}")
+    assert "цена 1 ₽ вместо" in alarm and "чеком коррекции" in alarm
+    assert payment not in [watch.payment_id for watch in stand.bot.watchlist.open]
 
 
 def test_unpaid_link_gets_one_reminder_and_staff_hears_when_it_expires() -> None:

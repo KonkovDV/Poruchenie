@@ -60,6 +60,7 @@ from poruchenie.money import KOPECK, ZERO, display_rub, format_amount
 from poruchenie.pii import Kind
 from poruchenie.pricing import CartItem, PricedCart, PricingError, price_cart
 from poruchenie.receipt import Customer, ReceiptError, email_only, payment_arguments
+from poruchenie.reconcile import Expected, payment_problems, summary
 from poruchenie.shop import Shop
 from poruchenie.signing import SigningKey
 from poruchenie.visible import forms
@@ -353,6 +354,9 @@ class Dialog:
         self.mandate: Mandate | None = None
         self.payment_id: str | None = None
         self.link: str | None = None
+        self.expected: Expected | None = None  # что должно быть у кассы по платежу: по нему сверка
+        self.link_refused: str | None = None  # почему ссылку на созданный платёж покупателю не отдали
+        self._arguments: dict[str, JsonValue] | None = None  # аргументы create_payment, ушедшие через шлюз
         self._pending: Operation | None = None  # платёж с потерянным ответом: ищем, не повторяем
         self.paid = False
         self.autopay = revoke.Autopay()
@@ -1146,15 +1150,10 @@ class Dialog:
             return Reply(f"Не получилось: {exc.detail}.", "code")
         self.mandate = mandate
         self._log("mandate.confirmed", {"mandate": mandate.id, "by": self.buyer}, now)
-        sent = send(
-            self.caller,
-            self.ledger,
-            operation,
-            payment_arguments(
-                mandate.id, cart, contact, self.shop, description=str(mandate.doc["description"])
-            ),
-            now=now,
+        self._arguments = payment_arguments(
+            mandate.id, cart, contact, self.shop, description=str(mandate.doc["description"])
         )
+        sent = send(self.caller, self.ledger, operation, self._arguments, now=now)
         return self._after_send(sent, now)
 
     def _after_send(self, sent: Sent, now: datetime) -> Reply:
@@ -1205,13 +1204,26 @@ class Dialog:
             return Reply("Заказ потерял корзину — соберу его заново, денег не списано.", "code")
         self._pending = None
         payment = result
-        if payment is None or not payment.get("confirmation_url"):
+        if payment is None or not payment.get("confirmation_url") or "description" not in payment:
             read = self.caller.call("get_payment", {"id": payment_id}) if self.caller else None
             payment = read.result if read is not None and read.ok else None
         link = (payment or {}).get("confirmation_url")
         self.payment_id = payment_id
+        if self.mandate is not None and self._arguments is not None:
+            self.expected = Expected.of(payment_id, self.mandate.id, self._arguments, kassa=self.ledger.kassa)
+        problems = payment_problems(self.expected, payment) if self.expected and payment else []
+        if problems:
+            # Касса вернула не тот платёж, что подтвердил покупатель: ссылку на него не отдаём.
+            self._log("payment.mismatch", {"payment_id": payment_id, "problems": list(problems)}, now)
+            self.link_refused = "платёж не совпадает с поручением: " + summary(problems)
+            return Reply(
+                "Платёж создан, но касса показывает его не таким, как в поручении, — ссылку не отправляю. "
+                "Деньги не списаны; владелец магазина проверит платёж и напишет вам здесь же.",
+                "code",
+            )
         if (why := payment_link_problem(link)) is not None:
             self._log("payment.link_rejected", {"payment_id": payment_id, "why": why}, now)
+            self.link_refused = "ссылка на оплату не прошла проверку"  # чужой адрес дальше журнала не идёт
             return Reply(
                 "Платёж создан, но касса вернула ссылку, которую я не могу проверить, — не отправляю её. "
                 "Деньги не списаны; случай записан, владелец магазина увидит его в сводке и свяжется с вами.",

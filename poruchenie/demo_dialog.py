@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import functools
 import secrets
 import sqlite3
 import time
@@ -40,6 +41,7 @@ from poruchenie.llm_sim import ScriptedModel, Use
 from poruchenie.mcp import McpClient
 from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport, WallClock
 from poruchenie.money import KOPECK, format_amount
+from poruchenie.reconcile import read_payment, read_receipts
 from poruchenie.shop import Shop, load_shop
 from poruchenie.watch import PaymentWatch, run_once
 
@@ -282,8 +284,8 @@ class Showcase:
 
     def pay(self) -> bool:
         """Покупатель платит на странице ЮKassa; агент ждёт чек и только тогда пишет «Оплачено»."""
-        payment_id, mandate = self.dialog.payment_id, self.dialog.mandate
-        if payment_id is None or mandate is None:
+        payment_id, expected = self.dialog.payment_id, self.dialog.expected
+        if payment_id is None or expected is None:
             return False
         if self.simulator is not None:
             paid_by = "Покупатель заплатил тестовой картой на странице ЮKassa"
@@ -298,12 +300,15 @@ class Showcase:
         start = self.clock.now()
         seen: datetime | None = None  # когда опрос `get_payment` увидел оплату
         wait = LIVE_PAY_WAIT if self.live else PAY_WAIT
-        watch = PaymentWatch(payment_id, mandate.id, start, self.shop.policy, self.shop.utc_offset_hours)
+        watch = PaymentWatch(expected, start, self.shop.policy, self.shop.utc_offset_hours)
+        reads = functools.partial(read_payment, self.client), functools.partial(read_receipts, self.client)
         while not watch.done and (self.clock.now() - start).total_seconds() < wait:
-            for message in run_once(watch, self.clock.now(), self._read_payment, self._read_receipt):
+            for message in run_once(watch, self.clock.now(), *reads):
                 if message.to == "buyer":
                     self.say(f"   Агент (наблюдение): «{message.text}»")
                     self.steps[-1].bubbles.append(Bubble("watch", message.text))
+                else:
+                    self.say(f"   Владельцу: «{message.text}»")
             if seen is None and watch.stage in ("money_received", "paid"):
                 seen = self.clock.now()
             self.clock.advance(1)
@@ -312,17 +317,6 @@ class Showcase:
         self.dialog.mark_paid()
         self._note(paid_note(start, seen or start, self.clock.now(), live=self.live))
         return True
-
-    def _read_payment(self, payment_id: str) -> str | None:
-        outcome = self.client.call("get_payment", {"id": payment_id})
-        result = outcome.result or {}
-        return str(result["status"]) if outcome.ok and "status" in result else None
-
-    def _read_receipt(self, payment_id: str) -> str | None:
-        outcome = self.client.call("get_receipts", {"payment_id": payment_id})
-        items = (outcome.result or {}).get("items") or []
-        statuses = [str(row.get("status")) for row in items if row.get("type") == "payment"]
-        return statuses[0] if outcome.ok and statuses else None
 
     def summary(self) -> int:
         turns = self.dialog.turns

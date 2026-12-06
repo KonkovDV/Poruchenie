@@ -83,6 +83,11 @@
 | «Оплачено» — только после зарегистрированного чека | `tests/test_watch.py::test_paid_only_after_registered_receipt` |
 | Чек не пришёл — тревога владельцу, а «Оплачено» покупатель не получает | `tests/test_watch.py::test_late_receipt_alerts_owner_once_and_never_says_paid` |
 | «Не оплачено» — только по свежему чтению статуса | `tests/test_watch.py::test_unpaid_is_never_claimed_without_a_fresh_read` |
+| Ссылка уходит покупателю, только если платёж у кассы совпал с поручением: номер, сумма в рублях, код поручения в описании, касса журнала | `tests/test_telegram.py::test_payment_unlike_the_mandate_gets_no_link_and_staff_hear_what_differs`, `tests/test_reconcile.py::test_payment_of_another_kassa_or_mode_is_caught_when_the_kassa_is_known` |
+| «Оплачено» — только если чек прихода совпал с поручением: позиции, цены, количество, ставка НДС, признак и предмет расчёта, налогообложение, безналичная оплата на всю сумму | `tests/test_watch.py::test_receipt_that_differs_from_the_mandate_is_never_paid`, `tests/test_watch.py::test_receipt_fields_beyond_items_are_checked`, `tests/test_reconcile.py::test_receipt_differences_are_named` |
+| Деньги по платежу без кода поручения — не оплата заказа: покупатель узнаёт, что оплату проверяет магазин, владелец — что не совпало | `tests/test_watch.py::test_money_on_a_payment_without_the_mandate_code_is_not_this_order` |
+| Второй чек и чек возврата не подменяют чек прихода при сверке | `tests/test_watch.py::test_second_receipt_and_refund_receipt_do_not_hide_the_first` |
+| Строки из ответа кассы владелец видит очищенными от управляющих и невидимых знаков и короткими | `tests/test_reconcile.py::test_strings_from_the_kassa_reach_the_owner_clean_and_short` |
 | Ссылка на оплату — только с доменов ЮKassa | `tests/test_links.py::test_foreign_or_masked_links_are_refused` |
 | Ссылка, которую браузер прочитает иначе (обратная косая черта, полноширинная точка, невидимый знак), покупателю не уходит | `tests/test_review_findings.py::test_links_that_a_browser_reads_differently_are_refused` |
 

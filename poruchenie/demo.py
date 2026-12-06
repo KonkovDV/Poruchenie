@@ -17,13 +17,13 @@
 
 from __future__ import annotations
 
+import functools
 import secrets
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -51,7 +51,15 @@ from poruchenie.money import format_amount
 from poruchenie.nlu import clarify, parse
 from poruchenie.owner import alarms, build_report, model_cost, render
 from poruchenie.pricing import CartItem, PricedCart, price_cart
-from poruchenie.receipt import Customer, payment_arguments, receipt_total
+from poruchenie.receipt import Customer, payment_arguments
+from poruchenie.reconcile import (
+    Expected,
+    payment_problems,
+    payment_receipt,
+    read_payment,
+    read_receipts,
+    summary,
+)
 from poruchenie.refund import RefundError, Selection, approve, order_card, refund
 from poruchenie.shop import Shop, load_shop
 from poruchenie.signing import SigningKey
@@ -218,7 +226,7 @@ def _find(stand: Stand, sent: Sent) -> str:
     return resolution.found
 
 
-def _payment(stand: Stand, mandate: Mandate, cart: PricedCart) -> str:
+def _payment(stand: Stand, mandate: Mandate, cart: PricedCart) -> Expected:
     stand.say("\n3. Платёж с чеком через MCP ЮKassa — через шлюз денег, вызов уходит один раз")
     args = payment_arguments(mandate.id, cart, BUYER, stand.shop, description=str(mandate.doc["description"]))
     operation = stand.ledger.begin(mandate.id, Intent("payment", mandate.id, cart.total, stand.clock.now()))
@@ -234,51 +242,54 @@ def _payment(stand: Stand, mandate: Mandate, cart: PricedCart) -> str:
     else:
         raise DemoError("create_payment: ответ без тела")
     payment_id = str(payment["id"])
+    expected = Expected.of(payment_id, mandate.id, args, kassa=stand.ledger.kassa)
+    if problems := payment_problems(expected, payment):
+        stand.log("payment.mismatch", mandate, {"payment_id": payment_id, "problems": list(problems)})
+        found = summary(problems)
+        raise DemoError(f"платёж у кассы не такой, как в поручении, — ссылку не отправляем: {found}")
     link = payment.get("confirmation_url")
     if (why := payment_link_problem(link)) is not None:
         stand.log("payment.link_rejected", mandate, {"payment_id": payment_id, "why": why})
         raise DemoError(f"ссылку покупателю не отправляем: {why}. Владельцу — тревога, денег не списано")
     stand.say(f"  MCP ← {payment['status']}, ссылка на оплату: {link} — домен ЮKassa проверен")
-    receipt = args["receipt"]
-    receipt_sum = receipt_total(receipt) if isinstance(receipt, dict) else None
-    if not Decimal(payment["amount"]["value"]) == cart.total == receipt_sum:
-        raise DemoError("суммы платежа, поручения и чека разошлись")
     stand.say(f"   Сумма платежа = итог поручения = сумма чека = {format_amount(cart.total)} ₽")
-    return payment_id
+    return expected
 
 
 class _Reader:
-    """Чтение статуса для наблюдения за оплатой; в вывод — только смена статуса и номер опроса."""
+    """Чтения для наблюдения за оплатой; в вывод — только смена статуса и номер опроса."""
 
-    def __init__(self, stand: Stand, tool: str, key: str) -> None:
-        self.stand, self.tool, self.key = stand, tool, key
-        self.calls = 0
-        self.last: str | None = None
+    def __init__(self, stand: Stand, expected: Expected) -> None:
+        self.stand, self.expected = stand, expected
+        self.calls = Counter[str]()
+        self.last: dict[str, str] = {}
 
-    def __call__(self, payment_id: str) -> str | None:
-        self.calls += 1
-        outcome = self.stand.client.call(self.tool, {self.key: payment_id})
-        result = outcome.result or {}
-        if self.tool == "get_receipts":
-            # Чек прихода, а не чек возврата: «Оплачено» — только по чеку самого платежа.
-            items = [row for row in result.get("items") or [] if row.get("type", "payment") == "payment"]
-            status = str(items[0]["status"]) if outcome.ok and items else None
-            shown = f"чек: {status or 'ещё нет'}"
-        else:
-            status = str(result["status"]) if outcome.ok and "status" in result else None
-            shown = str(status)
-        if status != self.last:
-            self.stand.say(f"  MCP → {self.tool}({self.key}={payment_id}) — опрос №{self.calls}, {shown}")
-            self.last = status
-        return status
+    def payment(self, payment_id: str) -> Mapping[str, Any] | None:
+        view = read_payment(self.stand.client, payment_id)
+        self._show("get_payment", f"id={payment_id}", str(None if view is None else view.get("status")))
+        return view
+
+    def receipts(self, payment_id: str) -> list[Mapping[str, Any]] | None:
+        # Чек прихода, а не чек возврата: «Оплачено» — только по чеку самого платежа.
+        rows = read_receipts(self.stand.client, payment_id)
+        receipt = None if rows is None else payment_receipt(self.expected, rows)
+        status = "ещё нет" if receipt is None else str(receipt.get("status"))
+        self._show("get_receipts", f"payment_id={payment_id}", f"чек: {status}")
+        return rows
+
+    def _show(self, tool: str, argument: str, shown: str) -> None:
+        self.calls[tool] += 1
+        if shown != self.last.get(tool):
+            self.stand.say(f"  MCP → {tool}({argument}) — опрос №{self.calls[tool]}, {shown}")
+            self.last[tool] = shown
 
 
-def _watch(stand: Stand, mandate: Mandate, payment_id: str) -> None:
+def _watch(stand: Stand, mandate: Mandate, expected: Expected) -> None:
     stand.say("\n4. Агент сам следит за оплатой: «Оплачено» — только после регистрации чека в ЮKassa")
     start = stand.clock.now()
-    watch = PaymentWatch(payment_id, mandate.id, start, stand.shop.policy, stand.shop.utc_offset_hours)
-    read_payment = _Reader(stand, "get_payment", "id")
-    read_receipt = _Reader(stand, "get_receipts", "payment_id")
+    payment_id = expected.payment_id
+    watch = PaymentWatch(expected, start, stand.shop.policy, stand.shop.utc_offset_hours)
+    reader = _Reader(stand, expected)
     limit = LIVE_WATCH_LIMIT if stand.live else WATCH_LIMIT
     if stand.live:
         stand.say("   Откройте ссылку выше и заплатите тестовой картой ЮKassa — агент ждёт оплату")
@@ -288,7 +299,7 @@ def _watch(stand: Stand, mandate: Mandate, payment_id: str) -> None:
             stand.simulator.pay(payment_id)
             stand.say("   Покупатель заплатил тестовой картой на странице ЮKassa")
             paid = True
-        for message in run_once(watch, stand.clock.now(), read_payment, read_receipt):
+        for message in run_once(watch, stand.clock.now(), reader.payment, reader.receipts):
             who = "Покупателю" if message.to == "buyer" else "Владельцу"
             stand.say(f"   {who}: «{message.text}»")
             stand.log(f"watch.{message.kind}", mandate, {"payment_id": payment_id, "to": message.to})
@@ -296,10 +307,9 @@ def _watch(stand: Stand, mandate: Mandate, payment_id: str) -> None:
     if watch.stage != "paid":
         raise DemoError(f"наблюдение закончилось на этапе {watch.stage}")
     waited = int((stand.clock.now() - start).total_seconds())
-    stand.say(
-        f"   Опросов: get_payment — {read_payment.calls}, get_receipts — {read_receipt.calls}; "
-        f"от ссылки до «Оплачено» — {waited} с, без участия сотрудника магазина."
-    )
+    stand.say("   Чек сверен с поручением: позиции, цены, признак расчёта и оплата в чеке совпали.")
+    polls = f"get_payment — {reader.calls['get_payment']}, get_receipts — {reader.calls['get_receipts']}"
+    stand.say(f"   Опросов: {polls}; от ссылки до «Оплачено» — {waited} с, без участия сотрудника магазина.")
 
 
 def run_demo(
@@ -343,8 +353,7 @@ def run_purchase(stand: Stand) -> int:
         stand.say(f"Журнал ведёт деньги одной кассы: {kassa.label()}; другая касса по нему денег не двинет.")
     cart, receiving = _cart(stand)
     mandate = _mandate(stand, cart, receiving)
-    payment_id = _payment(stand, mandate, cart)
-    _watch(stand, mandate, payment_id)
+    _watch(stand, mandate, _payment(stand, mandate, cart))
     problems = stand.journal.verify()
     entries = list(stand.journal.entries(mandate.id))
     money = " → ".join(e.kind.removeprefix("money.") for e in entries if e.kind.startswith("money."))
@@ -402,7 +411,8 @@ class _Day:
             raise DemoError(f"create_payment: исход {sent.outcome.status}")
         sale = _Sale(marker, sent.object_id, cart)
         policy, offset = self.shop.policy, self.shop.utc_offset_hours
-        self.watchlist.add(PaymentWatch(sale.payment_id, marker, self.clock.now(), policy, offset))
+        expected = Expected.of(sale.payment_id, marker, args, kassa=self.ledger.kassa)
+        self.watchlist.add(PaymentWatch(expected, self.clock.now(), policy, offset))
         if paid_after is not None:
             self.buyers.append((self.clock.now() + timedelta(minutes=paid_after), sale))
         title = cart.lines[0].title
@@ -428,11 +438,12 @@ class _Day:
         for text in ORDER_PHRASES:
             dialog.hear(text)
         dialog.press(CONFIRM)
-        if dialog.payment_id is None or dialog.mandate is None or dialog.cart is None:
+        expected = dialog.expected
+        if dialog.payment_id is None or dialog.mandate is None or dialog.cart is None or expected is None:
             raise DemoError("разговор не дошёл до платежа")
         sale = _Sale(dialog.mandate.id, dialog.payment_id, dialog.cart)
         policy, offset = self.shop.policy, self.shop.utc_offset_hours
-        self.watchlist.add(PaymentWatch(sale.payment_id, sale.order, self.clock.now(), policy, offset))
+        self.watchlist.add(PaymentWatch(expected, self.clock.now(), policy, offset))
         if paid_after is not None:
             self.buyers.append((self.clock.now() + timedelta(minutes=paid_after), sale))
         title, total = sale.cart.lines[0].title, format_amount(sale.cart.total)
@@ -456,9 +467,9 @@ class _Day:
                 break
             self.clock.advance(max((min(moments) - now).total_seconds(), 0.0))
             self._buyers_pay()
-            for watch, message in self.watchlist.run(
-                self.clock.now(), self._read_payment, self._read_receipt
-            ):
+            payment = functools.partial(read_payment, self.client)
+            receipts = functools.partial(read_receipts, self.client)
+            for watch, message in self.watchlist.run(self.clock.now(), payment, receipts):
                 self.said[message.kind] += 1
                 whom = "покупателю " + watch.mandate_id if message.to == "buyer" else "владельцу"
                 self.say(f"{self.time()} Агент → {whom}: «{message.text}»")
@@ -473,17 +484,6 @@ class _Day:
             self.buyers.remove((when, sale))
             self.simulator.pay(sale.payment_id)
             self.say(f"{self.time()} Покупатель заплатил по ссылке заказа {sale.order} тестовой картой.")
-
-    def _read_payment(self, payment_id: str) -> str | None:
-        outcome = self.client.call("get_payment", {"id": payment_id})
-        result = outcome.result or {}
-        return str(result["status"]) if outcome.ok and "status" in result else None
-
-    def _read_receipt(self, payment_id: str) -> str | None:
-        outcome = self.client.call("get_receipts", {"payment_id": payment_id})
-        items = (outcome.result or {}).get("items") or []
-        statuses = [str(row.get("status")) for row in items if row.get("type") == "payment"]
-        return statuses[0] if outcome.ok and statuses else None
 
     def card(self, sale: _Sale) -> None:
         card = order_card(

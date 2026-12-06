@@ -64,6 +64,7 @@ from poruchenie.mcp import Caller, McpClient, NoRedirect
 from poruchenie.mcp_sim import McpSimulator, SimulatorTransport, WallClock
 from poruchenie.money import display_rub
 from poruchenie.receipt import email_only
+from poruchenie.reconcile import read_payment, read_receipts
 from poruchenie.shop import (
     ENV_NAME_RE,
     TELEGRAM_HOST,
@@ -831,24 +832,25 @@ class TelegramBot:
     def _track(self, chat: Chat) -> None:
         """После хода: ссылку — под наблюдение, потерянный ответ кассы — в поиск, чужую ссылку — в тревогу."""
         dialog, now = chat.dialog, self.clock()
-        payment, mandate = dialog.payment_id, dialog.mandate
+        payment, mandate, expected = dialog.payment_id, dialog.mandate, dialog.expected
         if (
             payment is not None
             and dialog.link is not None
-            and mandate is not None
+            and expected is not None
             and payment not in self.watched
         ):
             policy, offset = self.shop.policy, self.shop.utc_offset_hours
-            self.watchlist.add(PaymentWatch(payment, mandate.id, now, policy, offset))
+            self.watchlist.add(PaymentWatch(expected, now, policy, offset))
             self.watched[payment] = chat.id
         lost = mandate is not None and mandate.status == "confirmed" and payment is None
         if lost and chat.search_at is None and not chat.escalated:
             chat.search_at = now + FOLLOW_UP
         if payment is not None and dialog.link is None and not chat.link_alarmed:
             chat.link_alarmed = True
+            why = f": {dialog.link_refused}" if dialog.link_refused else ""
             self._alarm(
                 chat.id,
-                f"касса вернула по платежу {payment} ссылку, которую бот покупателю не отправил. "
+                f"касса создала платёж {payment}, но ссылку на него бот покупателю не отправил{why}. "
                 "Проверьте кабинет ЮKassa и напишите покупателю.",
             )
 
@@ -870,32 +872,20 @@ class TelegramBot:
         self._track(chat)
 
     def _watch(self, now: datetime) -> None:
-        for watch, message in self.watchlist.run(now, self._read_payment, self._read_receipt):
+        reads = functools.partial(read_payment, self.caller), functools.partial(read_receipts, self.caller)
+        for watch, message in self.watchlist.run(now, *reads):
             chat_id = self.watched[watch.payment_id]
             if message.to == "owner":
                 self._alarm(chat_id, message.text)
                 continue
             chat = self.chats.get(chat_id)
-            if chat is not None and message.kind in ("money_received", "paid"):
+            if chat is not None and message.kind in ("money_received", "paid", "mismatch"):
                 self._drop_keyboard(chat)  # кнопка оплаты на симуляторе больше не нужна
             if chat is not None and message.kind == "paid":
                 chat.dialog.mark_paid()
             self._send(chat_id, message.text)
             if message.kind == "offer_new_link":  # новую ссылку разговор сам не выпустит: нужен человек
                 self._alarm(chat_id, NO_NEW_LINK)
-
-    def _read_payment(self, payment_id: str) -> str | None:
-        outcome = self.caller.call("get_payment", {"id": payment_id})
-        result = outcome.result or {}
-        return str(result["status"]) if outcome.ok and "status" in result else None
-
-    def _read_receipt(self, payment_id: str) -> str | None:
-        outcome = self.caller.call("get_receipts", {"payment_id": payment_id})
-        items = (outcome.result or {}).get("items") or []
-        statuses = [
-            str(row.get("status")) for row in items if isinstance(row, dict) and row.get("type") == "payment"
-        ]
-        return statuses[0] if outcome.ok and statuses else None
 
     # --- сотрудники -----------------------------------------------------------------------
 

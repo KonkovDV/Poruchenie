@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import functools
 import random
 import re
 import secrets
@@ -37,6 +38,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from poruchenie.canonical import JsonValue
 from poruchenie.gateway import OPEN_STATES, GatewayError, Intent, Ledger, Operation, send, settle
 from poruchenie.journal import Journal
 from poruchenie.mandate import new_mandate_id
@@ -45,6 +47,7 @@ from poruchenie.mcp_schema import MONEY_TOOLS
 from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport
 from poruchenie.pricing import CartItem, PricedCart, PricingError, price_cart
 from poruchenie.receipt import Customer, payment_arguments
+from poruchenie.reconcile import Expected, read_payment, read_receipts
 from poruchenie.refund import Approval, RefundError, RefundResult, Selection, approve, refund
 from poruchenie.shop import Shop, load_shop
 from poruchenie.watch import PaymentWatch, run_once
@@ -171,6 +174,7 @@ class _Order:
     marker: str
     cart: PricedCart
     payment_id: str | None = None
+    arguments: dict[str, JsonValue] | None = None  # аргументы create_payment: по ним сверка платежа и чека
 
 
 class _Run:
@@ -230,7 +234,7 @@ class _Run:
 
     def _pay(self, order: _Order) -> str | None:
         """Платёж через шлюз: отказ — операции точно нет, можно снова; иначе поиск или владелец."""
-        args = payment_arguments(order.marker, order.cart, BUYER, self.shop)
+        args = order.arguments = payment_arguments(order.marker, order.cart, BUYER, self.shop)
         for _ in range(ATTEMPTS):
             operation = self.ledger.begin(
                 order.marker, Intent("payment", order.marker, order.cart.total, self.clock.now())
@@ -254,32 +258,22 @@ class _Run:
 
     # --- наблюдение за оплатой -----------------------------------------------------------------
 
-    def _read_payment(self, payment_id: str) -> str | None:
-        outcome = self.client.call("get_payment", {"id": payment_id})
-        result = outcome.result or {}
-        return str(result["status"]) if outcome.ok and "status" in result else None
-
-    def _read_receipt(self, payment_id: str) -> str | None:
-        outcome = self.client.call("get_receipts", {"payment_id": payment_id})
-        if not outcome.ok or outcome.result is None:
-            return None
-        items = outcome.result.get("items") or []
-        statuses = [str(row.get("status")) for row in items if row.get("type") == "payment"]
-        return statuses[0] if statuses else None
-
     def _watch(self, order: _Order) -> bool:
         """Покупатель платит, агент сам следит; «Оплачено» сверяется с правдой сервера."""
-        assert order.payment_id is not None  # noqa: S101 — наблюдаем только созданный платёж
+        assert order.payment_id is not None and order.arguments is not None  # noqa: S101 — платёж создан
         start = self.clock.now()
         pay_at = start + timedelta(seconds=self.rng.uniform(5, 90))
         policy, offset = self.shop.policy, self.shop.utc_offset_hours
-        watch = PaymentWatch(order.payment_id, order.marker, start, policy, offset)
+        expected = Expected.of(order.payment_id, order.marker, order.arguments)
+        watch = PaymentWatch(expected, start, policy, offset)
+        payment = functools.partial(read_payment, self.client)
+        receipts = functools.partial(read_receipts, self.client)
         paid = False
         for _ in range(WATCH_STEPS):
             if not paid and self.clock.now() >= pay_at:
                 self.simulator.pay(order.payment_id)
                 paid = True
-            for message in run_once(watch, self.clock.now(), self._read_payment, self._read_receipt):
+            for message in run_once(watch, self.clock.now(), payment, receipts):
                 if message.kind == "paid":
                     self.report.said_paid += 1
                     if not self.simulator.receipt_registered(order.payment_id):

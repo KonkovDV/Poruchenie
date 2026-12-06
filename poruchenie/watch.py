@@ -11,24 +11,35 @@
 отменяет примерно через 62 минуты, поэтому через час покупателю предлагаем новую ссылку, а для неё
 нужно заново подтвердить поручение. «Не оплачено» говорим только по свежему чтению статуса.
 
+Статусу кассы на слово не верим: каждый прочитанный платёж и зарегистрированный чек сверяются
+с поручением (`reconcile.py`) — сумма, код поручения, позиции чека, признак расчёта, оплата в чеке.
+Расхождение — этап mismatch: «Оплачено» не уходит, покупатель узнаёт, что оплату проверяет магазин,
+владелец — что именно не совпало.
+
 `Watchlist` ведёт все открытые платежи магазина одним циклом: агент сам опрашивает каждый
 платёж в свой срок и сам пишет покупателю и владельцу.
 
-Модуль без сети и без часов: статусы и время приходят параметрами.
+Модуль без сети и без часов: прочитанное у кассы и время приходят параметрами.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Literal
+from typing import Any, Literal
 
+from poruchenie.reconcile import Expected, payment_problems, payment_receipt, receipt_problems, summary
 from poruchenie.shop import PLATFORM, Policy
 
-Stage = Literal["link_issued", "waiting", "money_received", "paid", "canceled", "expired", "indeterminate"]
+Stage = Literal[
+    "link_issued", "waiting", "money_received", "paid", "canceled", "expired", "mismatch", "indeterminate"
+]
 Recipient = Literal["buyer", "owner"]
+View = Mapping[str, Any]
+PaymentReader = Callable[[str], View | None]  # платёж из get_payment; None — прочитать не удалось
+ReceiptReader = Callable[[str], Sequence[View] | None]  # чеки из get_receipts; None — не прочитать
 Schedule = tuple[tuple[timedelta, timedelta], ...]  # фазы опроса: с какого момента и с каким шагом
 
 # Опрос get_payment от выдачи ссылки: узлы через 3 с до второй минуты, через 15 с до десятой,
@@ -67,6 +78,10 @@ NEW_LINK_TEXT = (
 )
 EXPIRED_TEXT = "Срок ссылки на оплату истёк. " + NEW_LINK_TEXT
 CANCELED_TEXT = "ЮKassa отменила платёж, деньги не списаны. " + NEW_LINK_TEXT
+OWNER_WRITES = "Владелец магазина напишет вам здесь же."
+CHECK_LINK_TEXT = "Магазин проверяет платёж по ссылке — пожалуйста, пока не платите по ней. " + OWNER_WRITES
+CHECK_PAYMENT_TEXT = "Деньги поступили, но магазин должен сверить оплату с заказом. " + OWNER_WRITES
+CHECK_RECEIPT_TEXT = "Оплата получена, но чек ЮKassa не совпал с заказом. " + OWNER_WRITES
 
 
 @dataclass(frozen=True)
@@ -111,22 +126,21 @@ class PaymentWatch:
     """Наблюдение за одним платежом: от выдачи ссылки до чека, отмены или истечения срока.
 
     Этапы: link_issued — ссылка выдана; waiting — платёж ждёт покупателя; money_received —
-    деньги пришли, ждём чек; paid — чек зарегистрирован; canceled — платёж отменила ЮKassa;
-    expired — прошёл час, покупателю предложена новая ссылка; indeterminate — исход не узнать,
-    разбирает владелец. После истечения срока старый платёж опрашиваем, пока ЮKassa его
-    не отменит: деньги могут прийти и в последние минуты жизни ссылки.
+    деньги пришли, ждём чек; paid — чек зарегистрирован и совпал с поручением; canceled — платёж
+    отменила ЮKassa; expired — прошёл час, покупателю предложена новая ссылка; mismatch — платёж
+    или чек не совпал с поручением; indeterminate — исход не узнать, разбирает владелец. После
+    истечения срока старый платёж опрашиваем, пока ЮKassa его не отменит: деньги могут прийти
+    и в последние минуты жизни ссылки.
 
-    `observe_payment` и `observe_receipt` принимают прочитанный статус, `tick` — ход часов;
-    все три возвращают сообщения к отправке. Повтор того же статуса ничего не шлёт.
+    `expected` — что должно быть у кассы (`reconcile.Expected`): по нему сверяется каждое чтение.
+    `observe_payment` и `observe_receipts` принимают прочитанное, `tick` — ход часов; все три
+    возвращают сообщения к отправке. Повтор того же статуса ничего не шлёт.
     """
 
-    def __init__(
-        self, payment_id: str, mandate_id: str, started: datetime, policy: Policy, utc_offset_hours: int
-    ) -> None:
-        if not payment_id or not mandate_id:
-            raise WatchError("EMPTY_ID", "нужны идентификатор платежа и код поручения")
-        self._payment_id = payment_id
-        self._mandate_id = mandate_id
+    def __init__(self, expected: Expected, started: datetime, policy: Policy, utc_offset_hours: int) -> None:
+        self._expected = expected
+        self._payment_id = expected.payment_id
+        self._mandate_id = expected.mandate_id
         self._started = _utc(started)
         self._policy = policy
         self._zone = timezone(timedelta(hours=utc_offset_hours))
@@ -150,6 +164,10 @@ class PaymentWatch:
     @property
     def mandate_id(self) -> str:
         return self._mandate_id
+
+    @property
+    def expected(self) -> Expected:
+        return self._expected
 
     @property
     def stage(self) -> Stage:
@@ -180,25 +198,40 @@ class PaymentWatch:
         ]
         return max(min(due), moment)
 
-    def observe_payment(self, status: str | None, now: datetime) -> list[Message]:
-        """Статус из `get_payment`; None — прочитать не удалось, ждём следующего опроса."""
+    def observe_payment(self, payment: View | None, now: datetime) -> list[Message]:
+        """Платёж из `get_payment`; None — прочитать не удалось, ждём следующего опроса.
+
+        Платёж не того номера, не на ту сумму или без кода поручения — не оплата заказа:
+        наблюдение останавливается на этапе mismatch, владелец узнаёт, что не совпало.
+        """
         moment = _utc(now)
-        if self._stage == "money_received":
-            return self._payment_after_money(status)
         if self._done:
             return []
+        status = None if payment is None else str(payment.get("status"))
+        if payment is not None and (problems := payment_problems(self._expected, payment)):
+            return self._mismatch("payment", problems, money=status in MONEY_STATUSES)
+        if self._stage == "money_received":
+            return self._payment_after_money(status)
         self._next_payment_read = self._started + next_poll(PAYMENT_POLLS, moment - self._started)
         return [] if status is None else self._on_payment(status, moment)
 
-    def observe_receipt(self, status: str | None, now: datetime) -> list[Message]:
-        """Статус чека прихода из `get_receipts(payment_id)`; None — чека в списке пока нет."""
+    def observe_receipts(self, receipts: Sequence[View] | None, now: datetime) -> list[Message]:
+        """Чеки из `get_receipts(payment_id)`; None — прочитать не удалось. Ждём чек прихода.
+
+        «Оплачено» — только когда чек прихода зарегистрирован и совпал с поручением: позиции,
+        цены, признак расчёта, налогообложение и оплата в чеке. Иначе — этап mismatch.
+        """
         moment = _utc(now)
         if self._stage != "money_received" or self._money_at is None:
             return []
         self._next_receipt_read = self._money_at + next_poll(RECEIPT_POLLS, moment - self._money_at)
-        if status is None or status == "pending":
+        receipt = None if receipts is None else payment_receipt(self._expected, receipts)
+        status = "pending" if receipt is None else str(receipt.get("status"))
+        if receipt is None or status == "pending":
             return []
         if status == "succeeded":
+            if problems := receipt_problems(self._expected, receipt):
+                return self._mismatch("receipt", problems, money=True)
             self._stage = "paid"
             self._finish()
             return [Message("buyer", "paid", PAID_TEXT)]
@@ -273,6 +306,32 @@ class PaymentWatch:
         if status is None or status in KNOWN_PAYMENT_STATUSES:
             return []
         return self._unknown_status(status, "платежа")
+
+    def _mismatch(
+        self, what: Literal["payment", "receipt"], problems: list[str], *, money: bool
+    ) -> list[Message]:
+        """Касса показала не то, что подтвердил покупатель: «Оплачено» не уходит, разбирает владелец."""
+        money = money or self._stage == "money_received"
+        self._stage = "mismatch"
+        self._finish()
+        if what == "receipt":
+            buyer = CHECK_RECEIPT_TEXT
+            action = (
+                "Деньги получены, «Оплачено» покупателю не отправлено. Проверьте чек в кабинете ЮKassa: "
+                "неверный чек исправляют чеком коррекции."
+            )
+            subject = "чек не совпадает с поручением"
+        else:
+            buyer = CHECK_PAYMENT_TEXT if money else CHECK_LINK_TEXT
+            state = "деньги поступили" if money else "денег по нему пока нет, покупателя попросили не платить"
+            action = (
+                f"Наблюдение остановлено, {state}. Проверьте платёж в кабинете ЮKassa и напишите покупателю."
+            )
+            subject = "платёж не совпадает с поручением"
+        return [
+            Message("buyer", "mismatch", buyer),
+            self._owner("mismatch", f"{subject}: {summary(problems)}. {action}"),
+        ]
 
     def _unknown_status(self, status: str, subject: str) -> list[Message]:
         if self._unknown_alerted:
@@ -395,16 +454,14 @@ class PaymentWatch:
 
 
 def run_once(
-    watch: PaymentWatch,
-    now: datetime,
-    read_payment: Callable[[str], str | None],
-    read_receipt: Callable[[str], str | None],
+    watch: PaymentWatch, now: datetime, read_payment: PaymentReader, read_receipts: ReceiptReader
 ) -> list[Message]:
     """Делает чтения, которым подошёл срок, затем ход часов; возвращает сообщения к отправке.
 
-    `read_payment` возвращает статус из `get_payment`, `read_receipt` — статус чека прихода
-    из `get_receipts(payment_id)`; None — прочитать не удалось или чека пока нет. Чтение идёт
-    раньше часов: если деньги пришли в последний момент, напоминание и новая ссылка не уйдут.
+    `read_payment` возвращает платёж из `get_payment`, `read_receipts` — чеки из
+    `get_receipts(payment_id)`; None — прочитать не удалось (`reconcile.read_payment`,
+    `reconcile.read_receipts`). Чтение идёт раньше часов: если деньги пришли в последний момент,
+    напоминание и новая ссылка не уйдут.
     """
     moment = _utc(now)
     messages: list[Message] = []
@@ -413,7 +470,7 @@ def run_once(
         messages += watch.observe_payment(read_payment(watch.payment_id), moment)
     due = watch.next_receipt_read
     if due is not None and due <= moment:
-        messages += watch.observe_receipt(read_receipt(watch.payment_id), moment)
+        messages += watch.observe_receipts(read_receipts(watch.payment_id), moment)
     return messages + watch.tick(moment)
 
 
@@ -443,17 +500,14 @@ class Watchlist:
         return min(moments) if moments else None
 
     def run(
-        self,
-        now: datetime,
-        read_payment: Callable[[str], str | None],
-        read_receipt: Callable[[str], str | None],
+        self, now: datetime, read_payment: PaymentReader, read_receipts: ReceiptReader
     ) -> list[tuple[PaymentWatch, Message]]:
         """Проверки, которым подошёл срок, по всем платежам; сообщения — вместе с наблюдением."""
         moment = _utc(now)
         sent: list[tuple[PaymentWatch, Message]] = []
         for watch in list(self._watches.values()):
             if watch.next_check(moment) <= moment:
-                sent += [(watch, message) for message in run_once(watch, moment, read_payment, read_receipt)]
+                sent += [(watch, message) for message in run_once(watch, moment, read_payment, read_receipts)]
             if watch.done:
                 del self._watches[watch.payment_id]
         return sent

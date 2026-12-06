@@ -1,21 +1,29 @@
-"""Наблюдение за оплатой: «Оплачено» только после чека, одно напоминание, новая ссылка, тревоги владельцу."""
+"""Наблюдение за оплатой: «Оплачено» только после чека, сверенного с поручением; напоминание, тревоги."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from poruchenie.pricing import CartItem, price_cart
+from poruchenie.receipt import Customer, payment_arguments
+from poruchenie.reconcile import Expected, ReconcileError
 from poruchenie.shop import load_shop
 from poruchenie.watch import (
+    CHECK_LINK_TEXT,
+    CHECK_PAYMENT_TEXT,
+    CHECK_RECEIPT_TEXT,
     MONEY_RECEIVED_TEXT,
     PAID_TEXT,
     PAYMENT_POLLS,
     RECEIPT_POLLS,
     Message,
     PaymentWatch,
+    View,
     WatchError,
     Watchlist,
     next_poll,
@@ -26,17 +34,53 @@ SHOP = load_shop(Path(__file__).resolve().parents[1] / "data" / "shops" / "flowe
 NOON_MSK = datetime(2026, 12, 5, 9, 0, tzinfo=UTC)
 PAID_AT = timedelta(seconds=40)
 RECEIPT_AT = timedelta(seconds=70)
+MANDATE = "M-0000000001"
+CART = price_cart(SHOP, [CartItem("rose-11", 3), CartItem("card-text", 1)])
+ARGUMENTS: dict[str, Any] = payment_arguments(MANDATE, CART, Customer(email="buyer@example.com"), SHOP)
 
 Status = Callable[[timedelta], str | None]
 Log = list[tuple[timedelta, Message]]
 
 
-def _watch(start: datetime = NOON_MSK) -> PaymentWatch:
-    return PaymentWatch("pay-1", "M-0000000001", start, SHOP.policy, SHOP.utc_offset_hours)
+def _expected(payment_id: str = "pay-1", mandate_id: str = MANDATE) -> Expected:
+    return Expected.of(payment_id, mandate_id, ARGUMENTS)
 
 
-def _reader(status: Status, elapsed: timedelta) -> Callable[[str], str | None]:
-    return lambda _payment_id: status(elapsed)
+def _watch(start: datetime = NOON_MSK, payment_id: str = "pay-1") -> PaymentWatch:
+    return PaymentWatch(_expected(payment_id), start, SHOP.policy, SHOP.utc_offset_hours)
+
+
+def _payment(status: str, payment_id: str = "pay-1", **changes: Any) -> dict[str, Any]:
+    """Платёж так, как его отдаёт get_payment: по аргументам, ушедшим в create_payment."""
+    return {
+        "id": payment_id,
+        "status": status,
+        "amount": dict(ARGUMENTS["amount"]),
+        "description": ARGUMENTS["description"],
+        "created_at": "2026-12-05T09:00:00.000Z",
+    } | changes
+
+
+def _receipt(status: str, payment_id: str = "pay-1", **changes: Any) -> dict[str, Any]:
+    """Чек прихода так, как его отдаёт get_receipts: количество — число с точкой, оплата — картой."""
+    receipt = ARGUMENTS["receipt"]
+    return {
+        "id": "rcpt-1",
+        "type": "payment",
+        "payment_id": payment_id,
+        "status": status,
+        "items": [item | {"quantity": float(item["quantity"])} for item in receipt["items"]],
+        "tax_system_code": receipt["tax_system_code"],
+        "settlements": [{"type": "cashless", "amount": dict(ARGUMENTS["amount"])}],
+    } | changes
+
+
+def _payment_reader(status: Status, elapsed: timedelta) -> Callable[[str], View | None]:
+    return lambda payment_id: None if (s := status(elapsed)) is None else _payment(s, payment_id)
+
+
+def _receipt_reader(status: Status, elapsed: timedelta) -> Callable[[str], Sequence[View] | None]:
+    return lambda payment_id: [] if (s := status(elapsed)) is None else [_receipt(s, payment_id)]
 
 
 def _drive(watch: PaymentWatch, payment: Status, receipt: Status, until: timedelta, start: datetime) -> Log:
@@ -45,10 +89,17 @@ def _drive(watch: PaymentWatch, payment: Status, receipt: Status, until: timedel
     moment = start
     while moment <= start + until and not watch.done:
         elapsed = moment - start
-        messages = run_once(watch, moment, _reader(payment, elapsed), _reader(receipt, elapsed))
+        messages = run_once(
+            watch, moment, _payment_reader(payment, elapsed), _receipt_reader(receipt, elapsed)
+        )
         log += [(elapsed, m) for m in messages]
         moment += timedelta(seconds=1)
     return log
+
+
+def _plain(text: str) -> str:
+    """Суммы в сообщениях — с неразрывными пробелами; для сравнения с образцом — обычные."""
+    return text.replace("\xa0", " ")
 
 
 def _buyer(log: Log) -> list[str]:
@@ -149,19 +200,38 @@ def test_unpaid_is_never_claimed_without_a_fresh_read() -> None:
 def test_repeated_status_sends_nothing() -> None:
     watch = _watch()
     moment = NOON_MSK + PAID_AT
-    assert [m.kind for m in watch.observe_payment("succeeded", moment)] == ["money_received"]
-    assert watch.observe_payment("succeeded", moment + timedelta(seconds=3)) == []
+    assert [m.kind for m in watch.observe_payment(_payment("succeeded"), moment)] == ["money_received"]
+    assert watch.observe_payment(_payment("succeeded"), moment + timedelta(seconds=3)) == []
 
 
 def test_unknown_status_goes_to_owner_only() -> None:
-    messages = _watch().observe_payment("weird_state", NOON_MSK + timedelta(seconds=3))
+    messages = _watch().observe_payment(_payment("weird_state"), NOON_MSK + timedelta(seconds=3))
     assert [(m.to, m.kind) for m in messages] == [("owner", "unknown_status")]
     assert "weird_state" in messages[0].text
 
 
-def test_empty_ids_are_rejected() -> None:
-    with pytest.raises(WatchError):
-        PaymentWatch("", "M-0000000001", NOON_MSK, SHOP.policy, SHOP.utc_offset_hours)
+def test_unknown_receipt_status_goes_to_owner_only() -> None:
+    watch = _watch()
+    watch.observe_payment(_payment("succeeded"), NOON_MSK + PAID_AT)
+    messages = watch.observe_receipts([_receipt("weird_state")], NOON_MSK + RECEIPT_AT)
+    assert [(m.to, m.kind) for m in messages] == [("owner", "unknown_status")]
+    assert watch.stage == "money_received"
+
+
+def test_canceled_receipt_stops_the_watch_without_paid() -> None:
+    watch = _watch()
+    watch.observe_payment(_payment("succeeded"), NOON_MSK + PAID_AT)
+    messages = watch.observe_receipts([_receipt("canceled")], NOON_MSK + RECEIPT_AT)
+    assert [(m.to, m.kind) for m in messages] == [("owner", "indeterminate")]
+    assert "canceled" in messages[0].text
+    assert watch.stage == "indeterminate"
+
+
+def test_ids_are_required() -> None:
+    with pytest.raises(ReconcileError):
+        _expected(payment_id="")
+    with pytest.raises(ReconcileError):
+        _expected(mandate_id="")
 
 
 @pytest.mark.parametrize(
@@ -183,27 +253,152 @@ def test_receipt_polls_start_at_twenty_seconds() -> None:
 
 
 def test_watchlist_runs_every_open_payment_and_drops_finished_ones() -> None:
-    paid = PaymentWatch("pay-paid", "M-0000000001", NOON_MSK, SHOP.policy, SHOP.utc_offset_hours)
-    unpaid = PaymentWatch("pay-open", "M-0000000002", NOON_MSK, SHOP.policy, SHOP.utc_offset_hours)
+    paid = _watch(payment_id="pay-paid")
+    unpaid = _watch(payment_id="pay-open")
     watchlist = Watchlist()
     watchlist.add(paid)
     watchlist.add(unpaid)
     with pytest.raises(WatchError, match="ALREADY_WATCHED"):
         watchlist.add(paid)
 
-    def payment(payment_id: str) -> str:
-        return "succeeded" if payment_id == "pay-paid" and moment - NOON_MSK >= PAID_AT else "pending"
+    def payment(payment_id: str) -> View:
+        money = payment_id == "pay-paid" and moment - NOON_MSK >= PAID_AT
+        return _payment("succeeded" if money else "pending", payment_id)
 
-    def receipt(_payment_id: str) -> str | None:
-        return "succeeded" if moment - NOON_MSK >= RECEIPT_AT else None
+    def receipts(payment_id: str) -> list[View]:
+        return [_receipt("succeeded", payment_id)] if moment - NOON_MSK >= RECEIPT_AT else []
 
     log: list[tuple[str, str]] = []
     moment = NOON_MSK
     while (due := watchlist.due(moment)) is not None and due - NOON_MSK < timedelta(hours=2):
         moment = max(due, moment + timedelta(seconds=1))
-        sent = watchlist.run(moment, payment, receipt)
+        sent = watchlist.run(moment, payment, receipts)
         log += [(watch.payment_id, message.kind) for watch, message in sent]
     assert [kind for pid, kind in log if pid == "pay-paid"] == ["money_received", "paid"]
     assert [kind for pid, kind in log if pid == "pay-open"][:2] == ["reminder", "offer_new_link"]
     assert paid not in watchlist.open
     assert watchlist.due(moment) is None or unpaid in watchlist.open
+
+
+# Сверка с поручением: статус succeeded ещё не значит «оплачен этот заказ этим чеком».
+
+
+def _paid_then(receipt: View) -> tuple[PaymentWatch, list[Message]]:
+    """Деньги пришли, затем касса показала `receipt` как зарегистрированный чек."""
+    watch = _watch()
+    assert [m.kind for m in watch.observe_payment(_payment("succeeded"), NOON_MSK + PAID_AT)] == [
+        "money_received"
+    ]
+    return watch, watch.observe_receipts([receipt], NOON_MSK + RECEIPT_AT)
+
+
+def _wrong_price() -> View:
+    items = _receipt("succeeded")["items"]
+    return _receipt(
+        "succeeded", items=[items[0] | {"amount": {"value": "249.00", "currency": "RUB"}}, items[1]]
+    )
+
+
+def test_receipt_that_differs_from_the_mandate_is_never_paid() -> None:
+    watch, messages = _paid_then(_wrong_price())
+    assert [(m.to, m.kind) for m in messages] == [("buyer", "mismatch"), ("owner", "mismatch")]
+    buyer, owner = messages
+    assert buyer.text == CHECK_RECEIPT_TEXT
+    assert "Оплачено" not in buyer.text
+    assert owner.text.startswith(f"Платёж pay-1 (поручение {MANDATE}): чек не совпадает с поручением")
+    assert "позиция «11 красных роз»: цена 249 ₽ вместо 2 490 ₽" in _plain(owner.text)
+    assert "чеком коррекции" in owner.text
+    assert watch.stage == "mismatch"
+    assert watch.done
+    with pytest.raises(WatchError, match="FINISHED"):
+        watch.next_check(NOON_MSK + RECEIPT_AT)
+
+
+@pytest.mark.parametrize(
+    ("change", "found"),
+    [
+        ({"payment_id": "pay-2"}, "чек по платежу pay-2, а не pay-1"),
+        ({"tax_system_code": 1}, "система налогообложения 1 вместо 2"),
+        (
+            {"settlements": [{"type": "prepayment", "amount": {"value": "7620.00", "currency": "RUB"}}]},
+            "не безналичная",
+        ),
+        (
+            {"settlements": [{"type": "cashless", "amount": {"value": "7000.00", "currency": "RUB"}}]},
+            "оплата в чеке",
+        ),
+    ],
+)
+def test_receipt_fields_beyond_items_are_checked(change: dict[str, Any], found: str) -> None:
+    watch, messages = _paid_then(_receipt("succeeded", **change))
+    assert [m.kind for m in messages] == ["mismatch", "mismatch"]
+    assert found in messages[1].text
+    assert watch.stage == "mismatch"
+
+
+def test_payment_for_another_sum_stops_before_the_buyer_pays() -> None:
+    watch = _watch()
+    wrong = _payment("pending", amount={"value": "76.20", "currency": "RUB"})
+    messages = watch.observe_payment(wrong, NOON_MSK + timedelta(seconds=3))
+    assert [(m.to, m.kind) for m in messages] == [("buyer", "mismatch"), ("owner", "mismatch")]
+    assert messages[0].text == CHECK_LINK_TEXT
+    assert "сумма платежа 76,20 ₽ вместо 7 620 ₽" in _plain(messages[1].text)
+    assert "денег по нему пока нет" in messages[1].text
+    assert watch.stage == "mismatch"
+    assert run_once(watch, NOON_MSK + timedelta(minutes=30), _fail_payment, _fail_receipts) == []
+
+
+def test_money_on_a_payment_without_the_mandate_code_is_not_this_order() -> None:
+    watch = _watch()
+    stranger = _payment("succeeded", description="Поручение M-0000000777: 11 красных роз и ещё 1")
+    messages = watch.observe_payment(stranger, NOON_MSK + PAID_AT)
+    assert [m.text for m in messages if m.to == "buyer"] == [CHECK_PAYMENT_TEXT]
+    assert f"в описании платежа нет кода поручения {MANDATE}" in messages[1].text
+    assert "деньги поступили" in messages[1].text
+    assert all(m.kind != "money_received" for m in messages)
+
+
+def test_mismatch_alert_comes_once() -> None:
+    watch = _watch()
+    wrong = _payment("pending", id="pay-9")
+    assert len(watch.observe_payment(wrong, NOON_MSK + timedelta(seconds=3))) == 2
+    assert watch.observe_payment(wrong, NOON_MSK + timedelta(seconds=6)) == []
+    assert watch.observe_receipts([_wrong_price()], NOON_MSK + RECEIPT_AT) == []
+    assert watch.tick(NOON_MSK + timedelta(hours=2)) == []
+
+
+def test_second_receipt_and_refund_receipt_do_not_hide_the_first() -> None:
+    settled = _receipt(
+        "succeeded",
+        id="rcpt-2",
+        items=[item | {"payment_mode": "full_payment"} for item in _receipt("succeeded")["items"]],
+        settlements=[{"type": "prepayment", "amount": {"value": "7620.00", "currency": "RUB"}}],
+    )
+    refund = _receipt("succeeded", id="rcpt-3", type="refund")
+    watch = _watch()
+    watch.observe_payment(_payment("succeeded"), NOON_MSK + PAID_AT)
+    messages = watch.observe_receipts([refund, settled, _receipt("succeeded")], NOON_MSK + RECEIPT_AT)
+    assert [m.kind for m in messages] == ["paid"]
+
+
+def test_only_a_refund_receipt_is_not_a_payment_receipt() -> None:
+    watch = _watch()
+    watch.observe_payment(_payment("succeeded"), NOON_MSK + PAID_AT)
+    assert watch.observe_receipts([_receipt("succeeded", type="refund")], NOON_MSK + RECEIPT_AT) == []
+    assert watch.stage == "money_received"
+
+
+def test_pending_receipt_is_not_reconciled_yet() -> None:
+    watch = _watch()
+    watch.observe_payment(_payment("succeeded"), NOON_MSK + PAID_AT)
+    pending = _receipt("pending", items=[])
+    assert watch.observe_receipts([pending], NOON_MSK + RECEIPT_AT) == []
+    assert watch.stage == "money_received"
+
+
+def _fail_payment(_payment_id: str) -> View | None:
+    raise AssertionError("законченное наблюдение не читает платёж")
+
+
+def _fail_receipts(_payment_id: str) -> Sequence[View] | None:
+    raise AssertionError("законченное наблюдение не читает чеки")
