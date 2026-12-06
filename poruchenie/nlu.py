@@ -86,6 +86,10 @@ LIST_MARKS = frozenset({",", "и", "или", "ни"})  # «без лилий, р
 MODIFIER = (*ADJECTIVE, "ей", "ыми", "ими")  # «без белых лилий»: прилагательное не из каталога
 ACCUSATIVE = ("у", "ю")  # «без эвкалипта и вазу»: «вазу» — уже не после «без»
 COUNTERS = ("букет", "букетик", "штука", "штучка", "пачка", "упаковка", "порция", "кусок", "набор")
+# Поправка времени: «не к 10, а к 12», «не в 10:30, а в 11», «не до 18 часов, а до 20».
+TIME_PREPOSITIONS = frozenset({"к", "в", "до", "на", "с"})
+TIME_WORDS = ("утр", "вечер", "дня", "ноч", "час")
+BRIDGE = frozenset({",", ":", "—", "-", "но", "только", "лишь"})  # «розы, но не 11, а 25»
 NUMBER_WORDS = {
     word: int(value)
     for value, *words in (
@@ -555,6 +559,148 @@ def _exclusion_start(tokens: list[re.Match[str]], i: int) -> tuple[int, bool] | 
     return None
 
 
+def _counted(index: _Index, tokens: list[re.Match[str]], k: int) -> int:
+    """Индекс за словами товара с позиции k: «роз», «красных роз», «букета пионов», «шт»."""
+    while k < len(tokens) and _goods(index, tokens, k):
+        k += 1
+    return k
+
+
+def _goods(index: _Index, tokens: list[re.Match[str]], k: int) -> bool:
+    """Слово товара: из каталога, счётное («букета», «шт») или прилагательное перед словом каталога."""
+    word = _word(tokens[k])
+    if not word:
+        return False
+    if index.material(word) or _is_counter(word):
+        return True
+    return word not in STOP and word.endswith(MODIFIER) and _ahead(index, tokens, k + 1)
+
+
+class _Said:
+    """Реплика словами-токенами: где кончается количество с товаром или время с предлогом."""
+
+    def __init__(self, index: _Index, text: str) -> None:
+        self.index = index
+        self.text = text
+        self.tokens = list(_TOKEN.finditer(text))
+
+    def word(self, k: int) -> str:
+        return _word(self.tokens[k]) if k < len(self.tokens) else ""
+
+    def number(self, k: int) -> bool:
+        return k < len(self.tokens) and self.tokens[k].lastgroup == "num"
+
+    def between(self, start: int, end: int) -> str:
+        return self.text[self.tokens[start].start() : self.tokens[end - 1].end()] if end > start else ""
+
+    def counted(self, k: int) -> int | None:
+        """За «11 роз», «25», «2 букета пионов»; None — с позиции k нет числа."""
+        return _counted(self.index, self.tokens, k + 1) if self.number(k) else None
+
+    def moment(self, k: int) -> int | None:
+        """За «к 10», «в 10:30», «до 18 часов», «на 6 декабря», «6 декабря»; None — здесь не время."""
+        if self.number(k) and self.word(k + 1) in MONTHS:
+            return k + 2
+        if self.word(k) not in TIME_PREPOSITIONS or not self.number(k + 1):
+            return None
+        k += 2
+        if k + 1 < len(self.tokens) and self.tokens[k][0] in ":." and self.number(k + 1):
+            k += 2
+        return k + 1 if self.word(k).startswith(TIME_WORDS) or self.word(k) in MONTHS else k
+
+    def month(self, start: int, end: int) -> str:
+        """Месяц внутри времени: «декабря» из «на 5 декабря»; нет — пустая строка."""
+        return next((self.word(k) for k in range(start, end) if self.word(k) in MONTHS), "")
+
+    def named_before(self, i: int, floor: int) -> int | None:
+        """Слово каталога прямо перед поправкой: «розы» в «розы, но не 11, а 25»; нет — None.
+
+        Назад — не дальше `floor`: слово, которое уже переписала прошлая поправка, не берётся.
+        """
+        k = i - 1
+        while k >= floor and (self.tokens[k][0] in BRIDGE or self.word(k) in BRIDGE):
+            k -= 1
+        return k if k >= floor and self.index.material(self.word(k)) else None
+
+
+def _replacement(said: _Said, i: int, floor: int) -> tuple[int, int, str] | None:
+    """Поправка с «не» на позиции i: начало, конец и что читать вместо неё; None — не поправка.
+
+    Отменённое и новое — одного рода: количество на количество, время на время. «Не к 10, а 25 роз»
+    и «не 11 роз, а к 12» — не поправки, а две разные мысли; их читают обычные правила.
+    """
+    moment = said.moment(i + 1)
+    old = moment or said.counted(i + 1)
+    if old is None:
+        return None
+    k = old + (old < len(said.tokens) and said.tokens[old][0] == ",")
+    if said.word(k) != "а":
+        return None
+    return _new_count(said, i, old, k, floor) if moment is None else _new_time(said, i, old, k)
+
+
+def _new_count(said: _Said, i: int, old: int, k: int, floor: int) -> tuple[int, int, str] | None:
+    """«Не 11 роз, а 25»: «не» на позиции i, отменённое кончается на old, «а» — на k."""
+    new = said.counted(k + 1)
+    if new is None or said.moment(k + 1) is not None:
+        return None
+    fresh = said.between(k + 1, new)
+    if new > k + 2:  # «не 11, а 25 роз»
+        return i, new, fresh
+    if old > i + 2:  # «не 11 роз, а 25»: слова товара — от отменённого
+        return i, new, f"{fresh} {said.between(i + 2, old)}"
+    # «Розы, но не 11, а 25»: товар назван до поправки и переписывается вместе с ней — «25 роз».
+    named = said.named_before(i, floor)
+    return (i, new, fresh) if named is None else (named, new, f"{fresh} {said.word(named)}")
+
+
+def _new_time(said: _Said, i: int, old: int, k: int) -> tuple[int, int, str] | None:
+    """«Не к 10, а к 12»: «не» на позиции i, отменённое кончается на old, «а» — на k."""
+    timed = said.moment(k + 1)
+    new = timed or (k + 2 if said.number(k + 1) and said.counted(k + 1) == k + 2 else None)
+    if new is None:
+        return None
+    fresh = said.between(k + 1, new)
+    if timed is None and said.word(i + 1) in TIME_PREPOSITIONS:  # «не к 10, а 12»: предлог — тоже
+        fresh = f"{said.word(i + 1)} {fresh}"
+    if not said.month(k + 1, new):  # «не на 5 декабря, а на 6»: месяц — от отменённого
+        fresh = f"{fresh} {said.month(i + 1, old)}".strip()
+    return i, new, fresh
+
+
+def _retraction(said: _Said, i: int) -> tuple[int, int, str] | None:
+    """«25 роз, а не 11» и «к 12, а не к 10»: отменённое после «а не» не читается."""
+    if said.word(i) != "а" or said.word(i + 1) != "не":
+        return None
+    end = said.moment(i + 2) or said.counted(i + 2)
+    return None if end is None else (i, end, SEP)
+
+
+def _corrections(index: _Index, text: str) -> str:
+    """Покупатель поправил себя: отменённое количество или время не читается.
+
+    «Не 11 роз, а 25» → «25 роз»: без слов товара у нового числа остаются слова отменённого.
+    «Розы, но не 11, а 25» → «25 роз». «25 роз, а не 11» → «25 роз».
+    «Не к 10, а к 12» → «к 12», «не к 10, а 12» → «к 12», «не на 5 декабря, а на 6» → «на 6 декабря».
+    Число или предлог со временем нужны сразу за «не»: «не дороже 3000» и «не 2 раза, а 3» сюда не
+    попадают — бюджет и повтор читают свои правила.
+    """
+    said = _Said(index, text)
+    edits: list[tuple[int, int, str]] = []
+    i = floor = 0
+    while i < len(said.tokens):
+        found = _replacement(said, i, floor) if said.word(i) == "не" else _retraction(said, i)
+        if found is None:
+            i += 1
+            continue
+        start, end, fresh = found
+        edits.append((said.tokens[start].start(), said.tokens[end - 1].end(), fresh))
+        i = floor = end
+    for start, end, fresh in reversed(edits):
+        text = text[:start] + fresh + text[end:]
+    return text
+
+
 def _exclusions(index: _Index, text: str) -> tuple[str, tuple[str, ...]]:
     """Вырезает из реплики исключения и возвращает остаток и исключённое словами каталога.
 
@@ -645,9 +791,7 @@ def _picks(
         if mention.alt and picks:
             before, qty, _ = picks.pop()
             options, exact = tuple(dict.fromkeys(before + options)), False
-        if budget is not None:
-            options = tuple(s for s in options if shop.catalog[s].price * qty <= budget) or options
-        picks.append((options, qty, exact))
+        picks.append((_within(shop, options, qty, budget), qty, exact))
     lines: dict[str, int] = {}
     choices: list[Choice] = []
     for options, qty, exact in picks:
@@ -657,6 +801,28 @@ def _picks(
             choices.append(Choice(options, qty))
     kept = tuple(c for c in choices if not set(c.options) & lines.keys())
     return tuple(Line(sku, qty) for sku, qty in lines.items()), kept, _unique(conflicts)
+
+
+def _within(shop: Shop, options: tuple[str, ...], qty: int, budget: Decimal | None) -> tuple[str, ...]:
+    """Варианты, что помещаются в бюджет по цене каталога; не помещается ни один — все (`nearest`)."""
+    if budget is None:
+        return options
+    return tuple(sku for sku in options if shop.catalog[sku].price * qty <= budget) or options
+
+
+def afford(shop: Shop, intent: Intent) -> Intent:
+    """Бюджет разговора отсеивает и варианты из других реплик: «букет до 3000», потом «давайте розы».
+
+    Разбор одной реплики видит только её бюджет; после `merge` бюджет — из последней реплики, где он
+    был, и выбор «11 роз или 25 роз» за 4 990 ₽ при бюджете 3 000 ₽ сужается до того, что в него входит.
+    Оставшийся один вариант не берётся молча: «а розы есть?» — вопрос, а не заказ. Его предлагают,
+    и «да» берёт его (`offered`).
+    """
+    budget = intent.budget
+    if budget is None or not intent.choices:
+        return intent
+    narrowed = (replace(c, options=_within(shop, c.options, c.qty, budget)) for c in intent.choices)
+    return replace(intent, choices=tuple(dict.fromkeys(narrowed)))
 
 
 def _unique(conflicts: list[Conflict]) -> tuple[Conflict, ...]:
@@ -733,6 +899,7 @@ class _Parser:
         self.text = pattern.sub(lambda m: SEP if rule(m) else m[0], self.text)
 
     def run(self) -> Intent:
+        self.text = _corrections(self.index, self.text)
         for code in self.shop.policy.promos:  # промокод — только из правил магазина
             pattern = re.compile(rf"(?<![a-zа-я0-9]){re.escape(_norm(code))}(?![a-zа-я0-9])")
             if self.promo is None and pattern.search(self.text):
@@ -954,7 +1121,7 @@ def exclude(shop: Shop, intent: Intent) -> Intent:
         conflicts += [blocked[sku] for sku in choice.options if sku in blocked]
         options = tuple(sku for sku in choice.options if sku not in blocked)
         if options:
-            choices.append(Choice(options, choice.qty))
+            choices.append(replace(choice, options=options))
     i = replace(intent, lines=lines, choices=tuple(choices), conflicts=_unique(conflicts))
     return replace(i, missing=missing(i.lines, i.choices, i.fulfillment, address=i.address, when=i.when))
 
@@ -1031,6 +1198,15 @@ ACCEPT = re.compile(rf"(?i)\s*(?:{_YES})(?:[\s,]+(?:{_YES}|{_YES_TAIL}))*\s*[.!)
 def accepts(text: str) -> bool:
     """«Да», «подойдёт», «давайте ближайший» — согласие целиком; «да, но подешевле» — уже нет."""
     return ACCEPT.fullmatch(text) is not None
+
+
+def offered(shop: Shop, intent: Intent) -> Line | None:
+    """Что берёт «да»: единственный вариант уточнения («11 красных роз или другое?») или ближайший
+    к бюджету, когда в него не помещается ни один (`nearest`)."""
+    if len(intent.choices) == 1 and len(intent.choices[0].options) == 1:
+        choice = intent.choices[0]
+        return Line(choice.options[0], choice.qty)
+    return nearest(shop, intent)
 
 
 def nearest(shop: Shop, intent: Intent) -> Line | None:

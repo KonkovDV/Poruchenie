@@ -11,15 +11,18 @@ from hypothesis import strategies as st
 
 from poruchenie import nlu
 from poruchenie.nlu import (
+    Choice,
     Intent,
     Line,
     When,
     accepts,
+    afford,
     check,
     clarify,
     exclude,
     merge,
     nearest,
+    offered,
     parse,
     suggest,
 )
@@ -374,6 +377,74 @@ def test_nothing_in_budget_is_said_and_the_nearest_is_named() -> None:
 )
 def test_consent_is_a_whole_message(text: str, yes: bool) -> None:
     assert accepts(text) is yes
+
+
+def test_the_budget_of_an_earlier_message_narrows_a_later_choice() -> None:
+    """«Букет до 3000», потом «давайте розы»: 25 роз за 4 990 ₽ не предлагаются, «да» берёт 11 роз."""
+    flowers = SHOPS["flowers"]
+    roses = merge(parse(flowers, "букет до 3000 к утру", now=NOW), parse(flowers, "давайте розы", now=NOW))
+    assert [c.options for c in roses.choices] == [("rose-11", "rose-25")]  # реплика не видит чужой бюджет
+    narrowed = afford(flowers, roses)
+    assert narrowed.choices == (Choice(("rose-11",), 1),) and narrowed.lines == ()  # вопрос — не заказ
+    assert clarify(flowers, narrowed)[0] == "Что выбрать: «11 красных роз» или другое?"
+    assert offered(flowers, narrowed) == Line("rose-11", 1)
+    assert offered(flowers, roses) is None  # из двух вариантов «да» не выбирает
+    assert offered(flowers, parse(flowers, "пионы до 1000", now=NOW)) == Line("peony-7", 1)  # ближайший
+    plain = parse(flowers, "давайте розы", now=NOW)
+    assert afford(flowers, plain) == plain  # без бюджета выбор не сужается
+
+
+# --- Поправки покупателя: «не 11 роз, а 25», «не к 10, а к 12» ---------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "items", "when"),
+    [
+        ("только не 11 роз, а 25", "rose-25×1", ""),
+        ("не 11 роз а 25", "rose-25×1", ""),
+        ("не 11, а 25 роз", "rose-25×1", ""),
+        ("не 25, а 11 роз", "rose-11×1", ""),
+        ("розы, но не 11, а 25", "rose-25×1", ""),
+        ("пионы: не 7, а 15", "peony-15×1", ""),
+        ("хочу 11 роз и вазу, но не 2, а 3", "rose-11×1, vase-glass×3", ""),
+        ("25 роз, а не 11 роз к утру", "rose-25×1", "06.12.2026 –09:00"),
+        ("11 роз, доставка не к 10, а к 12", "rose-11×1", "06.12.2026 –12:00"),
+        ("11 роз, доставка завтра не к 10, а 12", "rose-11×1", "06.12.2026 –12:00"),
+        ("11 роз к 12, а не к 10", "rose-11×1", "06.12.2026 –12:00"),
+        ("11 роз не на 5 декабря, а на 6", "rose-11×1", "06.12.2026"),
+        ("11 роз не 7 декабря, а 8 к утру", "rose-11×1", "08.12.2026 –09:00"),
+    ],
+)
+def test_a_correction_cancels_what_it_corrects(text: str, items: str, when: str) -> None:
+    """«Не 11 роз, а 25» — 25 роз, а не выбор из двух; «не к 10, а 12» — к 12, а не к 10."""
+    got = brief(parse(SHOPS["flowers"], text, now=NOW))
+    assert (got["items"], got["choose"], got["when"]) == (items, "", when)
+
+
+def test_a_corrected_count_the_catalog_lacks_is_asked_not_rounded() -> None:
+    """«Тюльпаны, но не 15, а 25»: 25 тюльпанов в каталоге нет — вопрос, а не молча 15."""
+    intent = parse(SHOPS["flowers"], "тюльпаны, но не 15, а 25", now=NOW)
+    assert intent.lines == () and [c.options for c in intent.choices] == [("tulip-15",)]
+
+
+def test_a_corrected_budget_is_the_new_one() -> None:
+    intent = parse(SHOPS["flowers"], "бюджет не 3000, а 5000, пионы", now=NOW)
+    assert intent.budget == Decimal(5000) and intent.lines == (Line("peony-7", 1),)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "не дороже 3000 пионы",
+        "давайте не пионы, а тюльпаны",
+        "не 5 минут, а 10",
+        "не к 10, а 25 роз",
+        "не 11 роз, а к 12",
+    ],
+)
+def test_not_every_not_is_a_correction(text: str) -> None:
+    """«Не дороже 3000» — бюджет; количество и время друг друга не поправляют — это две мысли."""
+    assert nlu._corrections(nlu._index(SHOPS["flowers"]), text) == text
 
 
 # --- «без лилий»: исключения покупателя --------------------------------------------------------

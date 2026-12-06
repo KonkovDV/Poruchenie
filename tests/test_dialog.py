@@ -671,6 +671,28 @@ def test_nothing_in_budget_is_said_and_a_yes_takes_the_nearest() -> None:
     assert "выше вашего бюджета" in reply.text and CONFIRM in reply.buttons
 
 
+def test_a_budget_said_earlier_narrows_the_choice_and_a_yes_takes_what_is_left() -> None:
+    stand = Stand(model=False)
+    stand.dialog.hear("букет до 3000 к утру")
+    reply = stand.dialog.hear("давайте розы")
+    assert reply.text.startswith("Что выбрать: «11 красных роз» или другое?") and "микс" not in reply.text
+    stand.dialog.hear("да")
+    reply = stand.dialog.hear("доставка, ул. Садовая, д. 5, чек на anna@example.ru")
+    assert stand.dialog.cart is not None and [line.sku for line in stand.dialog.cart.lines] == ["rose-11"]
+    assert CONFIRM in reply.buttons
+
+
+def test_a_correction_in_the_chat_replaces_the_count_and_the_time() -> None:
+    stand = Stand(model=False)
+    stand.dialog.hear("11 роз, доставка завтра к 9 на ул. Садовая, д. 5, чек на anna@example.ru")
+    reply = stand.dialog.hear("только не 11 роз, а 25")
+    assert stand.dialog.cart is not None and [line.sku for line in stand.dialog.cart.lines] == ["rose-25"]
+    assert CONFIRM in reply.buttons
+    stand.dialog.hear("не к 9, а к 12")
+    when = stand.dialog.intent.when
+    assert when is not None and when.end is not None and f"{when.end:%H:%M}" == "12:00"
+
+
 # --- Промокод: только из слов покупателя и разовый (аудит, раунд 1, M-5) ---------------------
 
 

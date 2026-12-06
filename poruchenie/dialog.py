@@ -470,12 +470,13 @@ class Dialog:
         if heard := self.shop.jargon.found(text):  # словарь покупателя: что услышано и во что превращено
             pairs: list[JsonValue] = [[self.conversation.vault.mask(said), to] for said, to in heard]
             self._log("nlu.jargon", {"pairs": pairs}, now)
-        offer = nlu.nearest(self.shop, self.intent)
+        offer = nlu.offered(self.shop, self.intent)
         if offer is not None and not (latest.lines or latest.choices) and nlu.accepts(text):
-            latest = replace(latest, lines=(offer,))  # «подойдёт» на вопрос о ближайшем к бюджету варианте
+            latest = replace(latest, lines=(offer,))  # «подойдёт» на единственный или ближайший вариант
         merged = nlu.merge(self.intent, latest, add=ADDING.search(text) is not None)
         self._fresh = tuple(p for p in merged.exclusions if p not in self.intent.exclusions)
-        self.intent = nlu.exclude(self.shop, merged)  # «без вазы» после «и вазу» убирает вазу из заказа
+        # «Без вазы» после «и вазу» убирает вазу из заказа; бюджет прошлой реплики сужает новый выбор.
+        self.intent = nlu.afford(self.shop, nlu.exclude(self.shop, merged))
         self.conversation.add_user(inbound.text)
         self._terms_changed()  # после add_user: адрес из этой реплики уже в хранилище меток
         tokens, rub = self.conversation.tokens, self.conversation.rub
