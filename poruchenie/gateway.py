@@ -89,7 +89,9 @@ class Intent:
     positions: tuple[str, ...] = ()  # у возврата — какие позиции заказа он возвращает
     approved_by: tuple[str, ...] = ()  # у возврата — кто из людей его подтвердил
     note: str = ""  # у возврата после срока магазина — почему всё же возвращаем, целиком
-    buyer: str = ""  # у возврата — отпечаток контакта покупателя из чека: потолок на покупателя
+    # У платежа — отпечаток покупателя (канал и номер в нём): барьер «один неясный платёж на покупателя».
+    # У возврата — отпечаток контакта покупателя из чека: потолок возвратов на покупателя.
+    buyer: str = ""
     nonce: str = ""  # у возврата — одноразовый номер одобрения: второй возврат по нему не уйдёт
     digest: str = ""  # у возврата — отпечаток одобренного: сумма, позиции, признак расчёта, что уже вернули
 
@@ -414,6 +416,27 @@ class Ledger:
     def busy(self, order: str) -> bool:
         return any(op.state in OPEN_STATES for op in self.operations.get(order, []))
 
+    def buyer_busy(self, buyer: str, *, besides: str = "") -> Operation | None:
+        """Платёж покупателя по другому заказу — в пути, с неизвестным исходом или на решении владельца.
+
+        Пока такой есть, нового платежа покупателю не создаём: оплати он оба — деньги списались бы
+        дважды. Покупатель без отпечатка (старые записи журнала) барьера не знает.
+        """
+        if not buyer:
+            return None
+        return next(
+            (
+                operation
+                for order, operations in self.operations.items()
+                if order != besides
+                for operation in operations
+                if operation.intent.kind == "payment"
+                and operation.intent.buyer == buyer
+                and operation.state in OPEN_STATES
+            ),
+            None,
+        )
+
     def known(self, order: str) -> frozenset[str]:
         return frozenset(op.object_id for op in self.operations.get(order, []) if op.object_id)
 
@@ -426,6 +449,12 @@ class Ledger:
         if self.busy(order):
             raise GatewayError(
                 "ORDER_BUSY", "по заказу есть операция в пути, с неизвестным исходом или на решении владельца"
+            )
+        if intent.kind == "payment" and (other := self.buyer_busy(intent.buyer, besides=order)) is not None:
+            raise GatewayError(
+                "BUYER_BUSY",
+                f"у покупателя есть платёж по поручению {other.order}, исход которого ещё не ясен: "
+                "новый — когда станет ясно, чем кончился прежний",
             )
         if intent.kind == "payment" and any(
             op.intent.kind == "payment" and op.state == "ok" for op in self.operations.get(order, [])

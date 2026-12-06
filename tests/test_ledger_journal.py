@@ -217,6 +217,21 @@ def test_mandate_pays_once_even_after_restart(tmp_path: Path) -> None:
         ledger.begin(marker, intent)
 
 
+def test_buyer_barrier_survives_a_restart(tmp_path: Path) -> None:
+    """Процесс упал после отправки платежа: после перезапуска тот же покупатель второго не получит."""
+    stand = Stand(tmp_path / "journal.db")
+    first, second = new_mandate_id(), new_mandate_id()
+    operation = stand.ledger.begin(
+        first, Intent("payment", first, stand.cart.total, stand.clock.now(), buyer="b1")
+    )
+    stand.ledger.sent(operation)
+    ledger = stand.restart()  # «отправлено» без ответа → исход неизвестен
+    assert ledger.of(first)[0].state == "unknown"
+    with pytest.raises(GatewayError, match="BUYER_BUSY"):
+        ledger.begin(second, Intent("payment", second, stand.cart.total, stand.clock.now(), buyer="b1"))
+    assert ledger.begin(second, Intent("payment", second, stand.cart.total, stand.clock.now(), buyer="b2"))
+
+
 def test_who_approved_a_refund_survives_restart(tmp_path: Path) -> None:
     stand = Stand(tmp_path / "journal.db")
     assert stand.press(Selection(delivery=True)).status == "done"

@@ -174,6 +174,30 @@ def test_no_new_money_while_an_operation_is_open_or_unknown() -> None:
     assert stand.ledger.begin("order-1", intent).state == "intent"
 
 
+def test_an_unclear_payment_blocks_a_new_payment_of_the_same_buyer_only() -> None:
+    """Пока исход платежа покупателя не ясен, второго ему не создаём: оплати он оба — списание дважды."""
+    stand = Stand()
+    now = stand.clock.now()
+
+    def payment(order: str, buyer: str) -> Intent:
+        return Intent("payment", order, DELIVERY, now, buyer=buyer)
+
+    first = stand.ledger.begin("M-1", payment("M-1", "анна"))
+    stand.ledger.sent(first)
+    stand.ledger.lost(first)  # ответ потерян: платёж мог создаться
+    with pytest.raises(GatewayError, match="BUYER_BUSY"):
+        stand.ledger.begin("M-2", payment("M-2", "анна"))
+    assert stand.ledger.begin("M-3", payment("M-3", "борис")).state == "intent"  # другой покупатель
+    refund = Intent("refund", "M-9", DELIVERY, now, "pay-9", buyer="анна")
+    assert stand.ledger.begin("M-9", refund).state == "intent"  # возврат барьер не держит
+    stand.ledger.apply(first, resolve(first.intent, (), now=now + timedelta(minutes=5)))
+    assert first.state == "escalated"
+    with pytest.raises(GatewayError, match="BUYER_BUSY"):
+        stand.ledger.begin("M-2", payment("M-2", "анна"))  # решает владелец, не код
+    stand.ledger.decide(first, None)  # владелец проверил кабинет: платежа не было
+    assert stand.ledger.begin("M-2", payment("M-2", "анна")).state == "intent"
+
+
 def test_payment_by_one_mandate_is_created_once() -> None:
     stand = Stand()
     intent = Intent("payment", stand.marker, DELIVERY, stand.clock.now())

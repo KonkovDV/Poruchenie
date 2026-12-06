@@ -27,6 +27,7 @@ from poruchenie.demo_dialog import (
     showcase_script,
 )
 from poruchenie.dialog import (
+    BUYER_BUSY_TEXT,
     CANCEL_SUBSCRIPTION,
     CONFIRM,
     TOOLS,
@@ -689,3 +690,37 @@ def test_receipts_from_yookassa_make_the_agent_ask_for_an_email() -> None:
     reply = dialog.hear("почта buyer@example.com")
     assert dialog.contact is not None and dialog.contact.email == "buyer@example.com"
     assert CONFIRM in reply.buttons
+
+
+def test_second_order_of_a_buyer_waits_until_the_first_payment_is_clear() -> None:
+    """Как в боте: разговоры покупателей делят один шлюз денег. Ответ на первый платёж потерян —
+    второй тому же покупателю не создаётся, пока поиск не найдёт первый; другим покупателям — можно."""
+    first = Stand(model=False)
+    first.transport.lose_answer("create_payment")
+    ordered(first)
+    assert first.dialog.press(CONFIRM).text.startswith("Связь с кассой прервалась")
+    assert first.dialog.payment_id is None
+
+    def dialog(buyer: str) -> Dialog:
+        again = Dialog(
+            SHOP,
+            buyer=buyer,
+            channel="telegram",
+            journal=first.journal,
+            clock=first.clock.now,
+            caller=first.client,
+            ledger=first.dialog.ledger,
+        )
+        for text in ORDER_PHRASES:
+            again.hear(text)
+        return again
+
+    same = dialog("tg:1")
+    assert same.press(CONFIRM).text == BUYER_BUSY_TEXT and same.payment_id is None
+    assert first.kinds().count("payment.buyer_busy") == 1
+    assert dialog("tg:2").press(CONFIRM).text.startswith("Ссылка на оплату")  # другой покупатель
+
+    first.clock.advance(first.simulator.list_lag.total_seconds() + 1)
+    found = first.dialog.follow_up()  # поиск нашёл первый платёж: барьер снят
+    assert found is not None and found.text.startswith("Ссылка на оплату")
+    assert same.press(CONFIRM).text.startswith("Ссылка на оплату")  # покупатель сам подтвердил второй заказ

@@ -42,6 +42,7 @@
 | Потерянный ответ ведёт к поиску по списку, второй платёж не создаётся | `tests/test_gateway.py::test_lost_payment_answer_is_found_not_resent` |
 | Одна найденная операция в неполном списке — не доказательство: список читается снова, после окна задержки решает владелец | `tests/test_gateway.py::test_one_candidate_in_an_incomplete_list_is_not_proof` |
 | Пока исход денежной операции неизвестен, новых денег по заказу нет | `tests/test_gateway.py::test_no_new_money_while_an_operation_is_open_or_unknown` |
+| Пока исход платежа покупателя не ясен, второго платежа ему нет и по другому заказу, в том числе после перезапуска; другим покупателям и возвратам это не мешает | `tests/test_gateway.py::test_an_unclear_payment_blocks_a_new_payment_of_the_same_buyer_only`, `tests/test_ledger_journal.py::test_buyer_barrier_survives_a_restart`, `tests/test_dialog.py::test_second_order_of_a_buyer_waits_until_the_first_payment_is_clear` |
 | Платёж и возврат идут через один шлюз, вызов уходит один раз при любом исходе | `tests/test_gateway.py::test_send_never_resends_a_lost_payment` |
 | Через API потерянный ответ разрешается повтором с тем же ключом идемпотентности | `tests/test_kassa_api.py::test_lost_answer_is_settled_by_a_retry_with_the_same_key` |
 | Намерение и отметка «отправлено» лежат на диске до денежного вызова | `tests/test_ledger_journal.py::test_intent_and_sent_are_on_disk_before_the_money_call` |

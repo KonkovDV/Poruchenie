@@ -168,6 +168,10 @@ TOOLS = (
     ),
 )
 TOOL_NAMES = tuple(tool.name for tool in TOOLS)
+BUYER_BUSY_TEXT = (
+    "Ваш прошлый платёж ещё проверяю в ЮKassa: чтобы не списать деньги дважды, новый создам, когда "
+    "станет ясно, чем он кончился. Сейчас ничего не списано; владелец магазина видит этот случай."
+)
 MONEY_SEEN = frozenset({"waiting_for_capture", "succeeded"})  # деньги пришли: получение уже по поручению
 
 
@@ -1172,8 +1176,13 @@ class Dialog:
                 now=now,
             )
             assert_payable(mandate, public, now=now)
-            operation = self.ledger.begin(mandate.id, MoneyIntent("payment", mandate.id, cart.total, now))
-        except (MandateError, GatewayError) as exc:
+            intent = MoneyIntent("payment", mandate.id, cart.total, now, buyer=self._buyer_print())
+            operation = self.ledger.begin(mandate.id, intent)
+        except GatewayError as exc:
+            if exc.code == "BUYER_BUSY":
+                return self._buyer_busy(mandate.id, now)
+            return Reply(f"Не получилось: {exc.detail}.", "code")
+        except MandateError as exc:
             return Reply(f"Не получилось: {exc.detail}.", "code")
         self.mandate = mandate
         self._log("mandate.confirmed", {"mandate": mandate.id, "by": self.buyer}, now)
@@ -1182,6 +1191,16 @@ class Dialog:
         )
         sent = send(self.caller, self.ledger, operation, self._arguments, now=now)
         return self._after_send(sent, now)
+
+    def _buyer_print(self) -> str:
+        """Отпечаток покупателя для шлюза денег: канал и номер в нём, без самих данных в журнале."""
+        return self.journal.fingerprint("buyer", self.buyer) if self.journal is not None else self.buyer
+
+    def _buyer_busy(self, mandate: str, now: datetime) -> Reply:
+        """Прошлый платёж покупателя ещё не ясен: второй не создаём, поручение ждёт."""
+        other = self.ledger.buyer_busy(self._buyer_print(), besides=mandate)
+        self._log("payment.buyer_busy", {"mandate": mandate, "open": other.order if other else None}, now)
+        return Reply(BUYER_BUSY_TEXT, "code")
 
     def _after_send(self, sent: Sent, now: datetime) -> Reply:
         """Исход денежного вызова: отказ — новое поручение, номер — ссылка, потеря — поиск, без повтора."""
