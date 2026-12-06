@@ -208,9 +208,20 @@ def _changes_order(intent: nlu.Intent) -> bool:
     return _order_change(intent) is not None
 
 
+def _bounds(intent: nlu.Intent) -> str:
+    """«Подешевле» и «подороже» для справки модели: граница за штуку, которую код уже применил к подбору."""
+    if intent.below is not None:
+        return f"; покупатель просил подешевле — подбор дешевле {display_rub(intent.below)} за штуку"
+    if intent.above is not None:
+        return f"; покупатель просил подороже — подбор дороже {display_rub(intent.above)} за штуку"
+    return ""
+
+
 def _order_change(intent: nlu.Intent) -> Literal["items", "receiving"] | None:
     """Что реплика меняет в заказе: состав (товар, промокод, бюджет, повтор) или получение (способ, адрес)."""
     if intent.lines or intent.choices or intent.wishes or intent.promo or intent.budget or intent.repeat:
+        return "items"
+    if intent.relative is not None:  # «подешевле», «подороже» — тоже про состав
         return "items"
     return "receiving" if intent.fulfillment or intent.address else None
 
@@ -496,9 +507,14 @@ class Dialog:
         if offer is not None and not (latest.lines or latest.choices) and nlu.accepts(text):
             latest = replace(latest, lines=(offer,))  # «подойдёт» на единственный или ближайший вариант
         merged = nlu.merge(self.intent, latest, add=ADDING.search(text) is not None)
+        if "price" in self._asks or self.locked or self.paid:
+            # «Сделайте подешевле» — торг: цену не снижаем, на него отвечает код. После «Подтверждаю»
+            # состав не меняется, а после оплаты «подешевле» — уже не к этому заказу.
+            merged = replace(merged, relative=None)
         self._fresh = tuple(p for p in merged.exclusions if p not in self.intent.exclusions)
-        # «Без вазы» после «и вазу» убирает вазу из заказа; бюджет прошлой реплики сужает новый выбор.
-        self.intent = nlu.afford(self.shop, nlu.exclude(self.shop, merged))
+        # «Подешевле» — граница от того, что покупатель видел; «без вазы» после «и вазу» убирает вазу;
+        # бюджет и граница прошлых реплик сужают новый выбор.
+        self.intent = nlu.afford(self.shop, nlu.exclude(self.shop, nlu.shift(self.shop, self.intent, merged)))
         self.conversation.add_user(inbound.text)
         self._terms_changed()  # после add_user: адрес из этой реплики уже в хранилище меток
         tokens, rub = self.conversation.tokens, self.conversation.rub
@@ -1087,7 +1103,8 @@ class Dialog:
                 if intent.exclusions
                 else []
             ),
-            f"Бюджет: {'до ' + display_rub(intent.budget) if intent.budget else 'не назван'}; "
+            f"Бюджет: {'до ' + display_rub(intent.budget) if intent.budget else 'не назван'}"
+            f"{_bounds(intent)}; "
             f"получение: {way}; адрес: {'есть' if intent.address else 'нет'}; время: {_when(intent.when)}.",
             f"Вопросы правил: {' '.join(nlu.clarify(self.shop, intent)) or 'нет'}",
             f"Корзина кода: {_cart_text(self.cart) if self.cart else 'не собрана'}.",
@@ -1794,6 +1811,7 @@ class Dialog:
             allowed.add(shop.delivery.free_from)
         if self.intent.budget is not None:
             allowed.add(self.intent.budget)
+        allowed |= {bound for bound in (self.intent.below, self.intent.above) if bound is not None}
         if self.cart is not None:
             cart = self.cart
             allowed |= {cart.total, cart.goods_total, cart.discount_total}

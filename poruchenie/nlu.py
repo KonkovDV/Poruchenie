@@ -24,10 +24,14 @@ from typing import Literal
 
 from poruchenie.money import MoneyError, display_rub, parse_amount
 from poruchenie.pricing import Fulfillment
-from poruchenie.shop import Shop
+from poruchenie.shop import Product, Shop
 
 Missing = Literal["item", "variant", "fulfillment", "address", "time"]
 Period = Literal["day", "week", "month"]
+Relative = Literal["cheaper", "pricier"]  # «подешевле», «подороже» без суммы
+# Тег позиций «к заказу, а не вместо него»: ваза, открытка. Покупатель назвал её — продаём,
+# в подборе вместо товара не предлагаем: на «подешевле» ваза — не букет.
+EXTRA = "дополнение"
 Window = tuple[time | None, time | None]
 
 _SPACES = str.maketrans(dict.fromkeys("\u00a0\u2007\u2009\u200a\u202f", " "))  # «3 000» с узким пробелом
@@ -131,6 +135,13 @@ _BUDGET = re.compile(
     rf"|\bбюджет[а-я]*\W*(?:до\s+)?|\bдо)\s*(?P<num>{_NUM})"
     rf"(?:\s?(?P<unit>{_THOUSANDS}|{_RUB})|(?P<k>[кk])(?![а-яa-z]))?"
 )
+# «Подешевле», «а дороже есть?», «дороговато» без суммы: граница — от того, что покупатель видит (`shift`).
+# С числом это бюджет («дешевле 3000», `_BUDGET` читает его раньше), «не дороже» — тоже бюджет, а «дешевле,
+# чем пионы» сравнивает с названным: такие реплики направления не задают. «Дорогой маме» — не про цену.
+_RELATIVE = re.compile(
+    r"(?<![а-яa-z])(?<!не\s)(?:(?P<cheaper>(?:по)?дешевле|(?:по)?дешевше|дорого|дороговато)"
+    r"|(?P<pricier>(?:по)?дороже))(?![а-яa-z])(?!\W*(?:чем|[0-9]))"
+)
 _FLAT = r"(?:\s*,?\s*(?:корп|корпус|стр|строение|кв|квартира|под|подъезд|эт|этаж)\.?\s*[0-9]+[а-я]?)*"
 _HOUSE = rf"[0-9]+(?:/[0-9]+)?[а-я]?\b{_FLAT}"
 _STREET = (
@@ -233,6 +244,10 @@ class Intent:
     when: When | None = None
     promo: str | None = None
     budget: Decimal | None = None  # потолок для подбора, а не цена
+    relative: Relative | None = None  # «подешевле» или «подороже» без суммы — в последней реплике
+    below: Decimal | None = None  # после «подешевле»: строго дешевле того, что покупатель видел (за штуку)
+    above: Decimal | None = None  # после «подороже»: строго дороже того, что покупатель видел (за штуку)
+    beyond: tuple[str, ...] = ()  # названо вместе с «подешевле», а за границей: цену скажем, в заказ не берём
     repeat: Repeat | None = None
     missing: tuple[Missing, ...] = ()
     exclusions: tuple[str, ...] = ()  # «без лилий»: слова каталога, которых в заказе быть не должно
@@ -817,12 +832,91 @@ def afford(shop: Shop, intent: Intent) -> Intent:
     был, и выбор «11 роз или 25 роз» за 4 990 ₽ при бюджете 3 000 ₽ сужается до того, что в него входит.
     Оставшийся один вариант не берётся молча: «а розы есть?» — вопрос, а не заказ. Его предлагают,
     и «да» берёт его (`offered`).
+
+    Граница «подешевле» прошлых реплик сужает новый выбор так же. Не подходит ни один вариант — покупатель
+    сам назвал товар после границы: показываем его варианты, а не молчим о нём («а лилии есть?»).
     """
     budget = intent.budget
-    if budget is None or not intent.choices:
+    bounded = intent.below is not None or intent.above is not None
+    if (budget is None and not bounded) or not intent.choices:
         return intent
-    narrowed = (replace(c, options=_within(shop, c.options, c.qty, budget)) for c in intent.choices)
-    return replace(intent, choices=tuple(dict.fromkeys(narrowed)))
+    choices: list[Choice] = []
+    for choice in intent.choices:
+        inside = tuple(sku for sku in choice.options if _between(shop.catalog[sku].price, intent))
+        choices.append(replace(choice, options=_within(shop, inside or choice.options, choice.qty, budget)))
+    return replace(intent, choices=tuple(dict.fromkeys(choices)))
+
+
+def _between(price: Decimal, intent: Intent) -> bool:
+    """Цена за штуку внутри границ «подешевле» и «подороже»; без них — любая."""
+    return (intent.below is None or price < intent.below) and (intent.above is None or price > intent.above)
+
+
+def shift(shop: Shop, earlier: Intent, merged: Intent) -> Intent:
+    """«Подешевле», «подороже» без суммы: граница — от того, что покупатель видит сейчас (`_visible`).
+
+    «Подешевле» — строго дешевле самого дешёвого из видимого, «подороже» — строго дороже самого дорогого,
+    и прежний бюджет больше не держит: покупатель сам попросил дороже. Прежние позиции уходят из заказа —
+    их и просили заменить. Названное в той же реплике («а лилии подешевле есть?») проходит через границу
+    строго (`_inside`): за ней — в `beyond`, с ценой для ответа, но не в заказ. Сумма в реплике важнее
+    направления: её `merge` уже взял, а направление снял.
+    """
+    if merged.relative is None:
+        return merged
+    seen = [shop.catalog[sku].price for sku in _visible(shop, earlier)]
+    # За прежней границей ничего не нашлось — покупатель видел саму границу: «дешевле 1 490 ₽ ничего нет».
+    seen = seen or [bound for bound in (earlier.below, earlier.above) if bound is not None]
+    if not seen:
+        return merged
+    if merged.relative == "cheaper":
+        bounded = replace(merged, below=min(seen), above=None)
+    else:
+        bounded = replace(merged, above=max(seen), below=None, budget=None)
+    if merged.lines == earlier.lines and merged.choices == earlier.choices:
+        b = replace(bounded, lines=(), choices=())
+    else:
+        b = _inside(shop, bounded, earlier)
+    return replace(b, missing=missing(b.lines, b.choices, b.fulfillment, address=b.address, when=b.when))
+
+
+def _visible(shop: Shop, intent: Intent) -> tuple[str, ...]:
+    """Что покупатель видит: позиции заказа, варианты уточнения, а без них — подбор (`suggest`).
+
+    Ваза и открытка к букету — не то, что просят заменить: граница — от букета, если он есть.
+    """
+    if intent.lines:
+        shown = tuple(line.sku for line in intent.lines)
+    elif intent.choices:
+        shown = tuple(sku for choice in intent.choices for sku in choice.options)
+    else:
+        shown = suggest(shop, intent)
+    shown = tuple(sku for sku in shown if sku in shop.catalog)
+    return tuple(sku for sku in shown if not _extra(shop.catalog[sku])) or shown
+
+
+def _inside(shop: Shop, intent: Intent, earlier: Intent) -> Intent:
+    """Названное вместе с «подешевле» — только внутри границы; что за ней, уходит в `beyond`.
+
+    «А лилии подешевле есть?», а лилии дороже: в заказ они не попадают, а ответ называет их цену.
+    Прежнее, оставшееся по «и ещё …», не проверяется: границу задали не ему.
+    """
+    lines: list[Line] = []
+    choices: list[Choice] = []
+    beyond: list[str] = []
+    for line in intent.lines:
+        if line in earlier.lines or _between(shop.catalog[line.sku].price, intent):
+            lines.append(line)
+        else:
+            beyond.append(line.sku)
+    for choice in intent.choices:
+        inside = tuple(sku for sku in choice.options if _between(shop.catalog[sku].price, intent))
+        if choice in earlier.choices:
+            choices.append(choice)
+        elif inside:
+            choices.append(replace(choice, options=inside))
+        else:
+            beyond += choice.options
+    return replace(intent, lines=tuple(lines), choices=tuple(choices), beyond=tuple(dict.fromkeys(beyond)))
 
 
 def _unique(conflicts: list[Conflict]) -> tuple[Conflict, ...]:
@@ -884,6 +978,7 @@ class _Parser:
         self.today = self.now.date()
         self.promo: str | None = None
         self.budget: Decimal | None = None
+        self.relative: Relative | None = None
         self.address = False
         self.ways: set[Fulfillment] = set()
         self.day: date | None = None
@@ -907,6 +1002,7 @@ class _Parser:
                 self.text = pattern.sub(SEP, self.text)
         rules: tuple[tuple[re.Pattern[str], Callable[[re.Match[str]], bool]], ...] = (
             (_BUDGET, self.on_budget),
+            (_RELATIVE, self.on_relative),
             (_ADDRESS, self.on_address),
             (_REPEAT, self.on_repeat),
             (_TIMES, self.on_times),
@@ -926,6 +1022,11 @@ class _Parser:
         blocked = self.index.blocked(self.exclusions)
         lines, choices, self.conflicts = _picks(self.shop, self.index, mentions, self.budget, blocked)
         return self.intent(lines, choices, tuple(wishes))
+
+    def on_relative(self, m: re.Match[str]) -> bool:
+        if self.relative is None:
+            self.relative = "cheaper" if m["cheaper"] else "pricier"
+        return True
 
     def on_budget(self, m: re.Match[str]) -> bool:
         number = Decimal(m["num"].replace(" ", "").replace(",", "."))
@@ -1028,6 +1129,7 @@ class _Parser:
             when=when,
             promo=self.promo,
             budget=self.budget,
+            relative=self.relative,
             repeat=repeat,
             missing=missing(lines, choices, fulfillment, address=self.address, when=when),
             exclusions=self.exclusions,
@@ -1083,6 +1185,7 @@ def merge(earlier: Intent, latest: Intent, *, add: bool = False) -> Intent:
     address = latest.address or (earlier.address and fulfillment == earlier.fulfillment)
     when = latest.when or earlier.when
     kept = [phrase for phrase in earlier.exclusions if not _lifted(phrase, latest.named)]
+    named_sum = latest.budget is not None  # явная сумма важнее направления: «подешевле, до 2500»
     return Intent(
         lines=lines,
         choices=choices,
@@ -1092,6 +1195,9 @@ def merge(earlier: Intent, latest: Intent, *, add: bool = False) -> Intent:
         when=when,
         promo=latest.promo or earlier.promo,
         budget=latest.budget or earlier.budget,
+        relative=None if named_sum else latest.relative,
+        below=None if named_sum else earlier.below,
+        above=None if named_sum else earlier.above,
         repeat=latest.repeat or earlier.repeat,
         missing=missing(lines, choices, fulfillment, address=address, when=when),
         exclusions=tuple(dict.fromkeys((*kept, *latest.exclusions))),
@@ -1169,16 +1275,64 @@ def suggest(shop: Shop, intent: Intent, limit: int = 3) -> tuple[str, ...]:
     pool = [sku for c in intent.choices for sku in c.options] or [
         sku for sku, p in shop.catalog.items() if wishes & {_norm(t) for t in p.tags}
     ]
-    products = [shop.catalog[sku] for sku in dict.fromkeys(pool or shop.catalog)]
+    goods = [sku for sku, p in shop.catalog.items() if not _extra(p)]
+    products = [shop.catalog[sku] for sku in dict.fromkeys(pool or goods)]
     blocked = _index(shop).blocked(intent.exclusions) if intent.exclusions else {}
     fit = [
         p
         for p in products
-        if p.stock != 0 and p.sku not in blocked and (intent.budget is None or p.price <= intent.budget)
+        if p.stock != 0
+        and p.sku not in blocked
+        and (intent.budget is None or p.price <= intent.budget)
+        and _between(p.price, intent)
     ]
-    if intent.budget is not None:
+    if intent.above is not None:
+        fit.sort(key=lambda p: p.price)  # «подороже»: ближе к границе — выше в списке
+    elif intent.budget is not None or intent.below is not None:
         fit.sort(key=lambda p: p.price, reverse=True)
     return tuple(p.sku for p in fit[:limit])
+
+
+def _extra(product: Product) -> bool:
+    """Позиция «к заказу, а не вместо него» (тег `EXTRA`): ваза, открытка."""
+    return EXTRA in {_norm(tag) for tag in product.tags}
+
+
+def _priced(shop: Shop, skus: tuple[str, ...]) -> str:
+    return ", ".join(f"«{shop.catalog[sku].title}» — {display_rub(shop.catalog[sku].price)}" for sku in skus)
+
+
+def _shifted(shop: Shop, intent: Intent, picks: tuple[str, ...]) -> str:
+    """Ответ на «подешевле» или «подороже»: граница словами и что под неё подходит, с ценами."""
+    cheaper = intent.below is not None
+    side, bound = ("Дешевле", intent.below) if cheaper else ("Дороже", intent.above)
+    if bound is None:
+        return ""
+    if not picks:
+        edge = _edge(shop, intent)
+        said = f"{side} {display_rub(bound)} в наличии ничего нет"
+        if edge is None:
+            return f"{said}. Назовите сумму или что подобрать."
+        word = "самое недорогое" if cheaper else "самое дорогое"
+        return f"{said}: {word} — «{edge.title}» за {display_rub(edge.price)}. Подойдёт?"
+    ask = "Подойдёт?" if len(picks) == 1 else "Что выбрать?"
+    return f"{side} {display_rub(bound)}: {_priced(shop, picks)}. {ask}"
+
+
+def _beyond(shop: Shop, intent: Intent) -> str:
+    """Названное вместе с «подешевле», но за границей (`_inside`): цена словами, а не молчание о товаре."""
+    bound = intent.below if intent.below is not None else intent.above
+    if not intent.beyond or bound is None:
+        return ""
+    side = "Не дешевле" if intent.below is not None else "Не дороже"
+    return f"{side} {display_rub(bound)}: {_priced(shop, intent.beyond)}."
+
+
+def _edge(shop: Shop, intent: Intent) -> Product | None:
+    """За границей «подешевле» или «подороже» пусто: край того, что подходит, — самое дешёвое или дорогое."""
+    free = replace(intent, choices=(), budget=None, below=None, above=None)
+    left = [shop.catalog[sku] for sku in suggest(shop, free, limit=len(shop.catalog))]
+    return (min if intent.below is not None else max)(left, key=lambda p: p.price, default=None)
 
 
 def _titles(shop: Shop, skus: tuple[str, ...], joiner: str) -> str:
@@ -1206,6 +1360,11 @@ def offered(shop: Shop, intent: Intent) -> Line | None:
     if len(intent.choices) == 1 and len(intent.choices[0].options) == 1:
         choice = intent.choices[0]
         return Line(choice.options[0], choice.qty)
+    if "item" in intent.missing and (intent.below is not None or intent.above is not None):
+        # После «подешевле» предложен один вариант или край каталога: «да» берёт его.
+        picks = suggest(shop, intent)
+        only = shop.catalog[picks[0]] if len(picks) == 1 else None if picks else _edge(shop, intent)
+        return Line(only.sku, 1) if only is not None else None
     return nearest(shop, intent)
 
 
@@ -1239,10 +1398,15 @@ def _over_budget(shop: Shop, intent: Intent) -> str | None:
 def clarify(shop: Shop, intent: Intent) -> tuple[str, ...]:
     """Не больше двух вопросов: что именно и как получить. Варианты — названия из каталога.
 
-    Перед ними — что не предлагается из-за «без …» покупателя: он назвал товар, а его нет в заказе.
+    Перед ними — что не предлагается из-за «без …» покупателя: он назвал товар, а его нет в заказе;
+    и что он назвал вместе с «подешевле», а оно за границей, — с ценой.
     """
     questions: list[str] = [said] if (said := excluded(shop, intent.conflicts)) else []
-    if "item" in intent.missing:
+    if beyond := _beyond(shop, intent):
+        questions.append(beyond)
+    if "item" in intent.missing and (intent.below is not None or intent.above is not None):
+        questions.append(_shifted(shop, intent, suggest(shop, intent)))
+    elif "item" in intent.missing:
         hint = _titles(shop, suggest(shop, intent), ", ")
         questions.append("Что подобрать?" + (f" Например: {hint}." if hint else ""))
     elif "variant" in intent.missing:
