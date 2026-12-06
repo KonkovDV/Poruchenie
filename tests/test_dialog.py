@@ -6,6 +6,7 @@ import json
 import secrets
 import sqlite3
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 from html import escape
@@ -42,8 +43,10 @@ from poruchenie.llm import Budget, LlmClient, Prices, openai_compatible
 from poruchenie.llm_sim import Script, ScriptedModel, Silence, Use
 from poruchenie.mcp import McpClient
 from poruchenie.mcp_sim import ApiSimulatorHandler, FakeClock, McpSimulator, SimulatorTransport
+from poruchenie.money import display_rub
 from poruchenie.owner import model_cost
 from poruchenie.shop import ApiSettings, load_shop
+from poruchenie.watch import EXPIRED_FACT
 
 SHOP = load_shop(Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers")
 PRICES = Prices(Decimal(50), Decimal(150))
@@ -724,3 +727,36 @@ def test_second_order_of_a_buyer_waits_until_the_first_payment_is_clear() -> Non
     found = first.dialog.follow_up()  # поиск нашёл первый платёж: барьер снят
     assert found is not None and found.text.startswith("Ссылка на оплату")
     assert same.press(CONFIRM).text.startswith("Ссылка на оплату")  # покупатель сам подтвердил второй заказ
+
+
+def test_same_order_comes_back_only_after_the_kassa_closed_the_old_link() -> None:
+    """Новое поручение на ту же корзину — только когда ЮKassa закрыла прежний платёж: иначе старая
+    ссылка ещё примет деньги, и новая дала бы вторую оплату. Итог — по нынешнему каталогу."""
+    stand = Stand(model=False)
+    ordered(stand)
+    dialog = stand.dialog
+    assert dialog.press(CONFIRM).text.startswith("Ссылка на оплату")
+    first, first_mandate, cart = dialog.payment_id, dialog.mandate, dialog.cart
+    assert first is not None and first_mandate is not None and cart is not None
+    assert dialog.relink(EXPIRED_FACT) is None  # ссылка открыта: ничего не выпущено
+    assert dialog.payment_id == first and "payment.renewed" not in stand.kinds()
+
+    line = cart.lines[0]
+    dearer = replace(SHOP.catalog[line.sku], price=line.unit_price + 100)
+    dialog.shop = replace(SHOP, catalog={**SHOP.catalog, line.sku: dearer})  # за час подняли цену
+    stand.clock.advance(62 * 60)  # ЮKassa закрыла неоплаченную ссылку
+    renewed = dialog.relink(EXPIRED_FACT)
+    assert renewed is not None and renewed.by == "code" and renewed.buttons == (CONFIRM,)
+    assert renewed.text.startswith(f"{EXPIRED_FACT} Вот тот же заказ заново")
+    grown = cart.total + 100 * line.qty
+    assert f"{display_rub(grown)} вместо {display_rub(cart.total)}" in renewed.text
+    mandate = dialog.mandate
+    assert mandate is not None and mandate.status == "issued" and mandate.id != first_mandate.id
+    assert renewed.card is not None and renewed.card.startswith(f"Поручение {mandate.id}")
+    assert dialog.payment_id is None and dialog.link is None and "create_payment" not in dialog.facts
+    assert stand.kinds().count("payment.renewed") == 1
+
+    link = dialog.press(CONFIRM)
+    assert link.text.startswith("Ссылка на оплату") and display_rub(grown) in link.text
+    assert dialog.payment_id not in (None, first)
+    assert dialog.relink(EXPIRED_FACT) is None  # новая ссылка открыта: третьей нет

@@ -7,9 +7,11 @@
 чек оформляется» и «Оплачено» — второе только после чека в статусе `succeeded`.
 
 Отказ банка платёж не отменяет: платёж остаётся `pending`, и по той же ссылке можно заплатить
-другой картой — об этом одно напоминание вне тихих часов магазина. Неоплаченный платёж сервер
-отменяет примерно через 62 минуты, поэтому через час покупателю предлагаем новую ссылку, а для неё
-нужно заново подтвердить поручение. «Не оплачено» говорим только по свежему чтению статуса.
+другой картой — об этом одно напоминание вне тихих часов магазина. Неоплаченный платёж ЮKassa
+закрывает сама, примерно через 62 минуты. Новую ссылку предлагаем только после этого — когда чтение
+показало `canceled`: прежняя ссылка денег уже не примет, и двух оплат одного заказа не будет. Для
+новой ссылки покупатель заново подтверждает поручение на ту же корзину. «Не оплачено» говорим только
+по свежему чтению статуса.
 
 Статусу кассы на слово не верим: каждый прочитанный платёж и зарегистрированный чек сверяются
 с поручением (`reconcile.py`) — сумма, код поручения, позиции чека, признак расчёта, оплата в чеке.
@@ -35,9 +37,7 @@ from poruchenie.reconcile import Expected, payment_problems, payment_receipt, re
 from poruchenie.shop import PLATFORM, Policy
 from poruchenie.status import Fiscal, check_fields
 
-Stage = Literal[
-    "link_issued", "waiting", "money_received", "paid", "canceled", "expired", "mismatch", "indeterminate"
-]
+Stage = Literal["link_issued", "waiting", "money_received", "paid", "canceled", "mismatch", "indeterminate"]
 Recipient = Literal["buyer", "owner"]
 View = Mapping[str, Any]
 PaymentReader = Callable[[str], View | None]  # платёж из get_payment; None — прочитать не удалось
@@ -58,7 +58,8 @@ RECEIPT_POLLS: Schedule = (
 )
 RECEIPT_LATE = timedelta(minutes=5)  # чека всё нет — тревога владельцу
 RECEIPT_GIVE_UP = timedelta(minutes=30)  # чека так и нет — опрос прекращаем, разбирает владелец
-LINK_LIFETIME = timedelta(minutes=60)  # сервер отменяет неоплаченный платёж на 62–63-й минуте
+# ЮKassa закрывает неоплаченную ссылку на 62–63-й минуте: отмена после часа — по сроку, раньше — иная.
+LINK_LIFETIME = timedelta(minutes=60)
 CANCEL_WAIT = timedelta(minutes=70)  # к этому сроку ЮKassa должна была отменить неоплаченный платёж
 REMINDER_DEADLINE = timedelta(minutes=PLATFORM.max_reminder_minutes)  # позже — уже новая ссылка
 FRESH_READ = timedelta(minutes=2)  # «не оплачено» — только по статусу не старше двух минут
@@ -78,8 +79,10 @@ REMINDER_TEXT = (
 NEW_LINK_TEXT = (
     "Если заказ ещё нужен, пришлю новую ссылку на ту же корзину — для неё нужно заново подтвердить поручение."
 )
-EXPIRED_TEXT = "Срок ссылки на оплату истёк. " + NEW_LINK_TEXT
-CANCELED_TEXT = "ЮKassa отменила платёж, деньги не списаны. " + NEW_LINK_TEXT
+EXPIRED_FACT = "Срок ссылки на оплату истёк, ЮKassa её закрыла — деньги не списаны."
+CANCELED_FACT = "ЮKassa отменила платёж, деньги не списаны."
+EXPIRED_TEXT = f"{EXPIRED_FACT} {NEW_LINK_TEXT}"
+CANCELED_TEXT = f"{CANCELED_FACT} {NEW_LINK_TEXT}"
 OWNER_WRITES = "Владелец магазина напишет вам здесь же."
 CHECK_LINK_TEXT = "Магазин проверяет платёж по ссылке — пожалуйста, пока не платите по ней. " + OWNER_WRITES
 CHECK_PAYMENT_TEXT = "Деньги поступили, но магазин должен сверить оплату с заказом. " + OWNER_WRITES
@@ -128,11 +131,11 @@ class PaymentWatch:
     """Наблюдение за одним платежом: от выдачи ссылки до чека, отмены или истечения срока.
 
     Этапы: link_issued — ссылка выдана; waiting — платёж ждёт покупателя; money_received —
-    деньги пришли, ждём чек; paid — чек зарегистрирован и совпал с поручением; canceled — платёж
-    отменила ЮKassa; expired — прошёл час, покупателю предложена новая ссылка; mismatch — платёж
-    или чек не совпал с поручением; indeterminate — исход не узнать, разбирает владелец. После
-    истечения срока старый платёж опрашиваем, пока ЮKassa его не отменит: деньги могут прийти
-    и в последние минуты жизни ссылки.
+    деньги пришли, ждём чек; paid — чек зарегистрирован и совпал с поручением; canceled — ЮKassa
+    закрыла платёж без оплаты (по сроку или по другой причине), покупателю предложена новая ссылка;
+    mismatch — платёж или чек не совпал с поручением; indeterminate — исход не узнать, разбирает
+    владелец. Пока ЮKassa не закрыла платёж, ссылка работает, даже после часа: деньги могут прийти
+    и в последние минуты, поэтому до отмены новой ссылки нет.
 
     `expected` — что должно быть у кассы (`reconcile.Expected`): по нему сверяется каждое чтение.
     `observe_payment` и `observe_receipts` принимают прочитанное, `tick` — ход часов; все три
@@ -155,7 +158,6 @@ class PaymentWatch:
         self._reminder_at = self._reminder_slot(
             self._started + timedelta(minutes=policy.reminder_after_minutes)
         )
-        self._expire_at: datetime | None = self._started + LINK_LIFETIME
         self._late_alerted = False
         self._unknown_alerted = False
 
@@ -215,7 +217,9 @@ class PaymentWatch:
         if self._stage == "money_received":
             return self._payment_after_money(status)
         self._next_payment_read = self._started + next_poll(PAYMENT_POLLS, moment - self._started)
-        return [] if status is None else self._on_payment(status, moment)
+        if payment is None or status is None:
+            return []
+        return self._on_payment(status, moment, _cancel_reason(payment))
 
     def observe_receipts(self, receipts: Sequence[View] | None, now: datetime) -> list[Message]:
         """Чеки из `get_receipts(payment_id)`; None — прочитать не удалось. Ждём чек прихода.
@@ -255,14 +259,14 @@ class PaymentWatch:
             return self._receipt_deadlines(moment)
         messages: list[Message] = []
         if self._stage in UNPAID_STAGES:
-            messages += self._maybe_remind(moment) + self._maybe_expire(moment)
+            messages += self._maybe_remind(moment)
         if moment >= self._started + CANCEL_WAIT:
             messages += self._give_up(self._unresolved_text())
         return messages
 
     # Реакции на статусы
 
-    def _on_payment(self, status: str, moment: datetime) -> list[Message]:
+    def _on_payment(self, status: str, moment: datetime, reason: str | None) -> list[Message]:
         self._last_pending = moment if status == "pending" else None
         if status == "pending":
             if self._stage == "link_issued":
@@ -271,34 +275,23 @@ class PaymentWatch:
         if status in MONEY_STATUSES:
             return self._money_received(moment)
         if status == "canceled":
-            return self._canceled()
+            return self._canceled(moment, reason)
         return self._unknown_status(status, "платежа")
 
     def _money_received(self, moment: datetime) -> list[Message]:
-        after_offer = self._stage == "expired"
         self._stage = "money_received"
         self._money_at = moment
         self._next_payment_read = None
         self._next_receipt_read = moment + next_poll(RECEIPT_POLLS, timedelta(0))
-        self._reminder_at = self._expire_at = None
-        messages = [Message("buyer", "money_received", MONEY_RECEIVED_TEXT)]
-        if after_offer:
-            messages.append(
-                self._owner(
-                    "paid_after_expiry",
-                    "деньги пришли по старой ссылке уже после того, как покупателю предложили новую. "
-                    "Если покупатель оплатит и новую ссылку, одну оплату нужно вернуть.",
-                )
-            )
-        return messages
+        self._reminder_at = None
+        return [Message("buyer", "money_received", MONEY_RECEIVED_TEXT)]
 
-    def _canceled(self) -> list[Message]:
-        if self._stage == "expired":
-            self._finish()  # ЮKassa подтвердила отмену, новую ссылку покупателю уже предложили
-            return []
+    def _canceled(self, moment: datetime, reason: str | None) -> list[Message]:
+        """ЮKassa закрыла платёж без оплаты: прежняя ссылка денег не примет — можно предлагать новую."""
+        expired = reason == "expired_on_confirmation" or moment - self._started >= LINK_LIFETIME
         self._stage = "canceled"
         self._finish()
-        return [Message("buyer", "offer_new_link", CANCELED_TEXT)]
+        return [Message("buyer", "offer_new_link", EXPIRED_TEXT if expired else CANCELED_TEXT)]
 
     def _payment_after_money(self, status: str | None) -> list[Message]:
         """После денег платёж не опрашиваем; отмена здесь — противоречие, его разбирает владелец."""
@@ -354,9 +347,7 @@ class PaymentWatch:
 
     def _deadlines(self) -> list[datetime | None]:
         if self._stage in UNPAID_STAGES:
-            return [self._reminder_at, self._expire_at, self._started + CANCEL_WAIT]
-        if self._stage == "expired":
-            return [self._started + CANCEL_WAIT]
+            return [self._reminder_at, self._started + CANCEL_WAIT]
         if self._stage == "money_received" and self._money_at is not None:
             late = None if self._late_alerted else self._money_at + RECEIPT_LATE
             return [late, self._money_at + RECEIPT_GIVE_UP]
@@ -378,16 +369,6 @@ class PaymentWatch:
             return []
         self._reminder_at = None
         return [Message("buyer", "reminder", REMINDER_TEXT)]
-
-    def _maybe_expire(self, moment: datetime) -> list[Message]:
-        if self._expire_at is None or moment < self._expire_at:
-            return []
-        if not self._known_unpaid(moment):
-            self._expire_at = self._next_payment_read  # ждём свежего статуса
-            return []
-        self._stage = "expired"
-        self._reminder_at = self._expire_at = None
-        return [Message("buyer", "offer_new_link", EXPIRED_TEXT)]
 
     def _receipt_deadlines(self, moment: datetime) -> list[Message]:
         if self._money_at is None:
@@ -414,11 +395,11 @@ class PaymentWatch:
 
     def _unresolved_text(self) -> str:
         minutes = CANCEL_WAIT // MINUTE
-        if self._stage == "expired":
+        if self._last_pending is not None:
             return (
-                f"через {minutes} мин после выдачи ссылки ЮKassa так и не подтвердила отмену "
-                "неоплаченного платежа — старая ссылка может ещё работать. Наблюдение остановлено: "
-                "если покупатель оплатит и её, и новую ссылку, одну оплату нужно вернуть."
+                f"через {minutes} мин после выдачи ссылки ЮKassa так и не закрыла неоплаченный платёж — "
+                "ссылка может ещё работать. Наблюдение остановлено, новую ссылку покупателю не "
+                "предлагали: проверьте платёж в кабинете ЮKassa и напишите покупателю."
             )
         return (
             f"за {minutes} мин после выдачи ссылки не удалось узнать, оплачен ли платёж. "
@@ -454,7 +435,19 @@ class PaymentWatch:
     def _finish(self) -> None:
         self._done = True
         self._next_payment_read = self._next_receipt_read = None
-        self._reminder_at = self._expire_at = None
+        self._reminder_at = None
+
+
+def _cancel_reason(payment: View) -> str | None:
+    """Причина отмены из `cancellation_details` ЮKassa; MCP её может и не прислать."""
+    details = payment.get("cancellation_details")
+    reason = details.get("reason") if isinstance(details, Mapping) else None
+    return reason if isinstance(reason, str) else None
+
+
+def offer_fact(text: str) -> str:
+    """Сообщение `offer_new_link` без обещания: канал с разговором сразу выпускает новое поручение."""
+    return text.removesuffix(f" {NEW_LINK_TEXT}")
 
 
 def run_once(

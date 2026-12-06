@@ -53,7 +53,14 @@ from poruchenie.telegram import (
     run_telegram_command,
     split_text,
 )
-from poruchenie.watch import CHECK_RECEIPT_TEXT, EXPIRED_TEXT, MONEY_RECEIVED_TEXT, PAID_TEXT, REMINDER_TEXT
+from poruchenie.watch import (
+    CHECK_RECEIPT_TEXT,
+    EXPIRED_FACT,
+    EXPIRED_TEXT,
+    MONEY_RECEIVED_TEXT,
+    PAID_TEXT,
+    REMINDER_TEXT,
+)
 
 FLOWERS = Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers"
 SHOP = load_shop(FLOWERS)
@@ -634,14 +641,48 @@ def test_receipt_unlike_the_mandate_is_never_paid_and_staff_hear_of_it() -> None
     assert payment not in [watch.payment_id for watch in stand.bot.watchlist.open]
 
 
-def test_unpaid_link_gets_one_reminder_and_staff_hears_when_it_expires() -> None:
+def test_closed_link_brings_the_same_order_back_and_the_new_link_is_paid() -> None:
+    """Ссылку не оплатили: одно напоминание, а когда ЮKassa закрыла платёж — тот же заказ новым
+    поручением, без сотрудника. Прежний платёж закрыт, поэтому новая ссылка второй оплаты не даёт."""
+    stand = Stand()
+    [link] = stand.click(stand.order())
+    first, first_mandate = stand.dialog().payment_id, stand.dialog().mandate
+    assert first is not None and first_mandate is not None
+    stand.wait(61 * 60)
+    texts = stand.texts()
+    assert texts.count(REMINDER_TEXT) == 1 and not any(EXPIRED_FACT in text for text in texts)
+    stand.wait(4 * 60)  # 15:30 у магазина — не тихие часы; ЮKassa закрыла ссылку на 62-й минуте
+    *_, fact, card = stand.telegram.chats[BUYER]
+    assert fact["text"] == f"{EXPIRED_FACT} Вот тот же заказ заново — подтвердите, и пришлю новую ссылку."
+    mandate = stand.dialog().mandate
+    assert mandate is not None and mandate.status == "issued" and mandate.id != first_mandate.id
+    assert card["text"].startswith(f"Поручение {mandate.id}")
+    assert _buttons(card) == [(CONFIRM, f"ok:{mandate.id}")]
+    assert link["markup"] == {"inline_keyboard": []}  # кнопка оплаты закрытой ссылки убрана
+    assert not any(NO_NEW_LINK in text for text in stand.texts(STAFF))
+
+    [again] = stand.click(card)
+    second = stand.dialog().payment_id
+    assert second not in (None, first) and again["text"].startswith("Ссылка на оплату")
+    assert {p["id"]: p["status"] for p in stand.simulator.truth_payments()} == {
+        first: "canceled",
+        second: "pending",
+    }
+    stand.click(again)  # покупатель платит по новой ссылке
+    stand.wait(120, until=lambda: bool(_paid(stand.texts())))
+    assert _paid(stand.texts()) and stand.dialog().paid
+    assert [e.kind for e in stand.journal.entries()].count("payment.renewed") == 1
+
+
+def test_closed_link_while_staff_has_the_chat_goes_to_staff() -> None:
+    """Разговор у сотрудника — помощник молчит: новое поручение сам не выпускает, зовёт человека."""
     stand = Stand()
     stand.click(stand.order())
+    stand.write("позовите человека")
     stand.wait(65 * 60)
-    texts = stand.texts()
-    assert texts.count(REMINDER_TEXT) == 1 and EXPIRED_TEXT in texts  # 15:30 у магазина — не тихие часы
+    assert EXPIRED_TEXT in stand.texts() and stand.dialog().payment_id is not None
     assert f"Чат {BUYER}: {NO_NEW_LINK}" in stand.texts(STAFF)
-    assert not _paid(texts)
+    assert not _paid(stand.texts())
 
 
 def test_without_a_staff_chat_the_bot_warns_and_logs_no_buyer_words() -> None:

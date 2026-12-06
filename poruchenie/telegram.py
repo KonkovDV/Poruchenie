@@ -74,7 +74,7 @@ from poruchenie.shop import (
     load_shop,
     telegram_token_env_for,
 )
-from poruchenie.watch import PaymentWatch, Watchlist
+from poruchenie.watch import PaymentWatch, Watchlist, offer_fact
 
 API_URL = f"https://{TELEGRAM_HOST}"
 TOKEN_RE = re.compile(r"[0-9]{1,20}:[A-Za-z0-9_-]{20,100}")  # вид токена от @BotFather: «число:строка»
@@ -123,8 +123,9 @@ NOT_OWN_PHONE = f"Для чека нужен ваш собственный но�
 FOREIGN_PHONE = "Чек по телефону приходит только на российский номер. Напишите, пожалуйста, почту для чека."
 RESUMED = "Сотрудник магазина вернул разговор помощнику — я снова отвечаю здесь."
 NO_NEW_LINK = (
-    "ссылка на оплату истекла или платёж отменён, покупателю предложена новая ссылка. Выпустить её "
-    "в этом разговоре бот не умеет — свяжитесь с покупателем (/reply)."
+    "ссылка на оплату истекла или платёж отменён, а нового поручения на ту же корзину бот не "
+    "выпустил: ЮKassa не подтвердила, что прежний платёж закрыт, или разговор у сотрудника. "
+    "Свяжитесь с покупателем (/reply)."
 )
 STAFF_SAYS = "Сотрудник магазина: "
 STAFF_HELP = (
@@ -879,12 +880,19 @@ class TelegramBot:
                 self._alarm(chat_id, message.text)
                 continue
             chat = self.chats.get(chat_id)
-            if chat is not None and message.kind in ("money_received", "paid", "mismatch"):
+            if chat is not None and message.kind in ("money_received", "paid", "mismatch", "offer_new_link"):
                 self._drop_keyboard(chat)  # кнопка оплаты на симуляторе больше не нужна
             if chat is not None and message.kind == "paid":
                 chat.dialog.mark_paid()
+            if chat is not None and message.kind == "offer_new_link":
+                # ЮKassa закрыла ссылку: тот же заказ — новым поручением, кнопка «Подтверждаю» под ним.
+                renewed = chat.dialog.relink(offer_fact(message.text))
+                if renewed is not None:
+                    chat.sim_offered = chat.link_alarmed = False  # следующая ссылка — новая
+                    self._deliver(chat, renewed)
+                    continue
             self._send(chat_id, message.text)
-            if message.kind == "offer_new_link":  # новую ссылку разговор сам не выпустит: нужен человек
+            if message.kind == "offer_new_link":  # нового поручения нет: нужен человек
                 self._alarm(chat_id, NO_NEW_LINK)
 
     # --- сотрудники -----------------------------------------------------------------------

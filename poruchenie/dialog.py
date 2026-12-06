@@ -60,7 +60,7 @@ from poruchenie.money import KOPECK, ZERO, display_rub, format_amount
 from poruchenie.pii import Kind
 from poruchenie.pricing import CartItem, PricedCart, PricingError, price_cart
 from poruchenie.receipt import Customer, ReceiptError, email_only, payment_arguments
-from poruchenie.reconcile import Expected, payment_problems, summary
+from poruchenie.reconcile import Expected, payment_problems, read_payment, summary
 from poruchenie.shop import Shop
 from poruchenie.signing import SigningKey
 from poruchenie.status import STATUS_TTL, OrderState, describe, read_state
@@ -514,6 +514,53 @@ class Dialog:
                 },
                 now=self.clock(),
             )
+
+    def relink(self, fact: str) -> Reply | None:
+        """ЮKassa закрыла ссылку без оплаты: тот же заказ — новым поручением, с карточкой и «Подтверждаю».
+
+        Канал зовёт это, когда наблюдение прочитало отмену платежа; `fact` — что случилось, словами для
+        покупателя. Код ещё раз читает прежний платёж: новое поручение — только если ЮKassa его закрыла,
+        иначе прежняя ссылка может принять деньги, и новая дала бы вторую оплату. Корзина пересчитывается
+        по нынешнему каталогу. None — нового поручения нет (платёж не закрыт или не прочитан, заказ уже
+        оплачен, разговор у сотрудника): тогда канал зовёт человека.
+        """
+        old, mandate = self.payment_id, self.mandate
+        if old is None or mandate is None or self.caller is None or self.paid or self.human_since is not None:
+            return None
+        payment = read_payment(self.caller, old)
+        if payment is None or payment.get("status") != "canceled":
+            return None
+        now = self.clock()
+        self._buttons, self._used, self._done, self._carded = [], [], [], False
+        self._log("payment.renewed", {"payment_id": old, "mandate": mandate.id}, now)
+        self.payment_id = self.link = self.link_refused = None
+        self.expected, self._arguments, self._kassa_read = None, None, None
+        self.mandate = None  # подтверждённое поручение сработало: его платёж закрыт, новое — заново
+        self.facts.discard("create_payment")  # ссылки сейчас нет: модель не скажет, что она отправлена
+        before = self.cart.total if self.cart is not None else None
+        renewed = self._reprice() or self._issue(now)
+        if isinstance(renewed, str):
+            text = f"{fact} Тот же заказ заново не оформить: {renewed}. Напишите, что поменять."
+            return self._finish(Reply(text, "code"), now)
+        text = f"{fact} Вот тот же заказ заново — подтвердите, и пришлю новую ссылку."
+        if before is not None and self.cart is not None and self.cart.total != before:
+            now_total, was = display_rub(self.cart.total), display_rub(before)
+            text += f" Итог по нынешнему каталогу — {now_total} вместо {was}."
+        return self._finish(Reply(text, "code", buttons=(CONFIRM,), card=self._card()), now)
+
+    def _reprice(self) -> str | None:
+        """Та же корзина по нынешнему каталогу: за час цена или доставка могли измениться. Строка — отказ."""
+        cart = self.cart
+        if cart is None:
+            return "корзина не собрана"
+        items = [CartItem(line.sku, line.qty) for line in cart.lines]
+        promo = self._promo() if cart.promo is not None else None
+        try:
+            fresh = price_cart(self.shop, items, promo, delivery=cart.fulfillment == "delivery")
+        except PricingError as exc:
+            return exc.detail
+        self._set_cart(fresh)
+        return None
 
     # --- модель ---------------------------------------------------------------------------
 

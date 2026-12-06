@@ -14,9 +14,12 @@ from poruchenie.receipt import Customer, payment_arguments
 from poruchenie.reconcile import Expected, ReconcileError
 from poruchenie.shop import load_shop
 from poruchenie.watch import (
+    CANCELED_TEXT,
     CHECK_LINK_TEXT,
     CHECK_PAYMENT_TEXT,
     CHECK_RECEIPT_TEXT,
+    EXPIRED_FACT,
+    EXPIRED_TEXT,
     MONEY_RECEIVED_TEXT,
     PAID_TEXT,
     PAYMENT_POLLS,
@@ -27,6 +30,7 @@ from poruchenie.watch import (
     WatchError,
     Watchlist,
     next_poll,
+    offer_fact,
     run_once,
 )
 
@@ -126,6 +130,11 @@ def _no_receipt(_: timedelta) -> str | None:
     return None
 
 
+def _closed_at_62(elapsed: timedelta) -> str | None:
+    """Неоплаченный платёж: ЮKassa закрывает его сама на 62-й минуте, как живой сервер."""
+    return "canceled" if elapsed >= timedelta(minutes=62) else "pending"
+
+
 def test_paid_only_after_registered_receipt() -> None:
     watch = _watch()
     log = _drive(watch, _paid_at_40s, _receipt_at_70s, timedelta(minutes=5), NOON_MSK)
@@ -164,20 +173,34 @@ def test_paid_message_carries_the_fields_for_the_tax_service_app() -> None:
     assert paid.text == PAID_TEXT
 
 
-def test_one_reminder_then_new_link_after_an_hour() -> None:
-    log = _drive(_watch(), _pending, _no_receipt, timedelta(minutes=65), NOON_MSK)
+def test_one_reminder_then_new_link_once_the_kassa_closes_the_old_one() -> None:
+    """Новая ссылка — только после отмены прежней в ЮKassa: до неё старая ещё принимает деньги."""
+    log = _drive(_watch(), _closed_at_62, _no_receipt, timedelta(minutes=65), NOON_MSK)
     assert _buyer(log) == ["reminder", "offer_new_link"]
     reminder, offer = (t for t, m in log if m.to == "buyer")
     after = timedelta(minutes=SHOP.policy.reminder_after_minutes)
     assert after <= reminder < after + timedelta(minutes=1)
-    assert offer >= timedelta(minutes=60)
+    assert timedelta(minutes=62) <= offer < timedelta(minutes=63)
+    assert log[-1][1].text == EXPIRED_TEXT and log[-1][1].text.startswith(EXPIRED_FACT)
+    assert offer_fact(log[-1][1].text) == EXPIRED_FACT  # канал с разговором сразу выпускает поручение
+    assert _owner(log) == []
+
+
+def test_a_link_the_kassa_never_closes_goes_to_the_owner_without_a_new_link() -> None:
+    watch = _watch()
+    log = _drive(watch, _pending, _no_receipt, timedelta(minutes=75), NOON_MSK)
+    assert _buyer(log) == ["reminder"] and _owner(log) == ["indeterminate"]
+    [(_, alarm)] = [(t, m) for t, m in log if m.to == "owner"]
+    assert "так и не закрыла неоплаченный платёж" in alarm.text
+    assert "новую ссылку покупателю не предлагали" in alarm.text
+    assert watch.done
 
 
 def test_no_reminder_in_quiet_hours() -> None:
     zone = timedelta(hours=SHOP.utc_offset_hours)
     quiet = datetime.combine(NOON_MSK.date(), SHOP.policy.quiet_start, tzinfo=UTC) - zone
     start = quiet - timedelta(minutes=10)
-    log = _drive(_watch(start), _pending, _no_receipt, timedelta(minutes=65), start)
+    log = _drive(_watch(start), _closed_at_62, _no_receipt, timedelta(minutes=65), start)
     assert "reminder" not in _buyer(log)
     assert "offer_new_link" in _buyer(log)
 
@@ -189,8 +212,13 @@ def test_canceled_payment_offers_new_link() -> None:
     watch = _watch()
     log = _drive(watch, canceled_at_5min, _no_receipt, timedelta(minutes=10), NOON_MSK)
     assert _buyer(log) == ["offer_new_link"]
-    assert "деньги не списаны" in log[0][1].text
+    assert log[0][1].text == CANCELED_TEXT and "деньги не списаны" in log[0][1].text
     assert watch.stage == "canceled"
+    early = _watch()  # причину отмены ЮKassa пишет в cancellation_details: по ней — «срок истёк»
+    details = {"party": "yoo_money", "reason": "expired_on_confirmation"}
+    expired = _payment("canceled", cancellation_details=details)
+    [message] = early.observe_payment(expired, NOON_MSK + timedelta(minutes=5))
+    assert message.text == EXPIRED_TEXT
 
 
 def test_late_receipt_alerts_owner_once_and_never_says_paid() -> None:
@@ -202,13 +230,19 @@ def test_late_receipt_alerts_owner_once_and_never_says_paid() -> None:
     assert watch.done
 
 
-def test_money_after_new_link_warns_owner_about_double_payment() -> None:
+def test_money_in_the_last_minutes_of_a_link_is_an_ordinary_payment() -> None:
+    """После часа, но до отмены в ЮKassa ссылка ещё работает: новой не предлагали — и двух оплат нет."""
+
     def paid_late(elapsed: timedelta) -> str | None:
         return "succeeded" if elapsed >= timedelta(minutes=61) else "pending"
 
-    log = _drive(_watch(), paid_late, _receipt_at_70s, timedelta(minutes=63), NOON_MSK)
-    assert _buyer(log)[:3] == ["reminder", "offer_new_link", "money_received"]
-    assert "paid_after_expiry" in _owner(log)
+    def receipt_late(elapsed: timedelta) -> str | None:
+        return "succeeded" if elapsed >= timedelta(minutes=61, seconds=30) else None
+
+    watch = _watch()
+    log = _drive(watch, paid_late, receipt_late, timedelta(minutes=63), NOON_MSK)
+    assert _buyer(log) == ["reminder", "money_received", "paid"]
+    assert _owner(log) == [] and watch.stage == "paid"
 
 
 def test_unpaid_is_never_claimed_without_a_fresh_read() -> None:
@@ -287,8 +321,9 @@ def test_watchlist_runs_every_open_payment_and_drops_finished_ones() -> None:
         watchlist.add(paid)
 
     def payment(payment_id: str) -> View:
-        money = payment_id == "pay-paid" and moment - NOON_MSK >= PAID_AT
-        return _payment("succeeded" if money else "pending", payment_id)
+        if payment_id == "pay-paid":
+            return _payment("succeeded" if moment - NOON_MSK >= PAID_AT else "pending", payment_id)
+        return _payment(_closed_at_62(moment - NOON_MSK) or "pending", payment_id)
 
     def receipts(payment_id: str) -> list[View]:
         return [_receipt("succeeded", payment_id)] if moment - NOON_MSK >= RECEIPT_AT else []
@@ -300,9 +335,9 @@ def test_watchlist_runs_every_open_payment_and_drops_finished_ones() -> None:
         sent = watchlist.run(moment, payment, receipts)
         log += [(watch.payment_id, message.kind) for watch, message in sent]
     assert [kind for pid, kind in log if pid == "pay-paid"] == ["money_received", "paid"]
-    assert [kind for pid, kind in log if pid == "pay-open"][:2] == ["reminder", "offer_new_link"]
-    assert paid not in watchlist.open
-    assert watchlist.due(moment) is None or unpaid in watchlist.open
+    assert [kind for pid, kind in log if pid == "pay-open"] == ["reminder", "offer_new_link"]
+    assert paid not in watchlist.open and unpaid not in watchlist.open
+    assert watchlist.due(moment) is None
 
 
 # Сверка с поручением: статус succeeded ещё не значит «оплачен этот заказ этим чеком».
