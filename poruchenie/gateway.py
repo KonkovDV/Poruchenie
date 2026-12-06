@@ -291,12 +291,27 @@ def resolve(
     if intent.kind == "invoice":
         return Resolution("owner", None, (), "счёт найти нельзя: списка счетов у сервера нет")
     found = tuple(str(r.get("id")) for r in rows if _matches(intent, r, known))
-    if len(found) == 1:
+    if len(found) == 1 and complete:
         return Resolution("accept", found[0], found, "найдена ровно одна операция с той же суммой и кодом")
-    if found:
+    if len(found) > 1:
         return Resolution("owner", None, found, "найдено несколько подходящих операций — решает владелец")
+    return _unproven(intent, found, now=now, complete=complete)
+
+
+def _unproven(intent: Intent, found: tuple[str, ...], *, now: datetime, complete: bool) -> Resolution:
+    """Операции нет — или она одна, но в неполном списке: он доказывает, что операция есть, но не что
+    она одна (вторая могла остаться на непрочитанной странице). Пока список может отставать — читаем
+    снова, потом решает владелец."""
     if now - intent.sent_at < LIST_LAG_WINDOW:
-        return Resolution("wait", None, (), "список ещё может отставать — ищем снова, повтора нет")
+        why = "список прочитан не целиком" if found else "список ещё может отставать"
+        return Resolution("wait", None, found, why + " — ищем снова, повтора нет")
+    if found:
+        return Resolution(
+            "owner",
+            None,
+            found,
+            "найдена одна подходящая операция, но список прочитан не целиком — решает владелец",
+        )
     tail = "" if complete else "; список прочитан не целиком"
     return Resolution("owner", None, (), "операция не найдена после окна задержки списка" + tail)
 

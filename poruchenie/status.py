@@ -238,7 +238,7 @@ def _money_text(state: OrderState, *, contact: str | None, zone: timezone, read:
     total = display_rub(state.amount)
     if state.paid:
         sent = f" Сам чек ЮKassa отправила на {contact}." if contact else ""
-        numbers = _fiscal_text(state.fiscal, zone, total) if fiscal else ""
+        numbers = check_fields(state.fiscal, zone, total) if fiscal else ""
         return f"Оплачено, чек на {total} зарегистрирован {read}.{numbers}{sent}"
     if state.receipt == "canceled":
         return (
@@ -250,8 +250,11 @@ def _money_text(state: OrderState, *, contact: str | None, zone: timezone, read:
     return f"Оплата {total} получена {read}, ЮKassa оформляет чек — пришлю его здесь же."
 
 
-def _fiscal_text(fiscal: Fiscal | None, zone: timezone, total: str) -> str:
-    """Поля ручной проверки в приложении ФНС «Проверка чеков»: ФН, ФД, ФП, время, вид операции и сумма."""
+def check_fields(fiscal: Fiscal | None, zone: timezone, total: str) -> str:
+    """Поля ручной проверки в приложении ФНС «Проверка чеков»: ФН, ФД, ФП, время, вид операции и сумма.
+
+    Пустая строка, если касса не прислала номера чека: тогда сообщение обходится без них.
+    """
     if fiscal is None:
         return ""
     when = f"{fiscal.registered_at.astimezone(zone):%d.%m.%Y %H:%M}, " if fiscal.registered_at else ""

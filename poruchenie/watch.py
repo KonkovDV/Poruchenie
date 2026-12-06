@@ -30,8 +30,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, Literal
 
+from poruchenie.money import display_rub
 from poruchenie.reconcile import Expected, payment_problems, payment_receipt, receipt_problems, summary
 from poruchenie.shop import PLATFORM, Policy
+from poruchenie.status import Fiscal, check_fields
 
 Stage = Literal[
     "link_issued", "waiting", "money_received", "paid", "canceled", "expired", "mismatch", "indeterminate"
@@ -234,7 +236,9 @@ class PaymentWatch:
                 return self._mismatch("receipt", problems, money=True)
             self._stage = "paid"
             self._finish()
-            return [Message("buyer", "paid", PAID_TEXT)]
+            # ФН, ФД и ФП — сразу в «Оплачено»: чек проверяется в приложении ФНС, не дожидаясь письма.
+            fields = check_fields(Fiscal.of(receipt), self._zone, display_rub(self._expected.amount))
+            return [Message("buyer", "paid", PAID_TEXT + fields)]
         if status == "canceled":
             return self._give_up(
                 "ЮKassa не зарегистрировала чек: статус чека canceled. "

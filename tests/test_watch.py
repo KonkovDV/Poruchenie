@@ -139,6 +139,31 @@ def test_paid_only_after_registered_receipt() -> None:
     assert watch.done
 
 
+FISCAL = {
+    "fiscal_storage_number": "9286000100001341",
+    "fiscal_document_number": "290551002",
+    "fiscal_attribute": "756525002",
+    "registered_at": "2026-12-05T09:01:10.000Z",
+}
+
+
+def test_paid_message_carries_the_fields_for_the_tax_service_app() -> None:
+    """ФН, ФД, ФП, время, вид операции и сумма — сразу в «Оплачено»; без номеров — как раньше."""
+    watch = _watch()
+    watch.observe_payment(_payment("succeeded"), NOON_MSK)
+    [paid] = watch.observe_receipts([_receipt("succeeded", **FISCAL)], NOON_MSK + timedelta(seconds=30))
+    assert _plain(paid.text) == (
+        f"{PAID_TEXT} Для проверки в приложении ФНС «Проверка чеков»: ФН 9286000100001341, ФД 290551002, "
+        "ФП 756525002, 05.12.2026 12:01, приход 7 620 ₽."
+    )
+    plain = _watch()
+    plain.observe_payment(_payment("succeeded"), NOON_MSK)
+    [paid] = plain.observe_receipts(
+        [_receipt("succeeded", fiscal_attribute="нет")], NOON_MSK + timedelta(seconds=30)
+    )
+    assert paid.text == PAID_TEXT
+
+
 def test_one_reminder_then_new_link_after_an_hour() -> None:
     log = _drive(_watch(), _pending, _no_receipt, timedelta(minutes=65), NOON_MSK)
     assert _buyer(log) == ["reminder", "offer_new_link"]

@@ -364,14 +364,20 @@ def test_full_purchase_from_start_to_paid_after_the_receipt() -> None:
     seen: dict[str, bool] = {}
 
     def watch() -> bool:
-        for said in (MONEY_RECEIVED_TEXT, PAID_TEXT):
-            if said in stand.texts() and said not in seen:
+        texts = stand.texts()
+        for said, sent in (
+            (MONEY_RECEIVED_TEXT, MONEY_RECEIVED_TEXT in texts),
+            (PAID_TEXT, bool(_paid(texts))),
+        ):
+            if sent and said not in seen:
                 seen[said] = stand.simulator.receipt_registered(payment["id"])
         return PAID_TEXT in seen
 
     stand.wait(120, until=watch)
     assert seen == {MONEY_RECEIVED_TEXT: False, PAID_TEXT: True}  # «Оплачено» — только после чека
-    assert stand.texts()[-2:] == [MONEY_RECEIVED_TEXT, PAID_TEXT]
+    received, paid = stand.texts()[-2:]
+    assert received == MONEY_RECEIVED_TEXT and paid.startswith(PAID_TEXT)
+    assert "«Проверка чеков»: ФН 9286000100001341, ФД " in paid  # чек проверяется в приложении ФНС сразу
     assert stand.dialog().paid and "dialog.paid" in [e.kind for e in stand.journal.entries()]
     assert link["markup"] == {"inline_keyboard": []}
     sent = stand.telegram.calls("sendMessage")
@@ -540,7 +546,12 @@ def test_watch_alarms_reach_the_staff_chat() -> None:
     stand.transport.lose_answer("get_receipts", times=10_000)  # чек не читается: ЮKassa молчит
     stand.wait(6 * 60)
     alarm = [text for text in stand.texts(STAFF) if text.startswith(f"Чат {BUYER}: Платёж {payment}")]
-    assert alarm and PAID_TEXT not in stand.texts()
+    assert alarm and not _paid(stand.texts())
+
+
+def _paid(texts: list[str]) -> list[str]:
+    """«Оплачено» покупателю — по началу: за ним идут поля чека для приложения ФНС."""
+    return [text for text in texts if text.startswith(PAID_TEXT)]
 
 
 PAYMENT_TOOLS = ("create_payment", "get_payment")
@@ -615,7 +626,7 @@ def test_receipt_unlike_the_mandate_is_never_paid_and_staff_hear_of_it() -> None
     stand.click(link)
     stand.wait(2 * 60, until=lambda: CHECK_RECEIPT_TEXT in stand.texts())
     texts = stand.texts()
-    assert CHECK_RECEIPT_TEXT in texts and PAID_TEXT not in texts
+    assert CHECK_RECEIPT_TEXT in texts and not _paid(texts)
     assert not stand.dialog().paid
     [alarm] = [t.replace("\xa0", " ") for t in stand.texts(STAFF) if "чек не совпадает" in t]
     assert alarm.startswith(f"Чат {BUYER}: Платёж {payment}")
@@ -630,7 +641,7 @@ def test_unpaid_link_gets_one_reminder_and_staff_hears_when_it_expires() -> None
     texts = stand.texts()
     assert texts.count(REMINDER_TEXT) == 1 and EXPIRED_TEXT in texts  # 15:30 у магазина — не тихие часы
     assert f"Чат {BUYER}: {NO_NEW_LINK}" in stand.texts(STAFF)
-    assert PAID_TEXT not in texts
+    assert not _paid(texts)
 
 
 def test_without_a_staff_chat_the_bot_warns_and_logs_no_buyer_words() -> None:

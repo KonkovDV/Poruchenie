@@ -40,6 +40,7 @@
 | Денежный вызов не повторяется после сбоя сервера | `tests/test_mcp.py::test_money_is_never_retried_after_502` |
 | Неизвестный исход денежного вызова ведёт к поиску, а не к повтору | `tests/test_mcp_errors.py::test_unknown_outcome_read_retries_money_waits_for_search` |
 | Потерянный ответ ведёт к поиску по списку, второй платёж не создаётся | `tests/test_gateway.py::test_lost_payment_answer_is_found_not_resent` |
+| Одна найденная операция в неполном списке — не доказательство: список читается снова, после окна задержки решает владелец | `tests/test_gateway.py::test_one_candidate_in_an_incomplete_list_is_not_proof` |
 | Пока исход денежной операции неизвестен, новых денег по заказу нет | `tests/test_gateway.py::test_no_new_money_while_an_operation_is_open_or_unknown` |
 | Платёж и возврат идут через один шлюз, вызов уходит один раз при любом исходе | `tests/test_gateway.py::test_send_never_resends_a_lost_payment` |
 | Через API потерянный ответ разрешается повтором с тем же ключом идемпотентности | `tests/test_kassa_api.py::test_lost_answer_is_settled_by_a_retry_with_the_same_key` |
@@ -88,6 +89,7 @@
 | Деньги по платежу без кода поручения — не оплата заказа: покупатель узнаёт, что оплату проверяет магазин, владелец — что не совпало | `tests/test_watch.py::test_money_on_a_payment_without_the_mandate_code_is_not_this_order` |
 | Второй чек и чек возврата не подменяют чек прихода при сверке | `tests/test_watch.py::test_second_receipt_and_refund_receipt_do_not_hide_the_first` |
 | Строки из ответа кассы владелец видит очищенными от управляющих и невидимых знаков и короткими | `tests/test_reconcile.py::test_strings_from_the_kassa_reach_the_owner_clean_and_short` |
+| «Оплачено» приходит с полями проверки чека в приложении ФНС «Проверка чеков»: ФН, ФД, ФП, время, приход и сумма | `tests/test_watch.py::test_paid_message_carries_the_fields_for_the_tax_service_app` |
 | «Где мой заказ?» и «пришлите чек» после ссылки — ответ кода по свежему чтению кассы и только по платежу этого покупателя | `tests/test_status.py::test_each_buyer_hears_only_about_their_own_payment` |
 | В ответе на вопрос «Оплачено» — только с чеком прихода, совпавшим с поручением; вместе с ним — данные чека (ФН, ФД, ФП) | `tests/test_status.py::test_paid_answer_carries_the_receipt_data_and_proves_the_receipt`, `tests/test_status.py::test_a_receipt_unlike_the_mandate_is_never_called_paid` |
 | Кассу не прочитали — «не удалось проверить», а не «не оплачено»; пустой список возвратов — не «возвратов нет» | `tests/test_status.py::test_unreadable_kassa_is_not_unpaid`, `tests/test_status.py::test_refunds_are_told_only_when_the_kassa_shows_them` |

@@ -3,7 +3,7 @@
 [![CI](https://github.com/KonkovDV/Poruchenie/actions/workflows/ci.yml/badge.svg)](https://github.com/KonkovDV/Poruchenie/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB)
 ![mypy strict](https://img.shields.io/badge/mypy-strict-2A6DB2)
-![tests](https://img.shields.io/badge/tests-1355-brightgreen)
+![tests](https://img.shields.io/badge/tests-1357-brightgreen)
 [![MCP YooKassa](https://img.shields.io/badge/MCP%20YooKassa-live%20probe%2012%2F12-brightgreen)](docs/MCP_FACTS.md)
 [![live LLM](https://img.shields.io/badge/live%20LLM-16%20runs-brightgreen)](docs/LIVE_LLM.md)
 [![eval](https://img.shields.io/badge/blind%20eval-40%20replies-brightgreen)](docs/EVAL.md)
@@ -41,7 +41,7 @@
 | Сервер MCP ЮKassa | 12 проверок из 12. Набор инструментов совпал со снимком в репозитории по sha256 | `probe --live`, [MCP_FACTS.md](docs/MCP_FACTS.md) |
 | Проверка ответов модели | Набор из 36 черновиков живых прогонов и оценки: поймано 7 нарушений из 7, честные ответы прошли все 29 из 29 | `tests/test_live_drafts.py` |
 | Расход модели | 0,12–0,22 ₽ на оплаченный заказ с Qwen3-235B по курсу 83 ₽ за доллар | журнал хода, [LIVE_LLM.md](docs/LIVE_LLM.md#сколько-стоит-модель) |
-| Код | 1355 тестов, mypy в строгом режиме, поиск секретов | `make check` |
+| Код | 1357 тестов, mypy в строгом режиме, поиск секретов | `make check` |
 
 ## С чего начать
 
@@ -192,7 +192,7 @@ sequenceDiagram
   - После вручения магазин выбивает второй чек «Полный расчёт» с зачётом предоплаты: `python -m poruchenie handed-over --shop data/shops/flowers --payment-id <id> --email <почта>`. Команда идёт через API ЮKassa и выбивает один чек на платёж (`tests/test_receipt.py::test_second_receipt_offsets_the_prepayment_after_handover`, `tests/test_kassa_api.py::test_second_receipt_after_handover_is_issued_once`).
   - Чек возврата после второго чека — тоже «Полный расчёт».
   - Если по платежу был возврат, второй чек выбивает человек: на остаток команда его не собирает.
-- **«Оплачено» — вместе с чеком.** Документ, который подтверждает оплату покупателю, — кассовый чек (ст. 493 Гражданского кодекса, 54-ФЗ). Поэтому «Оплачено» приходит, когда ЮKassa зарегистрировала чек, а не в момент списания денег (`tests/test_watch.py::test_paid_only_after_registered_receipt`).
+- **«Оплачено» — вместе с чеком.** Документ, который подтверждает оплату покупателю, — кассовый чек (ст. 493 Гражданского кодекса, 54-ФЗ). Поэтому «Оплачено» приходит, когда ЮKassa зарегистрировала чек, а не в момент списания денег (`tests/test_watch.py::test_paid_only_after_registered_receipt`). В самом сообщении — ФН, ФД и ФП: чек проверяется в приложении ФНС «Проверка чеков», не дожидаясь письма (`tests/test_watch.py::test_paid_message_carries_the_fields_for_the_tax_service_app`).
 - **Чеки от ЮKassa.** Если магазин отправляет чеки через «Чеки от ЮKassa», чек уходит только на почту и не длиннее 80 позиций. Агент сразу просит почту, а не телефон (`tests/test_dialog.py::test_receipts_from_yookassa_make_the_agent_ask_for_an_email`).
   - Если ЮKassa не подтвердила, что магазин отправляет чеки, деньги не двигаются (`tests/test_kassa_api.py::test_shop_without_receipts_moves_no_money`).
 - **Персональные данные (152-ФЗ).** Ссылка на политику обработки персональных данных стоит в приветствии, до того как покупатель назовёт почту, телефон и адрес.
@@ -258,7 +258,7 @@ python scripts/eval_understanding.py --rules
 
 | Команда | Что покажет |
 |---|---|
-| `make check` | ruff, mypy в строгом режиме, 1355 тестов pytest и поиск секретов |
+| `make check` | ruff, mypy в строгом режиме, 1357 тестов pytest и поиск секретов |
 | `stand` | Стенд «Попробуйте сломать» на http://127.0.0.1:8000: слева покупатель, посередине — что решила модель и что сделал код, справа — журнал владельца. Можно попробовать уговорить агента продать букет за рубль. Касса — симулятор; без `--llm` разговор ведут правила |
 | `dialog` | Разговор от реплики «букет до 3000 к утру, жена любит пионы» до чека. Модель по сценарию дважды ошибается нарочно: пишет «ссылку отправил» до платежа и повторяет цену 1 ₽ из поддельной служебной строки. Код ловит обе ошибки. С `--html` команда сохраняет страницу-протокол, как на картинке выше |
 | `dialog --chat` | Тот же разговор, но реплики покупателя пишете вы. Чтобы нажать «Подтверждаю», ответьте «да» под карточкой |

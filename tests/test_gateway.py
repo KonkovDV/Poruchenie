@@ -214,6 +214,27 @@ def test_wrong_amount_or_time_is_not_a_candidate() -> None:
     assert resolve(intent, rows, now=now + timedelta(minutes=5)).candidates == ()
 
 
+def test_one_candidate_in_an_incomplete_list_is_not_proof() -> None:
+    """Неполный список доказывает, что операция есть, но не что она одна: читаем снова, потом — владелец."""
+    stand = Stand()
+    now = stand.clock.now()
+    intent = Intent("payment", stand.marker, Decimal("3850.00"), now)
+    rows = [
+        {
+            "id": "a",
+            "amount": {"value": "3850.00"},
+            "description": stand.marker,
+            "created_at": now.isoformat(),
+        }
+    ]
+    early, late = now + timedelta(seconds=5), now + timedelta(minutes=5)
+    assert resolve(intent, rows, now=early).verdict == "accept"  # список целиком — одна операция
+    waiting = resolve(intent, rows, now=early, complete=False)
+    assert (waiting.verdict, waiting.found) == ("wait", None)
+    owner = resolve(intent, rows, now=late, complete=False)
+    assert (owner.verdict, owner.candidates) == ("owner", ("a",)) and "не целиком" in owner.reason
+
+
 def test_bad_transitions_and_intents_are_rejected() -> None:
     stand = Stand()
     operation = stand.ledger.begin(
