@@ -101,6 +101,9 @@ STAFF_COMMANDS = frozenset({"resume", "reply", "stock", "restock"})
 CONFIRM_DATA = "ok:"  # данные кнопки «Подтверждаю»: ok:<номер поручения>
 SIM_DATA = "sim:"  # данные кнопки оплаты на симуляторе: sim:<номер платежа>
 REVOKE_DATA = {CANCEL_SUBSCRIPTION: "revoke:subscription", UNLINK_CARD: "revoke:card"}
+# Цвет кнопок (Bot API 9.4, поле `style`): согласие — зелёное, отзыв карты и подписки — красное.
+# Старые приложения Telegram покажут обычные кнопки: смысл несёт текст, а не цвет.
+STYLE = {CONFIRM: "success", CANCEL_SUBSCRIPTION: "danger", UNLINK_CARD: "danger"}
 REVOKE_BUTTON = {data: button for button, data in REVOKE_DATA.items()}
 SIM_PAY = "Оплатить на симуляторе"
 PHONE_BUTTON = "Отправить телефон для чека"
@@ -791,7 +794,7 @@ class TelegramBot:
 
     def _inline(self, chat: Chat, labels: Sequence[str]) -> dict[str, Any] | None:
         rows = [
-            [{"text": label, "callback_data": data}]
+            [{"text": label, "callback_data": data, **({"style": STYLE[label]} if label in STYLE else {})}]
             for label in dict.fromkeys(labels)
             if (data := self._button_data(chat.dialog, label)) is not None
         ]

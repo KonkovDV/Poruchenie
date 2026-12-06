@@ -372,6 +372,8 @@ def test_full_purchase_from_start_to_paid_after_the_receipt() -> None:
     )
     assert "итог 3\xa0340\xa0₽" in text["text"] and card["text"].startswith(f"Поручение {mandate.id}")
     assert _buttons(card) == [(CONFIRM, f"ok:{mandate.id}")]
+    [[confirm]] = card["markup"]["inline_keyboard"]
+    assert confirm["style"] == "success"  # согласие зелёное; цвет — подсказка, смысл несёт текст
 
     [link] = stand.click(card)
     assert stand.telegram.answered == ["q4"]  # нажатие подтверждено Telegram
