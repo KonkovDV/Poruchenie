@@ -563,6 +563,8 @@ class LlmClient:
         conversation.rub += usage.rub
         if choice.get("finish_reason") == "content_filter":
             return _failure("refused", "CONTENT_FILTER", "ответ остановил фильтр провайдера", usage)
+        if choice.get("finish_reason") == "length":  # фраза оборвана, вызов инструмента может быть неполным
+            return _failure("refused", "CUT_OFF", "ответ обрезан лимитом токенов", usage)
         conversation.messages.append(Message("assistant", content, tuple(masked for masked, _ in calls)))
         served = str(reply.get("model") or "")[:120]
         revealed = tuple(call for _, call in calls)

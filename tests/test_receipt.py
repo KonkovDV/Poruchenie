@@ -12,9 +12,11 @@ from poruchenie.receipt import (
     ReceiptError,
     assert_receipt_matches,
     build_receipt,
+    handover_of,
     payment_arguments,
     receipt_items,
     receipt_total,
+    settlement_receipt,
 )
 from poruchenie.shop import load_shop
 
@@ -28,7 +30,8 @@ def test_payment_with_delivery() -> None:
     items = receipt["items"]
     assert isinstance(items, list)
     assert [i["payment_subject"] for i in items if isinstance(i, dict)] == ["commodity", "service", "service"]
-    assert {i["payment_mode"] for i in items if isinstance(i, dict)} == {"full_payment"}
+    # Доставка: товар у покупателя позже оплаты — первый чек «Предоплата 100 %».
+    assert {i["payment_mode"] for i in items if isinstance(i, dict)} == {"full_prepayment"}
     assert {i["measure"] for i in items if isinstance(i, dict)} == {"piece"}
     assert receipt["internet"] is True
     assert receipt["tax_system_code"] == 2
@@ -60,6 +63,70 @@ def test_prepayment_when_goods_are_handed_over_later() -> None:
     cart = price_cart(FLOWERS, [CartItem("rose-11", 1)])
     items = receipt_items(cart, handover="later")
     assert {i["payment_mode"] for i in items} == {"full_prepayment"}
+
+
+@pytest.mark.parametrize("delivery", [True, False])
+def test_orders_from_chat_are_prepaid_whether_delivered_or_picked_up(delivery: bool) -> None:
+    items = [CartItem("rose-11", 1)]
+    cart = (
+        price_cart(FLOWERS, items) if delivery else replace(price_cart(FLOWERS, items), fulfillment="pickup")
+    )
+    assert handover_of(cart) == "later"
+    receipt = payment_arguments("M-1A2B3C4D5E", cart, BUYER, FLOWERS)["receipt"]
+    assert isinstance(receipt, dict) and isinstance(receipt["items"], list)
+    assert {i["payment_mode"] for i in receipt["items"] if isinstance(i, dict)} == {"full_prepayment"}
+
+
+def test_goods_handed_over_at_payment_keep_full_payment() -> None:
+    cart = price_cart(FLOWERS, [CartItem("rose-11", 1)])
+    assert {i["payment_mode"] for i in receipt_items(cart, handover="at_payment")} == {"full_payment"}
+
+
+def test_second_receipt_offsets_the_prepayment_after_handover() -> None:
+    cart = price_cart(FLOWERS, [CartItem("peony-7", 1), CartItem("card-text", 1)])
+    first = receipt_items(cart)
+    body = settlement_receipt("pay-1", first, BUYER, tax_system_code=2)
+    items = body["items"]
+    assert isinstance(items, list)
+    assert {i["payment_mode"] for i in items if isinstance(i, dict)} == {"full_payment"}
+    assert [(i["description"], i["quantity"], i["amount"]) for i in items if isinstance(i, dict)] == [
+        (i["description"], i["quantity"], i["amount"]) for i in first
+    ]
+    assert body["settlements"] == [{"type": "prepayment", "amount": {"value": "3490.00", "currency": "RUB"}}]
+    assert (body["type"], body["payment_id"], body["send"], body["tax_system_code"]) == (
+        "payment",
+        "pay-1",
+        True,
+        2,
+    )
+    assert receipt_total(body) == cart.total
+
+
+def test_second_receipt_reads_items_as_get_receipts_returns_them() -> None:
+    cart = price_cart(FLOWERS, [CartItem("rose-11", 2)])
+    listed = [
+        {**item, "quantity": float(item["quantity"])} for item in receipt_items(cart)
+    ]  # 2.0, как у ЮKassa
+    body = settlement_receipt("pay-1", listed, BUYER, tax_system_code=2)
+    assert receipt_total(body) == cart.total
+
+
+@pytest.mark.parametrize(
+    ("first", "code"),
+    [
+        ([], "EMPTY"),
+        ("paid in full", "NOT_PREPAID"),
+    ],
+)
+def test_second_receipt_needs_a_prepaid_first_receipt(first: object, code: str) -> None:
+    cart = price_cart(FLOWERS, [CartItem("rose-11", 1)])
+    items = receipt_items(cart, handover="at_payment") if first == "paid in full" else []
+    with pytest.raises(ReceiptError) as err:
+        settlement_receipt("pay-1", items, BUYER, tax_system_code=2)
+    assert err.value.code == code
+    with pytest.raises(ReceiptError) as no_payment:
+        settlement_receipt("", receipt_items(cart), BUYER, tax_system_code=2)
+    assert no_payment.value.code == "NO_PAYMENT"
 
 
 def test_partial_refund_receipt_takes_only_named_lines() -> None:

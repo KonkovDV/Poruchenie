@@ -8,20 +8,26 @@ from typing import Any
 
 import pytest
 
+from poruchenie.__main__ import _prepaid_items, _StopError
 from poruchenie.gateway import Intent, Ledger, Operation, idempotence_key, send
 from poruchenie.kassa_api import (
+    API_TIMEOUT,
     ApiTransport,
+    ReceiptRefusedError,
     api_request,
     kassa_client,
     kassa_label,
     kassa_secret_env,
+    provider_problem,
+    settlement_key,
     tool_view,
 )
-from poruchenie.mcp import HttpTransport, McpClient, McpConnectError, Outcome, fetch_all
+from poruchenie.mcp import DEFAULT_TIMEOUT, HttpTransport, McpClient, McpConnectError, Outcome, fetch_all
 from poruchenie.mcp_schema import PRODUCTION_HINT, PRODUCTION_SNAPSHOT_PATH, load_snapshot
 from poruchenie.mcp_sim import ApiSimulatorHandler, FakeClock, McpSimulator, SimulatorTransport
 from poruchenie.pricing import CartItem, price_cart
-from poruchenie.receipt import Customer, build_receipt, payment_arguments
+from poruchenie.receipt import Customer, build_receipt, payment_arguments, settlement_receipt
+from poruchenie.refund import handed_over_already
 from poruchenie.shop import ApiSettings, ShopConfigError, load_shop
 
 SHOP_DIR = Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers"
@@ -71,7 +77,12 @@ def test_connect_checks_the_key_and_serves_the_pinned_tools(kassa: Kassa) -> Non
     assert kassa.client.report is not None and kassa.client.report.matches
     assert kassa.client.idempotent and kassa.client.money_stopped == ()
     assert kassa.handler.requests[0].path == "me"
-    assert kassa.transport.account == {"account_id": "100500", "test": True, "fiscalization_enabled": True}
+    assert kassa.transport.account == {
+        "account_id": "100500",
+        "test": True,
+        "fiscalization": {"enabled": True, "provider": "atol"},
+        "fiscalization_enabled": True,
+    }
     assert kassa.client.server_info["name"] == "yookassa-api-v3"
 
 
@@ -336,22 +347,60 @@ def test_shop_yaml_api_section_is_checked(tmp_path: Path) -> None:
     assert "live_123" not in text
 
 
+def test_api_waits_longer_than_yookassa_takes_to_answer(tmp_path: Path) -> None:
+    """ЮKassa отвечает за 30 с или сама присылает HTTP 500: клиент ждёт дольше, чтобы получить её ответ."""
+    directory = shop_with(
+        tmp_path,
+        "\napi:\n  shop_id: '1234567'\n  key_env: POR_API_KEY_FLOWERS\n  return_url: https://t.me/flowers_bot\n",
+    )
+    client = kassa_client(load_shop(directory), environ={})
+    assert isinstance(client._transport, ApiTransport)
+    assert client._transport._timeout == API_TIMEOUT > 30
+    plain = kassa_client(SHOP, environ={"POR_MCP_TOKEN_FLOWERS": "x"})
+    assert isinstance(plain._transport, HttpTransport) and plain._transport._timeout == DEFAULT_TIMEOUT
+
+
 def test_live_mcp_path_is_unchanged_without_an_api_section() -> None:
     assert SHOP.api is None
     client = kassa_client(SHOP, environ={"POR_MCP_TOKEN_FLOWERS": "x"})
     assert isinstance(client._transport, HttpTransport)
 
 
-def test_shop_without_receipts_moves_no_money() -> None:
-    """Живая сверка 05.12: у тестового магазина API `fiscalization_enabled: false` — деньги стоят."""
+@pytest.mark.parametrize(
+    ("account", "why"),
+    [
+        # Живая сверка 05.12: тестовый магазин API ответил только устаревшим полем.
+        ({"fiscalization_enabled": False}, "fiscalization_enabled: false"),
+        ({"fiscalization": {"enabled": False, "provider": "atol"}}, "fiscalization.enabled: false"),
+        ({}, "нет fiscalization"),  # молчание — не «включено»
+    ],
+)
+def test_shop_without_receipts_moves_no_money(account: dict[str, Any], why: str) -> None:
     stand = Kassa()
-    stand.simulator.account["fiscalization_enabled"] = False
+    for key in ("fiscalization", "fiscalization_enabled"):
+        stand.simulator.account.pop(key)
+    stand.simulator.account.update(account)
     stand.client.connect()
     outcome = stand.client.call_keyed("create_payment", PAYMENT, "poruchenie-pay-3")
     assert outcome.status == "not_sent" and outcome.error is not None
-    assert outcome.error.category == "config" and "fiscalization_enabled" in outcome.error.message
+    assert outcome.error.category == "config" and why in outcome.error.message
     assert stand.client.call("get_payments", {}).ok
     assert [r.method for r in stand.handler.requests] == ["GET", "GET"]  # /me и список, POST не ушёл
+
+
+def test_receipts_from_yookassa_need_the_buyer_email() -> None:
+    """«Чеки от ЮKassa» уходят только на почту и не длиннее 80 позиций: такой платёж не отправляется."""
+    stand = Kassa()
+    stand.simulator.account["fiscalization"] = {"enabled": True, "provider": "yoo_receipt"}
+    stand.client.connect()
+    by_phone = payment_arguments("M-1A2B3C4D5E", CART, Customer(phone="79001234567"), SHOP)
+    outcome = stand.client.call_keyed("create_payment", by_phone, "poruchenie-pay-4")
+    assert outcome.status == "not_sent" and outcome.error is not None
+    assert outcome.error.category == "config" and "почту" in outcome.error.message
+    assert stand.client.call_keyed("create_payment", PAYMENT, "poruchenie-pay-5").ok
+    long = {**PAYMENT["receipt"], "items": PAYMENT["receipt"]["items"] * 81}
+    assert "не больше 80 позиций" in str(provider_problem(stand.transport.account, long))
+    assert provider_problem({"fiscalization": {"enabled": True, "provider": "atol"}}, long) is None
 
 
 def test_production_mcp_server_stops_money_and_names_the_way_out() -> None:
@@ -364,3 +413,74 @@ def test_production_mcp_server_stops_money_and_names_the_way_out() -> None:
     assert outcome.status == "not_sent" and outcome.error is not None and outcome.error.category == "disabled"
     assert simulator.truth_payments() == []
     assert "API ЮKassa" in PRODUCTION_HINT and "54-ФЗ" in PRODUCTION_HINT
+
+
+def _first_items(kassa: Kassa, payment_id: str) -> list[dict[str, Any]]:
+    listed = kassa.client.call("get_receipts", {"payment_id": payment_id})
+    assert listed.ok and listed.result is not None
+    (first,) = listed.result["items"]
+    items = first["items"]
+    assert {item["payment_mode"] for item in items} == {"full_prepayment"}  # доставка: предоплата
+    return list(items)
+
+
+def test_second_receipt_after_handover_is_issued_once(kassa: Kassa) -> None:
+    payment_id = kassa.paid_payment()
+    body = settlement_receipt(
+        payment_id, _first_items(kassa, payment_id), BUYER, tax_system_code=SHOP.seller.tax_system_code
+    )
+    key = settlement_key(payment_id)
+    first = kassa.transport.create_receipt(body, key=key)
+    again = kassa.transport.create_receipt(body, key=key)  # потерянный ответ: повтор с тем же ключом
+    assert first == again and first["payment_id"] == payment_id
+    assert first["settlements"] == [{"type": "prepayment", "amount": PAYMENT["amount"]}]
+    assert kassa.handler.requests[-1].path == "receipts" and kassa.handler.requests[-1].key == key
+    kassa.clock.advance(30)
+    listed = kassa.client.call("get_receipts", {"payment_id": payment_id})
+    assert listed.result is not None
+    modes = sorted(next(iter({i["payment_mode"] for i in r["items"]})) for r in listed.result["items"])
+    assert modes == ["full_payment", "full_prepayment"]  # два чека, а не три
+
+
+def test_second_receipt_is_refused_for_an_unpaid_payment(kassa: Kassa) -> None:
+    created = kassa.client.call("create_payment", PAYMENT)
+    assert created.result is not None
+    payment_id = str(created.result["id"])
+    items = build_receipt(CART, BUYER, tax_system_code=SHOP.seller.tax_system_code)["items"]
+    assert isinstance(items, list)
+    body = settlement_receipt(payment_id, items, BUYER, tax_system_code=SHOP.seller.tax_system_code)  # type: ignore[arg-type]
+    with pytest.raises(ReceiptRefusedError) as refused:
+        kassa.transport.create_receipt(body, key=settlement_key(payment_id))
+    assert refused.value.parameter == "payment_id"
+
+
+def test_first_receipt_paid_by_card_is_not_taken_for_the_second(kassa: Kassa) -> None:
+    """У первого чека API тоже есть settlements (`cashless`): второй чек ищется по зачёту аванса."""
+    payment_id = kassa.paid_payment()
+    listed = kassa.client.call("get_receipts", {"payment_id": payment_id})
+    assert listed.result is not None
+    assert listed.result["items"][0]["settlements"][0]["type"] == "cashless"
+    assert _prepaid_items(kassa.client, payment_id) == _first_items(kassa, payment_id)
+    assert handed_over_already(kassa.client, payment_id) is None  # возврат пока — предоплата
+
+
+def test_second_receipt_waiting_for_registration_is_not_sent_again(kassa: Kassa) -> None:
+    payment_id = kassa.paid_payment()
+    body = settlement_receipt(
+        payment_id, _first_items(kassa, payment_id), BUYER, tax_system_code=SHOP.seller.tax_system_code
+    )
+    kassa.transport.create_receipt(body, key=settlement_key(payment_id))
+    with pytest.raises(_StopError) as stop:  # чек ещё pending: второй раз не выбиваем
+        _prepaid_items(kassa.client, payment_id)
+    assert stop.value.code == 0 and "уже есть" in stop.value.text
+    assert handed_over_already(kassa.client, payment_id) == "at_payment"  # возврат — «Полный расчёт»
+
+
+def test_second_receipt_after_a_refund_is_left_to_a_person(kassa: Kassa) -> None:
+    payment_id = kassa.paid_payment()
+    refunded = kassa.client.call_keyed("create_refund", kassa.refund_arguments(payment_id), "poruchenie-r-1")
+    assert refunded.ok
+    kassa.clock.advance(30)  # список возвратов догнал
+    with pytest.raises(_StopError) as stop:
+        _prepaid_items(kassa.client, payment_id)
+    assert stop.value.code == 1 and "был возврат" in stop.value.text

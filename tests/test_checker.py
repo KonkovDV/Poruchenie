@@ -97,4 +97,5 @@ def test_checker_does_not_import_pricing_even_through_other_modules() -> None:
             seen.add(module)
             todo.extend(_own_imports(module) - seen)
     assert "poruchenie.pricing" not in seen, sorted(seen)
-    assert seen == {"poruchenie.checker", "poruchenie.money", "poruchenie.shop"}  # новый импорт — осознанно
+    # Новый импорт — осознанно. jargon — словарь покупателя из shop.yaml: только re, без расчёта денег.
+    assert seen == {"poruchenie.checker", "poruchenie.jargon", "poruchenie.money", "poruchenie.shop"}

@@ -40,7 +40,14 @@ from poruchenie.gateway import GatewayError, Intent, Ledger, Operation, Resoluti
 from poruchenie.mcp import Caller, Outcome, fetch_all
 from poruchenie.money import CURRENCY, ZERO, format_amount
 from poruchenie.pricing import PricedCart
-from poruchenie.receipt import Customer, ReceiptError, assert_receipt_matches, build_receipt
+from poruchenie.receipt import (
+    Customer,
+    Handover,
+    ReceiptError,
+    assert_receipt_matches,
+    build_receipt,
+    closes_prepayment,
+)
 from poruchenie.shop import RefundPolicy, Shop
 
 DELIVERY = "delivery"  # позиция «доставка» в выборе возврата
@@ -127,13 +134,19 @@ def refund_arguments(
     shop: Shop,
     reason: str,
     late_reason: str = "",
+    handover: Handover | None = None,
 ) -> dict[str, JsonValue]:
-    """Аргументы create_refund: сумма по позициям, чек из тех же позиций со сверкой, код поручения."""
+    """Аргументы create_refund: сумма по позициям, чек из тех же позиций со сверкой, код поручения.
+
+    Признак расчёта в чеке возврата — как в последнем чеке по платежу: до передачи товара это
+    предоплата (по умолчанию), после второго чека «Полный расчёт» — `handover="at_payment"`.
+    """
     amount = refund_amount(cart, selection)
     receipt = build_receipt(
         cart,
         customer,
         tax_system_code=shop.seller.tax_system_code,
+        handover=handover,
         only_skus=selection.skus,
         with_delivery=selection.delivery,
     )
@@ -414,6 +427,24 @@ def order_card(
     )
 
 
+def handed_over_already(caller: Caller, payment_id: str) -> Handover | None:
+    """Товар уже у покупателя, если по платежу выбит второй чек: тогда чек возврата — «Полный расчёт».
+
+    До второго чека признак берётся из способа получения (`handover_of`): предоплата.
+    """
+    listing = fetch_all(caller, "get_receipts", {"payment_id": payment_id})
+    if not listing.complete:
+        raise RefundError(
+            "RECEIPTS_UNREAD",
+            "чеки платежа прочитаны не целиком — признак расчёта для чека возврата не выбрать",
+        )
+    closed = any(
+        r.get("type") == "payment" and r.get("status") != "canceled" and closes_prepayment(r)
+        for r in listing.items
+    )
+    return "at_payment" if closed else None
+
+
 def refund(
     caller: Caller,
     ledger: Ledger,
@@ -428,13 +459,17 @@ def refund(
     approval: Approval,
     now: datetime,
     proposed: Decimal | None = None,
+    handover: Handover | None = None,
 ) -> RefundResult:
     """Нажатие «Вернуть» в карточке заказа. Деньги уходят один раз; каждый отказ — с кодом и текстом.
 
     `approval` — кто из людей подтвердил возврат; модель и переписка человеком не считаются.
+    `handover="at_payment"` — товар передан и второй чек выбит: чек возврата с полным расчётом.
     """
     try:
         amount = refund_amount(cart, selection)
+        if handover is None:
+            handover = handed_over_already(caller, payment_id)
         if proposed is not None and proposed != amount:
             raise RefundError(
                 "AMOUNT_MISMATCH",
@@ -450,6 +485,7 @@ def refund(
             shop=shop,
             reason=reason,
             late_reason=approval.late_reason,
+            handover=handover,
         )
         press = _Press(order, payment_id, selection, amount, approval, now)
         _check(caller, ledger, press, shop.policy.refund)

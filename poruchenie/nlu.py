@@ -688,8 +688,11 @@ def merge(earlier: Intent, latest: Intent, *, add: bool = False) -> Intent:
 
 
 def parse(shop: Shop, text: str, *, now: datetime | None = None) -> Intent:
-    """Разбирает реплику против каталога и правил магазина; время — по часам магазина."""
-    return _Parser(shop, text, now or datetime.now(UTC)).run()
+    """Разбирает реплику против каталога и правил магазина; время — по часам магазина.
+
+    Сначала словарь покупателя магазина (`shop.jargon`): «розочки» → «розы», «хризы» → «хризантемы».
+    """
+    return _Parser(shop, shop.jargon.apply(text[:MAX_TEXT]), now or datetime.now(UTC)).run()
 
 
 def suggest(shop: Shop, intent: Intent, limit: int = 3) -> tuple[str, ...]:

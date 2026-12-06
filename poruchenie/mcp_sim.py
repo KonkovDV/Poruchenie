@@ -124,10 +124,22 @@ NO_IDEMPOTENCE_KEY: Final[ApiError] = (
 )
 IDEMPOTENCE_DUPLICATE: Final[ApiError] = ("invalid_request", "Idempotence key duplicated", "Idempotence-Key")
 BAD_REQUEST: Final[ApiError] = ("invalid_request", "Request is not valid JSON or has wrong types", "")
+# Второй чек (`POST /v3/receipts`): тексты не сняты с живого сервера, коды и поля — по документации API.
+RECEIPT_NO_PAYMENT: Final[ApiError] = (
+    "invalid_request",
+    "Payment with this id not found or not succeeded",
+    "payment_id",
+)
+RECEIPT_BAD_SETTLEMENTS: Final[ApiError] = (
+    "invalid_request",
+    "The sum of settlements doesn't match the sum of items",
+    "settlements",
+)
 NO_SUCH_PATH: Final[ApiError] = ("not_found", "Resource not found", "")
 ACCOUNT: Final[Mapping[str, Any]] = {
     "account_id": "100500",
     "test": True,
+    "fiscalization": {"enabled": True, "provider": "atol"},
     "fiscalization_enabled": True,
     "status": "enabled",
 }
@@ -358,7 +370,7 @@ class McpSimulator:
         self._methods: dict[str, bool] = {}  # сохранённый способ оплаты → банк отклоняет автоплатёж
         self._keys: dict[str, tuple[str, Any, tuple[int, View]]] = {}  # ключ идемпотентности → ответ API
         self._api_tools = {str(tool["name"]): tool for tool in load_snapshot()}
-        self.account: View = dict(ACCOUNT)
+        self.account: View = copy.deepcopy(dict(ACCOUNT))
         self._seq = 0
         self._handlers: dict[str, Callable[[Args], View]] = {
             "create_payment": self._create_payment,
@@ -452,7 +464,10 @@ class McpSimulator:
             if (first_path, first_body) != (path, body):
                 return HTTPStatus.BAD_REQUEST, _rest_error(IDEMPOTENCE_DUPLICATE)
             return reply[0], copy.deepcopy(reply[1])
-        reply = self._rest_once(method, path, query, body)
+        if path.strip("/") == "receipts":  # второй чек: у сервера MCP такого инструмента нет
+            reply = self._post_receipt(body or {})
+        else:
+            reply = self._rest_once(method, path, query, body)
         self._keys[key] = (path, copy.deepcopy(body), copy.deepcopy(reply))
         return reply
 
@@ -496,6 +511,26 @@ class McpSimulator:
             status = HTTPStatus.NOT_FOUND if refused.error[0] == "not_found" else HTTPStatus.BAD_REQUEST
             return status, _rest_error(refused.error)
         return HTTPStatus.OK, _rest_result(tool, data)
+
+    def _post_receipt(self, body: Mapping[str, Any]) -> tuple[int, View]:
+        """Второй чек по успешному платежу: позиции и зачёт предоплаты дают одну сумму, не больше платежа."""
+        self._settle()
+        payment = self._payments.get(str(body.get("payment_id")))
+        if payment is None or payment.status != "succeeded" or body.get("type") != "payment":
+            return HTTPStatus.BAD_REQUEST, _rest_error(RECEIPT_NO_PAYMENT)
+        settlements = body.get("settlements")
+        try:
+            items_total = self._receipt_total(body)
+            paid = sum((Decimal(str(row["amount"]["value"])) for row in settlements or []), start=Decimal(0))
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            return HTTPStatus.BAD_REQUEST, _rest_error(BAD_REQUEST)
+        if body.get("send") is not True or not body.get("customer") or not settlements:
+            return HTTPStatus.BAD_REQUEST, _rest_error(BAD_REQUEST)
+        if items_total != paid or paid > payment.amount:
+            return HTTPStatus.BAD_REQUEST, _rest_error(RECEIPT_BAD_SETTLEMENTS)
+        self._add_receipt("payment", payment.id, None, body)
+        receipt = next(reversed(self._receipts.values()))
+        return HTTPStatus.OK, self._receipt_view(receipt)
 
     # --- крючки тестов: что делают покупатель и банк ---------------------------------------------
 
@@ -673,6 +708,11 @@ class McpSimulator:
         ]
         if "tax_system_code" in receipt.data:
             view["tax_system_code"] = receipt.data["tax_system_code"]
+        if "settlements" in receipt.data:
+            view["settlements"] = copy.deepcopy(receipt.data["settlements"])
+        elif receipt.kind == "payment" and (total := self._receipt_total(receipt.data)) is not None:
+            # У любого чека API есть settlements: у чека при оплате — оплата картой, а не зачёт аванса.
+            view["settlements"] = [{"type": "cashless", "amount": _money(total)}]
         return view
 
     def _invoice_view(self, invoice: _Invoice) -> View:

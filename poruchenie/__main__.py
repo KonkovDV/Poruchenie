@@ -11,6 +11,8 @@
     python -m poruchenie dialog [--model | --llm FILE] [--html FILE] [--live] [--chat]
                                                           разговор с агентом: модель, правила, чек;
                                                           --chat — покупатель пишет сам
+    python -m poruchenie handed-over --shop DIR --payment-id ID --email E | --phone P
+                                                          товар передан: второй чек «Полный расчёт»
 
 Проверка читает каталог и правила, сверяет их с потолками платформы и собирает пробный
 заказ: корзину, чек и аргументы платежа — без обращения к ЮKassa. Токен MCP не выводится,
@@ -26,11 +28,15 @@ import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from poruchenie.money import format_amount
 from poruchenie.pricing import CartItem, PricingError, price_cart
 from poruchenie.receipt import Customer, ReceiptError, payment_arguments, receipt_total
 from poruchenie.shop import PLATFORM, Shop, ShopConfigError, load_shop
+
+if TYPE_CHECKING:
+    from poruchenie.mcp import McpClient
 
 DEMO_SHOP = Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers"
 # Демо-магазин и снимок tools/list лежат в data/ репозитория, а не в колесе пакета.
@@ -126,7 +132,19 @@ def check_shop(directory: Path) -> int:
         )
     gateway = shop.mcp.gateway_id or "не задан — платежи идут без субаккаунта"
     _say(f"  субаккаунт (gateway_id): {gateway}")
+    _say(f"  продавец на карточке заказа: {shop.seller.requisites()}")
+    if missing := shop.seller.missing():
+        _say(
+            f"  ВНИМАНИЕ: в seller не заданы {', '.join(missing)} — покупатель должен видеть реквизиты "
+            "продавца и условия возврата до оплаты (ст. 26.1 ЗоЗПП), а политику ПДн — до сбора данных"
+        )
     _say(f"  приветствие: «{shop.greeting}»" if shop.greeting else "  приветствие: нет")
+    rules = len(shop.jargon.rules)
+    _say(
+        f"  словарь покупателя (jargon): правил — {rules}; слова покупателей переводятся в слова каталога"
+        if rules
+        else "  словарь покупателя (jargon): нет — «розочки» и «хризы» разбор не узнает"
+    )
     _say(f"  {model}")
     for line in _trial_order(shop):
         _say(f"  {line}")
@@ -188,6 +206,103 @@ def run_owner_live(directory: Path, *, hours: float) -> int:
     for line in render(report):
         _say(line)
     return 1 if report.incomplete else 0
+
+
+class _StopError(Exception):
+    """Команда закончена без отправки: код выхода и что сказать владельцу."""
+
+    def __init__(self, code: int, text: str) -> None:
+        super().__init__(text)
+        self.code, self.text = code, text
+
+
+def _prepaid_items(client: McpClient, payment_id: str) -> list[dict[str, Any]]:
+    """Позиции зарегистрированного первого чека с предоплатой.
+
+    Второй чек уже выбит или ждёт регистрации — `_StopError(0)`. Он отменён, по платежу был возврат или
+    чеки прочитаны не целиком — `_StopError(1)`: такой чек выбивает человек, а не команда.
+    """
+    from poruchenie.mcp import fetch_all  # noqa: PLC0415 — сеть грузится только по команде
+    from poruchenie.receipt import PAYMENT_MODE, closes_prepayment  # noqa: PLC0415
+
+    listing = fetch_all(client, "get_receipts", {"payment_id": payment_id})
+    if not listing.complete:
+        raise _StopError(1, "чеки по платежу прочитаны не целиком — повторите позже, чек не отправлен")
+    receipts = [r for r in listing.items if r.get("type") == "payment"]
+    closing = [r for r in receipts if closes_prepayment(r)]
+    if any(r.get("status") != "canceled" for r in closing):
+        raise _StopError(0, f"второй чек по платежу {payment_id} уже есть — ничего не отправлено")
+    if closing:
+        raise _StopError(
+            1,
+            "второй чек по платежу ЮKassa отменила: повтор с тем же ключом его не выбьет. "
+            "Выбейте чек в кабинете ЮKassa или в своей кассе",
+        )
+    refunds = fetch_all(client, "get_refunds", {"payment_id": payment_id})
+    if not refunds.complete:
+        raise _StopError(1, "возвраты по платежу прочитаны не целиком — повторите позже, чек не отправлен")
+    if any(r.get("status") != "canceled" for r in refunds.items):
+        raise _StopError(
+            1,
+            "по платежу был возврат: второй чек — только на оставшиеся позиции. "
+            "Выбейте его в кабинете ЮKassa, команда такой чек не собирает",
+        )
+    later = PAYMENT_MODE["later"]
+    for receipt in receipts:
+        items = receipt.get("items")
+        if not isinstance(items, list) or receipt.get("status") != "succeeded":
+            continue
+        if any(i.get("payment_mode") == later for i in items):
+            return items
+    raise _StopError(
+        1, "зарегистрированного чека с предоплатой по платежу нет: второй чек не нужен или ещё рано"
+    )
+
+
+def handed_over(directory: Path, payment_id: str, customer: Customer) -> int:
+    """Товар передан покупателю: второй чек «Полный расчёт» с зачётом предоплаты через API ЮKassa.
+
+    Позиции берутся из первого чека платежа (`get_receipts`), а не из памяти: что пробили, то и
+    закрываем. Второй чек уже есть — ничего не отправляется. Ключ идемпотентности привязан к платежу.
+    """
+    from poruchenie.kassa_api import (  # noqa: PLC0415 — сеть грузится только по команде
+        ApiTransport,
+        ReceiptRefusedError,
+        settlement_key,
+    )
+    from poruchenie.mcp import HttpRefusedError, McpClient, NotSentError, UnknownOutcomeError  # noqa: PLC0415
+    from poruchenie.receipt import settlement_receipt  # noqa: PLC0415
+
+    shop = load_shop(directory)
+    try:
+        if shop.api is None:
+            raise _StopError(
+                2,
+                "второй чек выбивается через API ЮKassa: у сервера MCP такого инструмента нет. "
+                "Добавьте раздел api в shop.yaml или выбейте чек в кабинете ЮKassa.",
+            )
+        if (missing := _kassa_secret_missing(shop)) is not None:
+            raise _StopError(2, missing)
+        transport = ApiTransport(shop.api)
+        client = McpClient(transport)
+        client.connect()
+        items = _prepaid_items(client, payment_id)
+        body = settlement_receipt(payment_id, items, customer, tax_system_code=shop.seller.tax_system_code)
+        receipt = transport.create_receipt(body, key=settlement_key(payment_id))
+    except _StopError as stop:
+        _say(stop.text)
+        return stop.code
+    except ReceiptError as exc:
+        _say(f"второй чек не собран: {exc.detail}")
+        return 2
+    except (ReceiptRefusedError, HttpRefusedError, NotSentError) as exc:
+        _say(f"второй чек не выбит: {exc}")
+        return 1
+    except UnknownOutcomeError as exc:
+        _say(f"исход неизвестен: {exc}. Повторите ту же команду — ключ тот же, второго чека не будет.")
+        return 1
+    _say(f"второй чек {receipt.get('id')} по платежу {payment_id}: {receipt.get('status')}")
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -304,6 +419,11 @@ def _run(argv: Sequence[str] | None) -> int:
         action="store_true",
         help="покупатель — вы: реплики с клавиатуры; без --llm отвечают правила",
     )
+    handed = commands.add_parser("handed-over", help="товар передан: второй чек «Полный расчёт» через API")
+    handed.add_argument("--shop", type=Path, required=True, help="папка магазина с разделом api")
+    handed.add_argument("--payment-id", required=True, help="номер платежа ЮKassa")
+    handed.add_argument("--email", help="почта покупателя для чека")
+    handed.add_argument("--phone", help="телефон покупателя для чека, цифрами: 79000000000")
     stand = commands.add_parser("stand", help="стенд в браузере: покупатель, агент и код, владелец")
     stand.add_argument("--host", default="127.0.0.1", help="адрес; наружу — только за обратным прокси")
     stand.add_argument("--port", type=int, default=8000, help="порт (по умолчанию 8000)")
@@ -323,6 +443,9 @@ def _run(argv: Sequence[str] | None) -> int:
         ),
         "owner-report": lambda: run_owner_live(args.shop, hours=args.since) if args.live else _owner_day(),
         "stand": lambda: _stand(args.host, args.port, args.llm, args.daily_rub),
+        "handed-over": lambda: handed_over(
+            args.shop, args.payment_id, Customer(email=args.email, phone=args.phone)
+        ),
     }
     handler = handlers.get(args.command)
     return handler() if handler is not None else max(check_shop(d) for d in args.directories)

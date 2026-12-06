@@ -19,6 +19,8 @@ from typing import Any, Literal
 
 import yaml
 
+from poruchenie.jargon import Jargon, catalog_words
+from poruchenie.jargon import build as build_jargon
 from poruchenie.money import MoneyError, parse_amount
 
 Kind = Literal["commodity", "service"]
@@ -48,6 +50,11 @@ def token_env_for(shop_id: str) -> str:
 def api_key_env_for(shop_id: str) -> str:
     """Имя переменной с секретным ключом API ЮKassa: POR_API_KEY_ и id магазина."""
     return "POR_API_KEY_" + shop_id.upper().replace("-", "_")
+
+
+OGRN_DIGITS = 13
+OGRNIP_DIGITS = 15
+INN_DIGITS = {OGRN_DIGITS: 10, OGRNIP_DIGITS: 12}  # у организации ИНН из 10 цифр, у ИП — из 12
 
 
 def return_url_problem(url: str) -> str | None:
@@ -167,8 +174,37 @@ class Policy:
 
 @dataclass(frozen=True)
 class Seller:
+    """Продавец. Реквизиты и условия покупатель видит на карточке до оплаты (ст. 26.1 ЗоЗПП)."""
+
     name: str
     tax_system_code: int  # система налогообложения для чека (1–6 по справочнику ЮKassa)
+    ogrn: str = ""  # ОГРН организации (13 цифр) или ОГРНИП (15 цифр)
+    inn: str = ""  # ИНН: 10 цифр у организации, 12 у ИП
+    address: str = ""  # адрес места нахождения
+    terms_url: str = ""  # условия: доставка, оплата, возврат и обмен
+    privacy_url: str = ""  # политика обработки персональных данных (152-ФЗ, ст. 18.1)
+
+    def requisites(self) -> str:
+        """«ИП Садовая А. В., ОГРНИП …, ИНН …, адрес» — что есть; пустое не пишется."""
+        kind = "ОГРНИП" if len(self.ogrn) == OGRNIP_DIGITS else "ОГРН"
+        parts = [
+            self.name,
+            f"{kind} {self.ogrn}" if self.ogrn else "",
+            f"ИНН {self.inn}" if self.inn else "",
+            self.address,
+        ]
+        return ", ".join(part for part in parts if part)
+
+    def missing(self) -> list[str]:
+        """Чего не хватает покупателю до оплаты: названия полей `seller` в shop.yaml."""
+        fields = {
+            "ogrn": self.ogrn,
+            "inn": self.inn,
+            "address": self.address,
+            "terms_url": self.terms_url,
+            "privacy_url": self.privacy_url,
+        }
+        return [name for name, value in fields.items() if not value]
 
 
 @dataclass(frozen=True)
@@ -202,6 +238,7 @@ class Shop:
     extra: Mapping[str, Any] = field(default_factory=dict)
     llm: Mapping[str, Any] = field(default_factory=dict)  # раздел llm: провайдер, тариф, бюджет; ключа нет
     api: ApiSettings | None = None  # нет раздела api — касса только через сервер MCP
+    jargon: Jargon = field(default_factory=Jargon)  # словарь покупателя: «розочки» → «розы»
 
     def product(self, sku: str) -> Product | None:
         return self.catalog.get(sku)
@@ -393,16 +430,12 @@ def build_shop(data: Mapping[str, Any], catalog: dict[str, Product], problems: _
         )
     gateway = mcp_raw.get("gateway_id")
     api = _api(data.get("api"), shop_id, problems)
+    jargon = _jargon(data.get("jargon"), catalog, problems)
     return Shop(
         id=shop_id,
         name=str(data.get("name", shop_id)),
         utc_offset_hours=_int(data.get("utc_offset_hours", 3), "utc_offset_hours", problems, -12, 14),
-        seller=Seller(
-            name=str(seller_raw.get("name", "")),
-            tax_system_code=_int(
-                seller_raw.get("tax_system_code", 1), "seller.tax_system_code", problems, 1, 6
-            ),
-        ),
+        seller=_seller(seller_raw, problems),
         catalog=catalog,
         delivery=delivery,
         policy=policy,
@@ -412,7 +445,47 @@ def build_shop(data: Mapping[str, Any], catalog: dict[str, Product], problems: _
         greeting=str(data.get("greeting", "")),
         llm=dict(data.get("llm") or {}),
         api=api,
+        jargon=jargon,
     )
+
+
+def _seller(raw: Mapping[str, Any], problems: _Problems) -> Seller:
+    """Раздел `seller`: название, система налогообложения, реквизиты и ссылки на условия.
+
+    Реквизиты необязательны для загрузки, но без них check-shop предупреждает: покупатель должен
+    видеть их до оплаты. Заданные проверяются: ОГРН — 13 цифр, ОГРНИП — 15, ИНН им под пару.
+    """
+    ogrn, inn = str(raw.get("ogrn") or "").strip(), str(raw.get("inn") or "").strip()
+    if ogrn and not (ogrn.isdigit() and len(ogrn) in INN_DIGITS):
+        problems.add("seller.ogrn", "ОГРН — 13 цифр, ОГРНИП — 15 цифр")
+    if inn and not (inn.isdigit() and len(inn) in INN_DIGITS.values()):
+        problems.add("seller.inn", "ИНН — 10 цифр у организации, 12 у ИП")
+    elif ogrn and inn and INN_DIGITS.get(len(ogrn)) != len(inn):
+        problems.add("seller.inn", "у организации ОГРН и ИНН из 10 цифр, у ИП ОГРНИП и ИНН из 12")
+    urls = {}
+    for name in ("terms_url", "privacy_url"):
+        url = str(raw.get(name) or "").strip()
+        if url and (why := return_url_problem(url)) is not None:
+            problems.add(f"seller.{name}", why.replace("https://t.me/имя_бота", "https://магазин.рф/условия"))
+        urls[name] = url
+    return Seller(
+        name=str(raw.get("name", "")),
+        tax_system_code=_int(raw.get("tax_system_code", 1), "seller.tax_system_code", problems, 1, 6),
+        ogrn=ogrn,
+        inn=inn,
+        address=" ".join(str(raw.get("address") or "").split()),
+        terms_url=urls["terms_url"],
+        privacy_url=urls["privacy_url"],
+    )
+
+
+def _jargon(raw: object, catalog: Mapping[str, Product], problems: _Problems) -> Jargon:
+    """Раздел `jargon`: словарь покупателя. Замены — только слова названий и тегов каталога."""
+    vocabulary = catalog_words(text for p in catalog.values() for text in (p.title, *p.tags))
+    jargon, notes = build_jargon(raw, vocabulary)
+    for where, what in notes:
+        problems.add(where, what)
+    return jargon
 
 
 def _api(raw: object, shop_id: str, problems: _Problems) -> ApiSettings | None:

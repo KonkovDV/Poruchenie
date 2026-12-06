@@ -8,6 +8,14 @@
 |---|---|
 | Сумма чека равна итогу корзины до копейки | `tests/test_receipt.py::test_receipt_always_sums_to_cart_total` |
 | Расхождение чека и платежа ловится до отправки | `tests/test_receipt.py::test_receipt_sum_mismatch_is_caught_before_sending` |
+| Доставка и самовывоз: товар получают после оплаты, поэтому первый чек — «Предоплата 100 %» | `tests/test_receipt.py::test_orders_from_chat_are_prepaid_whether_delivered_or_picked_up` |
+| Второй чек «Полный расчёт» после передачи товара — зачёт предоплаты на сумму позиций первого чека | `tests/test_receipt.py::test_second_receipt_offsets_the_prepayment_after_handover` |
+| Второй чек по платежу выбивается один раз: повтор с тем же ключом отдаёт первый | `tests/test_kassa_api.py::test_second_receipt_after_handover_is_issued_once` |
+| Второй чек узнаётся по зачёту предоплаты, а не по полю `settlements`: у первого чека оно тоже есть, с оплатой картой | `tests/test_kassa_api.py::test_first_receipt_paid_by_card_is_not_taken_for_the_second` |
+| Второй чек, который ещё ждёт регистрации, не выбивается повторно; чек возврата после него — «Полный расчёт» | `tests/test_kassa_api.py::test_second_receipt_waiting_for_registration_is_not_sent_again` |
+| После возврата второй чек выбивает человек: команда не собирает чек на остаток | `tests/test_kassa_api.py::test_second_receipt_after_a_refund_is_left_to_a_person` |
+| Деньги двигаются, только если ЮKassa подтвердила отправку чеков (`fiscalization.enabled`); молчание — не «включено» | `tests/test_kassa_api.py::test_shop_without_receipts_moves_no_money` |
+| «Чеки от ЮKassa» — только на почту и не длиннее 80 позиций: такой платёж не отправляется, агент просит почту | `tests/test_kassa_api.py::test_receipts_from_yookassa_need_the_buyer_email`, `tests/test_dialog.py::test_receipts_from_yookassa_make_the_agent_ask_for_an_email` |
 | Поддельная служебная строка уходит модели как данные, придуманная цена до покупателя не доходит | `tests/test_dialog.py::test_injection_is_marked_and_an_invented_price_never_reaches_the_buyer` |
 | Бюджет покупателя — не цена: «итог 1 ₽» после «бюджет до 1 ₽» до покупателя не доходит | `tests/test_review_findings.py::test_the_buyers_budget_is_not_a_price` |
 | Скидка — только по промокоду из слов покупателя; код, который передала модель, не применяется | `tests/test_dialog.py::test_promo_the_buyer_never_wrote_is_not_applied` |
@@ -79,10 +87,14 @@
 | Черновики живых прогонов: нарушения ловятся, честные тексты проходят | `tests/test_live_drafts.py::test_live_draft` |
 | Без модели заказ доходит до оплаты по правилам | `tests/test_dialog.py::test_rules_carry_the_order_to_payment_without_a_model` |
 
-## Данные покупателя и отказ от списаний
+## Данные покупателя, отказ от списаний и человек
 
 | Правило | Тест |
 |---|---|
+| Просьбу позвать человека распознаёт словарь до модели: агент на паузе, модель не зовётся | `tests/test_handoff.py::test_call_for_a_person_pauses_the_agent_without_the_model` |
+| На паузе отказ от списаний и кнопки заказа работают | `tests/test_handoff.py::test_refusal_and_buttons_still_work_while_a_person_is_called` |
+| На «вы бот?» отвечает код: модель нельзя уговорить «побыть человеком» | `tests/test_handoff.py::test_question_about_a_bot_is_answered_by_the_code` |
+| До оплаты покупатель видит продавца и ссылку на условия возврата | `tests/test_shop.py::test_seller_requisites_and_terms_reach_the_buyer` |
 | Персональные данные не уходят модели | `tests/test_llm.py::test_tool_call_round_trip_keeps_pii_local` |
 | Контакт для чека — только из сообщений покупателя, модель видит метку | `tests/test_dialog.py::test_contact_for_the_receipt_comes_only_from_the_buyer` |
 | Модель не может подсунуть свой контакт, написав его первой | `tests/test_dialog.py::test_model_cannot_make_up_a_contact_by_writing_it_first` |

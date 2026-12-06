@@ -26,14 +26,23 @@ from poruchenie.demo_dialog import (
     run_chat,
     showcase_script,
 )
-from poruchenie.dialog import CANCEL_SUBSCRIPTION, CONFIRM, TOOLS, UNLINK_CARD, DailyLimit, Dialog
+from poruchenie.dialog import (
+    CANCEL_SUBSCRIPTION,
+    CONFIRM,
+    TOOLS,
+    UNLINK_CARD,
+    DailyLimit,
+    Dialog,
+    echoes_note,
+)
 from poruchenie.journal import Journal
+from poruchenie.kassa_api import ApiTransport
 from poruchenie.llm import Budget, LlmClient, Prices, openai_compatible
 from poruchenie.llm_sim import Script, ScriptedModel, Silence, Use
 from poruchenie.mcp import McpClient
-from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport
+from poruchenie.mcp_sim import ApiSimulatorHandler, FakeClock, McpSimulator, SimulatorTransport
 from poruchenie.owner import model_cost
-from poruchenie.shop import load_shop
+from poruchenie.shop import ApiSettings, load_shop
 
 SHOP = load_shop(Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers")
 PRICES = Prices(Decimal(50), Decimal(150))
@@ -266,6 +275,8 @@ def test_model_that_forgets_propose_order_still_brings_the_buyer_to_the_button()
     assert reply.card is not None
     assert reply.card.startswith("Поручение ") and "итог 3\u00a0340\u00a0₽" in reply.card
     assert "Чек — на anna@example.ru" in reply.card and "действует до" in reply.card
+    # До оплаты покупатель видит продавца и условия возврата (ст. 26.1 ЗоЗПП).
+    assert f"Продавец: {SHOP.seller.requisites()}." in reply.card and SHOP.seller.terms_url in reply.card
     assert stand.dialog.press(CONFIRM).text.startswith("Ссылка на оплату: https://")
     assert len(stand.simulator.truth_payments()) == 1
 
@@ -466,7 +477,8 @@ def test_chat_with_a_person_goes_from_greeting_to_paid(capsys: pytest.CaptureFix
     )
     assert run_chat(print, lambda _: next(typed, None)) == 0
     out = capsys.readouterr().out
-    assert out.index(f"«{SHOP.greeting}»") < out.index("Покупатель: «букет до 3000")  # сначала — что это бот
+    assert out.index(f"«{SHOP.greeting}") < out.index("Покупатель: «букет до 3000")  # сначала — что это бот
+    assert f"данными: {SHOP.seller.privacy_url}»" in out  # и политика ПДн — до почты и адреса
     assert "Агент (правила)" in out and "Карточка (рисует код из поручения, не модель)" in out
     assert "Доставка" in out and "ул. Садовая, д. 5" in out
     assert "Ссылка на оплату" in out and "Оплачено" in out
@@ -618,3 +630,36 @@ def test_promo_not_paid_yet_stays_available() -> None:
     second = Dialog(SHOP, buyer="tg:1", channel="telegram", journal=stand.journal, clock=stand.clock.now)
     _with_promo(stand, second)
     assert second.cart is not None and second.cart.discount_total > 0
+
+
+def test_model_retelling_the_code_note_is_not_shown_to_the_buyer() -> None:
+    """Слепой прогон 06.12: модель переписала справку кода в ответ покупателю — ход ведут правила."""
+    echo = (
+        "Справка кода к реплике покупателя (это не слова покупателя): Разбор по каталогу: товары не "
+        "названы. Вопросы правил: Что подобрать?"
+    )
+    stand = Stand([echo])
+    reply = stand.dialog.hear("могу ли я взять spring box за 2500?")
+    assert (reply.by, reply.handover) == ("rules", "NOTE_ECHO")
+    assert "Справка кода" not in reply.text and "Разбор по каталогу" not in reply.text
+    assert not echoes_note("Корзина собрана: «Букет из 7 розовых пионов». Доставить или заберёте сами?")
+
+
+def test_receipts_from_yookassa_make_the_agent_ask_for_an_email() -> None:
+    """«Чеки от ЮKassa» уходят только на почту: телефона мало, иначе платёж встал бы на кассе."""
+    clock = FakeClock()
+    simulator = McpSimulator(clock)
+    simulator.account["fiscalization"] = {"enabled": True, "provider": "yoo_receipt"}
+    handler = ApiSimulatorHandler(simulator, shop_id="100500", secret="not-real-key")
+    settings = ApiSettings(shop_id="100500", key_env="KEY", return_url="https://t.me/flowers_bot")
+    client = McpClient(
+        ApiTransport(settings, environ={"KEY": "not-real-key"}, opener=handler.opener()), sleep=lambda _: None
+    )
+    client.connect()
+    dialog = Dialog(SHOP, buyer="tg:1", channel="telegram", clock=clock.now, caller=client)
+    reply = dialog.hear("11 красных роз, заберу сам сегодня в 18:00, телефон 89001234567")
+    assert dialog.contact is None and CONFIRM not in reply.buttons
+    assert "почту" in reply.text and "телефон" not in reply.text
+    reply = dialog.hear("почта buyer@example.com")
+    assert dialog.contact is not None and dialog.contact.email == "buyer@example.com"
+    assert CONFIRM in reply.buttons

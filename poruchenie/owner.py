@@ -78,13 +78,27 @@ ALARMS = {
 
 
 def alarms(journal: Journal, *, since: datetime) -> list[str]:
-    """Тревоги из журнала разговоров с `since`: что агент остановил и о чём должен узнать владелец."""
+    """Тревоги из журнала разговоров с `since`: что агент остановил и о чём должен узнать владелец.
+
+    Покупатель, который позвал человека и ещё не получил ответа сотрудника (`handoff.requested`
+    без `handoff.resumed` в том же разговоре), — тоже тревога: агент в этом разговоре молчит.
+    """
     found = []
+    waiting: dict[str, str] = {}
     for entry in journal.entries():
-        if entry.kind in ALARMS and datetime.fromisoformat(entry.at) >= since:
-            payload = entry.payload
+        if datetime.fromisoformat(entry.at) < since:
+            continue
+        payload = entry.payload
+        if entry.kind in ALARMS:
             found.append(f"{ALARMS[entry.kind]}: платёж {payload.get('payment_id')} — {payload.get('why')}")
-    return found
+        elif entry.kind == "handoff.requested":
+            waiting[entry.ref] = (
+                f"покупатель ждёт сотрудника: разговор {entry.ref} ({payload.get('channel')}), "
+                f"с {str(payload.get('at'))[11:16]} UTC — «{payload.get('quote')}»"
+            )
+        elif entry.kind == "handoff.resumed":
+            waiting.pop(entry.ref, None)
+    return [*found, *waiting.values()]
 
 
 def model_cost(journal: Journal, *, since: datetime) -> ModelCost:

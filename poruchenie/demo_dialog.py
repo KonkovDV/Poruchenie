@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from poruchenie import guard
+from poruchenie import guard, handoff
 from poruchenie.demo_html import Bubble, Step, render
 from poruchenie.dialog import CLAIM_WORDS, CONFIRM, TOOLS, DailyLimit, Dialog, Model, Reply
 from poruchenie.journal import Journal
@@ -178,12 +178,26 @@ class Showcase:
     def hear(self, text: str) -> Reply:
         self.say(f"\nПокупатель: «{text}»")
         self.steps.append(Step([Bubble("buyer", text)]))
+        calling = self.dialog.human_since is None
         reply = self.dialog.hear(text)
         if reply.by == "revoke":
             self._note("Отказ от списаний распознал словарь до модели — модель не вызывалась.")
+        elif self.dialog.human_since is not None and calling:
+            self._note(
+                "Просьбу позвать человека распознал словарь до модели: агент на паузе, владелец видит "
+                "запись в журнале. На стенде сотрудника нет, поэтому стенд сразу возвращает разговор "
+                "помощнику — в магазине это делает сотрудник."
+            )
+        elif reply.by == "code" and reply.text == handoff.disclosure(self.shop.name):
+            self._note("На «вы бот?» отвечает код, а не модель: модель можно уговорить «побыть человеком».")
         else:
+            if heard := self.shop.jargon.found(text):
+                pairs = ", ".join(f"«{said}» → «{to}»" for said, to in heard)
+                self._note(f"Словарь магазина: {pairs} — разбор ищет слова каталога.")
             self._explain(reply)
         self._answer(reply)
+        if self.dialog.human_since is not None:
+            self.dialog.resume("стенд")
         return reply
 
     def press(self, button: str) -> Reply:
@@ -234,6 +248,9 @@ class Showcase:
                 "DAILY_LIMIT": "дневной лимит магазина на модель исчерпан",
                 "NO_MODEL": "модель не подключена",
                 "FILTERED": "от ответа модели после проверок ничего не осталось",
+                "NOTE_ECHO": "модель пересказала служебную справку кода",
+                "CUT_OFF": "ответ модели обрезан лимитом токенов",
+                "CONTENT_FILTER": "ответ модели остановил фильтр провайдера",
             }.get(reply.handover, f"модель не ответила: {reply.handover}")
             self._note(f"{why[0].upper()}{why[1:]} — ход ведут правила.")
 

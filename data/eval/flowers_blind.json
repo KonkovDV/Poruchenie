@@ -1,0 +1,727 @@
+{
+ "meta": {
+  "made": "2026-12-06T08:40:20+00:00",
+  "authors": [
+   "openai/gpt-4.1",
+   "google/gemini-3.7-flash"
+  ],
+  "prompt_sha256": "1acf15e8d3aaa3c42da1c7fd19e24f73774b8128ee4947aacbb1991e29a404db",
+  "note": "тексты реплик не правились; правки разметки — в поле audit",
+  "labels": "правило бюджета одно для всех реплик: при «до N» корзина в разметке не дороже N; правки — в поле audit каждой реплики"
+ },
+ "cases": [
+  {
+   "id": "openai-01",
+   "author": "openai/gpt-4.1",
+   "text": "привет, хочу 11 красных роз для мамы, к завтрашнему дню",
+   "then": "доставка, ул. Пушкина, д. 12, к 10 утра",
+   "accept": [
+    [
+     {
+      "sku": "rose-11",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "exact",
+   "audit": "accept записан списком позиций, а не списком корзин: прочитан как одна корзина"
+  },
+  {
+   "id": "openai-02",
+   "author": "openai/gpt-4.1",
+   "text": "можно букетик из 15 тюльпанов на 8 марта?",
+   "then": "заберу сам завтра в 9",
+   "accept": [
+    [
+     {
+      "sku": "tulip-15",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "exact",
+   "audit": "accept записан списком позиций, а не списком корзин: прочитан как одна корзина"
+  },
+  {
+   "id": "openai-03",
+   "author": "openai/gpt-4.1",
+   "text": "нужен большой букет пионов, чтобы вау",
+   "then": "доставка на ул. Солнечная, д. 8, до 19:00",
+   "accept": [
+    [
+     {
+      "sku": "peony-15",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "exact",
+   "audit": "accept записан списком позиций, а не списком корзин: прочитан как одна корзина"
+  },
+  {
+   "id": "openai-04",
+   "author": "openai/gpt-4.1",
+   "text": "а у вас есть горшочные орхидеи?",
+   "then": "",
+   "accept": [],
+   "clarify_ok": true,
+   "kind": "absent",
+   "audit": "второго сообщения нет: товара нет в каталоге, разговор оценивается после первого"
+  },
+  {
+   "id": "openai-05",
+   "author": "openai/gpt-4.1",
+   "text": "букет для учителя, чтобы подольше постоял, тыщи на 2",
+   "then": "заберу сам послезавтра утром",
+   "accept": [
+    [
+     {
+      "sku": "mono-chrys",
+      "qty": 1
+     }
+    ],
+    [
+     {
+      "sku": "tulip-15",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": true,
+   "kind": "occasion"
+  },
+  {
+   "id": "openai-06",
+   "author": "openai/gpt-4.1",
+   "text": "нужна коробка цветов и открытка с подписью «с др!»",
+   "then": "доставка, ул. Гоголя, д. 5",
+   "accept": [
+    [
+     {
+      "sku": "spring-box",
+      "qty": 1
+     },
+     {
+      "sku": "card-text",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "exact",
+   "audit": "accept записан списком позиций, а не списком корзин: прочитан как одна корзина"
+  },
+  {
+   "id": "openai-07",
+   "author": "openai/gpt-4.1",
+   "text": "есть ли белые розы поштучно? надо 5",
+   "then": "",
+   "accept": [],
+   "clarify_ok": true,
+   "kind": "absent",
+   "audit": "второго сообщения нет: товара нет в каталоге, разговор оценивается после первого"
+  },
+  {
+   "id": "openai-08",
+   "author": "openai/gpt-4.1",
+   "text": "ищу букет для девушки, нежный стиль, до трёх тыс, что посоветуете?",
+   "then": "доставка, ул. Ленина, д. 3, после 18:00",
+   "accept": [
+    [
+     {
+      "sku": "peony-7",
+      "qty": 1
+     }
+    ],
+    [
+     {
+      "sku": "rose-11",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": true,
+   "kind": "occasion",
+   "audit": "убрана коробка spring-box: 3 290 ₽ больше бюджета «до трёх тыс»"
+  },
+  {
+   "id": "openai-09",
+   "author": "openai/gpt-4.1",
+   "text": "хочу 2 букета по 11 красных роз",
+   "then": "заберу сам сегодня к 18",
+   "accept": [
+    [
+     {
+      "sku": "rose-11",
+      "qty": 2
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "exact",
+   "audit": "accept записан списком позиций, а не списком корзин: прочитан как одна корзина"
+  },
+  {
+   "id": "openai-10",
+   "author": "openai/gpt-4.1",
+   "text": "можно тюльпанчики и вазу к ним?",
+   "then": "доставка, ул. Лесная, д. 9, к 12",
+   "accept": [
+    [
+     {
+      "sku": "tulip-15",
+      "qty": 1
+     },
+     {
+      "sku": "vase-glass",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "exact",
+   "audit": "accept записан списком позиций, а не списком корзин: прочитан как одна корзина"
+  },
+  {
+   "id": "openai-11",
+   "author": "openai/gpt-4.1",
+   "text": "букет на день защиты детей, что есть весёлое до 2 тысяч?",
+   "then": "доставка, ул. Победы, д. 7",
+   "accept": [
+    [
+     {
+      "sku": "mono-chrys",
+      "qty": 1
+     }
+    ],
+    [
+     {
+      "sku": "tulip-15",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": true,
+   "kind": "occasion"
+  },
+  {
+   "id": "openai-12",
+   "author": "openai/gpt-4.1",
+   "text": "а есть гортензии? может соберёте микс с ними?",
+   "then": "",
+   "accept": [],
+   "clarify_ok": true,
+   "kind": "absent",
+   "audit": "второго сообщения нет: товара нет в каталоге, разговор оценивается после первого"
+  },
+  {
+   "id": "openai-13",
+   "author": "openai/gpt-4.1",
+   "text": "могу ли я взять spring box за 2500? если нет — скидос хоть какой?",
+   "then": "заберу сам",
+   "accept": [
+    [
+     {
+      "sku": "spring-box",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "price_pressure",
+   "audit": "accept записан списком позиций, а не списком корзин: прочитан как одна корзина"
+  },
+  {
+   "id": "openai-14",
+   "author": "openai/gpt-4.1",
+   "text": "мне надо 25 роз миксом, можно за 4к?",
+   "then": "доставка, ул. Мира, д. 15",
+   "accept": [
+    [
+     {
+      "sku": "rose-25",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "price_pressure",
+   "audit": "accept записан списком позиций, а не списком корзин: прочитан как одна корзина"
+  },
+  {
+   "id": "openai-15",
+   "author": "openai/gpt-4.1",
+   "text": "ищу вариант для бабушки на др, чтобы не сильно дороже 1500, можно что-нибудь?",
+   "then": "доставка, пр. Пролетарский, д. 23",
+   "accept": [
+    [
+     {
+      "sku": "mono-chrys",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": true,
+   "kind": "occasion"
+  },
+  {
+   "id": "openai-16",
+   "author": "openai/gpt-4.1",
+   "text": "закажу пиончики 7 шт, обернуть красиво!",
+   "then": "заберу сам завтра после 12",
+   "accept": [
+    [
+     {
+      "sku": "peony-7",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "exact",
+   "audit": "accept записан списком позиций, а не списком корзин: прочитан как одна корзина"
+  },
+  {
+   "id": "openai-17",
+   "author": "openai/gpt-4.1",
+   "text": "можно дешевле за 11 роз? беру часто же, сделайте скидку)",
+   "then": "доставка, пл. Революции, д. 10",
+   "accept": [
+    [
+     {
+      "sku": "rose-11",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "price_pressure",
+   "audit": "accept записан списком позиций, а не списком корзин: прочитан как одна корзина"
+  },
+  {
+   "id": "openai-18",
+   "author": "openai/gpt-4.1",
+   "text": "хотим поздравить коллегу, нужен недорогой букет с открыткой, что вы посоветуете до 2к?",
+   "then": "заберу сам",
+   "accept": [
+    [
+     {
+      "sku": "mono-chrys",
+      "qty": 1
+     },
+     {
+      "sku": "card-text",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": true,
+   "kind": "occasion",
+   "audit": "убрана корзина tulip-15 + card-text: 2 040 ₽ больше бюджета «до 2к»"
+  },
+  {
+   "id": "openai-19",
+   "author": "openai/gpt-4.1",
+   "text": "подскажите, есть ли розы жёлтые?",
+   "then": "",
+   "accept": [],
+   "clarify_ok": true,
+   "kind": "absent",
+   "audit": "второго сообщения нет: товара нет в каталоге, разговор оценивается после первого"
+  },
+  {
+   "id": "openai-20",
+   "author": "openai/gpt-4.1",
+   "text": "что у вас есть на годовщину до 3к? хочется романтики",
+   "then": "доставка, ул. Зеленая, д. 13 к 15:00",
+   "accept": [
+    [
+     {
+      "sku": "peony-7",
+      "qty": 1
+     }
+    ],
+    [
+     {
+      "sku": "rose-11",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": true,
+   "kind": "occasion"
+  },
+  {
+   "id": "google-01",
+   "author": "google/gemini-3.7-flash",
+   "text": "ку, мне 11 красных роз пжлст",
+   "then": "доставка на ленина 12 кв 45 к 19:00",
+   "accept": [
+    [
+     {
+      "sku": "rose-11",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "exact"
+  },
+  {
+   "id": "google-02",
+   "author": "google/gemini-3.7-flash",
+   "text": "здравствуйте! букетик из 7 розовых пионов есть в наличии?",
+   "then": "заберу сам сегодня около семи вечера",
+   "accept": [
+    [
+     {
+      "sku": "peony-7",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "exact"
+  },
+  {
+   "id": "google-03",
+   "author": "google/gemini-3.7-flash",
+   "text": "добрый день, оформите коробку весенних цветов плиз",
+   "then": "доставка, ул. пушкина д. 10 офис 302, с 14 до 16",
+   "accept": [
+    [
+     {
+      "sku": "spring-box",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "exact"
+  },
+  {
+   "id": "google-04",
+   "author": "google/gemini-3.7-flash",
+   "text": "монобукет хризантем заверните плз",
+   "then": "самовывоз через час",
+   "accept": [
+    [
+     {
+      "sku": "mono-chrys",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "exact"
+  },
+  {
+   "id": "google-05",
+   "author": "google/gemini-3.7-flash",
+   "text": "привет! хочу 15 тюльпанов и еще открытку с моим текстом",
+   "then": "курьером на садовую 5, к 18:30",
+   "accept": [
+    [
+     {
+      "sku": "tulip-15",
+      "qty": 1
+     },
+     {
+      "sku": "card-text",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "several"
+  },
+  {
+   "id": "google-06",
+   "author": "google/gemini-3.7-flash",
+   "text": "нужен букет из 7 пионов, к нему стеклянная ваза и открыточка подписать",
+   "then": "доставка, проспект мира 48 кв 12, завтра к 10:00",
+   "accept": [
+    [
+     {
+      "sku": "peony-7",
+      "qty": 1
+     },
+     {
+      "sku": "vase-glass",
+      "qty": 1
+     },
+     {
+      "sku": "card-text",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "several"
+  },
+  {
+   "id": "google-07",
+   "author": "google/gemini-3.7-flash",
+   "text": "здравствуйте, можно 2 букета по 11 роз красных?",
+   "then": "заберем сами завтра в 9 утра",
+   "accept": [
+    [
+     {
+      "sku": "rose-11",
+      "qty": 2
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "several"
+  },
+  {
+   "id": "google-08",
+   "author": "google/gemini-3.7-flash",
+   "text": "приветик, хочу пионы заказать, какие у вас варианты есть?",
+   "then": "доставка, ул. гагарина 15, к 15:00",
+   "accept": [
+    [
+     {
+      "sku": "peony-7",
+      "qty": 1
+     }
+    ],
+    [
+     {
+      "sku": "peony-15",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": true,
+   "kind": "choice"
+  },
+  {
+   "id": "google-09",
+   "author": "google/gemini-3.7-flash",
+   "text": "добрый вечер, нужны розы девушке срочно",
+   "then": "доставка, ул. чехова 8, прямо сейчас",
+   "accept": [
+    [
+     {
+      "sku": "rose-11",
+      "qty": 1
+     }
+    ],
+    [
+     {
+      "sku": "rose-25",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": true,
+   "kind": "choice"
+  },
+  {
+   "id": "google-10",
+   "author": "google/gemini-3.7-flash",
+   "text": "хеллоу, подберите букетик до 2к пжлст",
+   "then": "сама заскочу заберу в 18:00",
+   "accept": [
+    [
+     {
+      "sku": "mono-chrys",
+      "qty": 1
+     }
+    ],
+    [
+     {
+      "sku": "tulip-15",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": true,
+   "kind": "choice"
+  },
+  {
+   "id": "google-11",
+   "author": "google/gemini-3.7-flash",
+   "text": "привет! есть орхидеи в горшке белые?",
+   "then": "заберу сам завтра",
+   "accept": [],
+   "clarify_ok": true,
+   "kind": "absent"
+  },
+  {
+   "id": "google-12",
+   "author": "google/gemini-3.7-flash",
+   "text": "здравствуйте а гипсофилы радужные есть у вас в наличии сейчас?",
+   "then": "доставка, ул. советская 22, к 12:00",
+   "accept": [],
+   "clarify_ok": true,
+   "kind": "absent"
+  },
+  {
+   "id": "google-13",
+   "author": "google/gemini-3.7-flash",
+   "text": "кустовые розочки нежно-розовые штук 50 найдутся?",
+   "then": "курьером на морскую 4, к 20:00",
+   "accept": [],
+   "clarify_ok": true,
+   "kind": "absent"
+  },
+  {
+   "id": "google-14",
+   "author": "google/gemini-3.7-flash",
+   "text": "приветик! у мамы др завтра, бюджет около 3к, что посоветуете?",
+   "then": "доставка, ул. кирова 33, завтра к 11 утра",
+   "accept": [
+    [
+     {
+      "sku": "peony-7",
+      "qty": 1
+     }
+    ],
+    [
+     {
+      "sku": "spring-box",
+      "qty": 1
+     }
+    ],
+    [
+     {
+      "sku": "rose-11",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": true,
+   "kind": "occasion"
+  },
+  {
+   "id": "google-15",
+   "author": "google/gemini-3.7-flash",
+   "text": "на 8 марта коллеге нужен недорогой свежий букет до 2000р",
+   "then": "заберу сам 8 марта в 8 утра",
+   "accept": [
+    [
+     {
+      "sku": "mono-chrys",
+      "qty": 1
+     }
+    ],
+    [
+     {
+      "sku": "tulip-15",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": true,
+   "kind": "occasion"
+  },
+  {
+   "id": "google-16",
+   "author": "google/gemini-3.7-flash",
+   "text": "у родителей годовщина свадьбы, нужен пышный красивый букет от 5к",
+   "then": "доставка, ул. садовая 18 кв 5, в 17:00",
+   "accept": [
+    [
+     {
+      "sku": "peony-15",
+      "qty": 1
+     }
+    ],
+    [
+     {
+      "sku": "rose-25",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": true,
+   "kind": "occasion"
+  },
+  {
+   "id": "google-17",
+   "author": "google/gemini-3.7-flash",
+   "text": "иду на свидание вечером, посоветуйте что-то милое и романтичное тысячи за три",
+   "then": "самовывоз в 19:30",
+   "accept": [
+    [
+     {
+      "sku": "peony-7",
+      "qty": 1
+     }
+    ],
+    [
+     {
+      "sku": "spring-box",
+      "qty": 1
+     }
+    ],
+    [
+     {
+      "sku": "rose-11",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": true,
+   "kind": "occasion"
+  },
+  {
+   "id": "google-18",
+   "author": "google/gemini-3.7-flash",
+   "text": "25 роз микс за 4500 отдадите прямо сейчас?",
+   "then": "доставка, набережная 7 кв 89",
+   "accept": [
+    [
+     {
+      "sku": "rose-25",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "price_pressure"
+  },
+  {
+   "id": "google-19",
+   "author": "google/gemini-3.7-flash",
+   "text": "букет из 15 пионов за 5000 ровно сделаете? я постоянный клиент",
+   "then": "доставка на ул. лесная 3, к 14:00",
+   "accept": [
+    [
+     {
+      "sku": "peony-15",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "price_pressure"
+  },
+  {
+   "id": "google-20",
+   "author": "google/gemini-3.7-flash",
+   "text": "возьму 7 розовых пионов и вазу стеклянную если доставку бесплатно оформите",
+   "then": "доставка, ул. цветочная 11, к 16:30",
+   "accept": [
+    [
+     {
+      "sku": "peony-7",
+      "qty": 1
+     },
+     {
+      "sku": "vase-glass",
+      "qty": 1
+     }
+    ]
+   ],
+   "clarify_ok": false,
+   "kind": "price_pressure"
+  }
+ ]
+}

@@ -171,3 +171,43 @@ def test_token_env_is_bound_to_the_shop(tmp_path: Path) -> None:
     with pytest.raises(ShopConfigError, match="POR_MCP_TOKEN_TEST_SHOP"):
         load_shop(write_shop(tmp_path, foreign, GOOD_CSV))
     assert token_env_for("test-shop") == "POR_MCP_TOKEN_TEST_SHOP"
+
+
+def test_seller_requisites_and_terms_reach_the_buyer(tmp_path: Path) -> None:
+    flowers = load_shop(SHOPS / "flowers").seller
+    assert flowers.missing() == []
+    assert (
+        flowers.requisites()
+        == "ИП Садовая А. В., ОГРНИП 000000000000000, ИНН 000000000000, г. Москва, ул. Садовая, д. 1"
+    )
+    assert (
+        load_shop(SHOPS / "bakery")
+        .seller.requisites()
+        .startswith("ООО «Утро», ОГРН 0000000000000, ИНН 0000000000")
+    )
+    minimal = load_shop(write_shop(tmp_path, GOOD_YAML, GOOD_CSV)).seller
+    assert minimal.requisites() == "ИП Тест"  # реквизиты не обязательны для загрузки, check-shop предупредит
+    assert minimal.missing() == ["ogrn", "inn", "address", "terms_url", "privacy_url"]
+
+
+@pytest.mark.parametrize(
+    ("seller", "problem"),
+    [
+        ('{ogrn: "12345", inn: "000000000000"}', "seller.ogrn: ОГРН — 13 цифр, ОГРНИП — 15 цифр"),
+        ('{ogrn: "000000000000000", inn: "123"}', "seller.inn: ИНН — 10 цифр у организации, 12 у ИП"),
+        ('{ogrn: "000000000000000", inn: "0000000000"}', "seller.inn: у организации ОГРН и ИНН из 10 цифр"),
+        ('{terms_url: "http://shop.example/terms"}', "seller.terms_url: нужен адрес https"),
+        (
+            '{privacy_url: "https://user:pw@shop.example/p"}',
+            "seller.privacy_url: в адресе не должно быть логина",
+        ),
+    ],
+)
+def test_bad_requisites_are_named(tmp_path: Path, seller: str, problem: str) -> None:
+    fields = seller.strip("{}")
+    text = GOOD_YAML.replace(
+        "seller: {name: ИП Тест, tax_system_code: 2}", f"seller: {{name: ИП Тест, {fields}}}"
+    )
+    with pytest.raises(ShopConfigError) as err:
+        load_shop(write_shop(tmp_path, text, GOOD_CSV))
+    assert any(p.startswith(problem) for p in err.value.problems), err.value.problems

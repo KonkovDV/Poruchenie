@@ -14,6 +14,7 @@ from poruchenie.claims import Action, claimed, unbacked
         ("Вот ссылка на оплату: откройте её в браузере.", "payment_link"),
         ("Ссылку на оплату отправил.", "payment_link"),
         ("Ссылка на оплату уже отправлена в чат.", "payment_link"),
+        ("Ссылка на оплату уже доступна. Пожалуйста, завершите оплату.", "payment_link"),
         ("Оплачено! Спасибо за заказ.", "paid"),
         ("Готово, возврат оформлен.", "refund"),
         ("Мы вернули вам деньги.", "refund"),
@@ -30,15 +31,24 @@ def test_claim_without_a_call_is_unbacked(text: str, action: Action) -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        "Заказ ещё не оплачен, ссылка действует.",
-        "Пока не оплачено — ссылка работает ещё полчаса.",
         "Могу оформить возврат, если подтвердите.",
+        "Ссылка будет готова, когда подтвердите заказ.",
+        "Ссылка пока не готова: сначала подтвердите заказ.",
         "Ссылку на оплату пока не отправил: сначала подтвердите заказ.",
         "Букет соберём к утру.",
     ],
 )
 def test_negations_and_offers_are_not_claims(text: str) -> None:
     assert claimed(text) == []
+
+
+@pytest.mark.parametrize(
+    "text", ["Заказ ещё не оплачен, ссылка действует.", "Пока не оплачено — ссылка работает ещё полчаса."]
+)
+def test_working_link_is_a_link_claim_and_not_a_payment_claim(text: str) -> None:
+    """«Ссылка действует» верно, только если ссылка есть: без `create_payment` это неправда."""
+    assert claimed(text) == ["payment_link"]
+    assert unbacked(text, facts={"create_payment"}) == []
 
 
 def test_backed_claim_passes_as_is() -> None:

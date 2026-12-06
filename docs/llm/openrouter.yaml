@@ -12,8 +12,8 @@ llm:
   model: qwen/qwen3-235b-a22b-2507
   key_env: POR_LLM_KEY_OPENROUTER
   price_per_1m:                    # тариф OpenRouter 5.12.2026: $0.14 и $0.80 за миллион токенов;
-    input: "14.00"                 # в рублях — оценка сверху по курсу 100 ₽ за доллар
-    output: "80.00"
+    input: "11.62"                 # в рублях — по курсу 83 ₽ за доллар на 6.12.2026
+    output: "66.40"
   budget:
     tokens: 30000
     rub: "5.00"

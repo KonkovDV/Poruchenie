@@ -10,6 +10,9 @@
 запроса: получив тот же ключ ещё раз, ЮKassa не проводит операцию второй раз, а отдаёт первую. Поэтому
 неизвестный исход разрешается повтором с тем же ключом.
 
+Второй чек «Полный расчёт» после передачи товара (`POST /v3/receipts`) инструментом не является ни
+у сервера MCP, ни в снимке, поэтому у транспорта для него отдельный метод `create_receipt`.
+
 Секретный ключ берётся только из переменной окружения из `api.key_env` и уходит только на
 https://api.yookassa.ru (локальный адрес допустим для тестов).
 """
@@ -43,6 +46,7 @@ from poruchenie.mcp import (
     UnknownOutcomeError,
 )
 from poruchenie.mcp_schema import MONEY_TOOLS, load_snapshot
+from poruchenie.receipt import YOO_RECEIPTS_MAX_ITEMS, email_only
 from poruchenie.shop import API_HOST, ApiSettings, Shop
 
 Method = Literal["GET", "POST"]
@@ -66,6 +70,20 @@ QUERY_NAMES: Final[Mapping[str, str]] = {
 PAYMENT_TOOLS: Final = frozenset({"create_payment", "get_payment", "get_payments"})
 INVOICE_TOOLS: Final = frozenset({"create_invoice", "get_invoice"})
 MAX_ERROR_BYTES: Final = 64 * 1024
+SETTLEMENT_KEY_PREFIX: Final = "poruchenie-settlement-"  # + номер платежа: второй чек по платежу один
+
+
+class ReceiptRefusedError(Exception):
+    """ЮKassa отказала во втором чеке: чека нет, причина — в коде, тексте и поле ЮKassa."""
+
+    def __init__(self, code: str, description: str, parameter: str) -> None:
+        self.code, self.description, self.parameter = code, description, parameter
+        super().__init__(f"{code}: {description} ({parameter})" if parameter else f"{code}: {description}")
+
+
+def settlement_key(payment_id: str) -> str:
+    """Ключ идемпотентности второго чека: повтор по тому же платежу не выбивает чек дважды."""
+    return SETTLEMENT_KEY_PREFIX + payment_id
 
 
 @dataclass(frozen=True)
@@ -243,6 +261,42 @@ def _new_key() -> str:
     return f"poruchenie-{uuid.uuid4().hex}"
 
 
+def receipts_off(account: Mapping[str, Any]) -> str | None:
+    """Почему магазин не отправляет чеки через ЮKassa; `None` — отправляет.
+
+    Ответ `GET /me`: объект `fiscalization.enabled`, а `fiscalization_enabled` устарел и может пропасть.
+    Нет ни того, ни другого — ЮKassa чеки магазина не отправляет: молчание за «включено» не считаем.
+    """
+    settings = account.get("fiscalization")
+    if isinstance(settings, Mapping):
+        if settings.get("enabled") is True:
+            return None
+        return "в магазине ЮKassa выключена отправка чеков (fiscalization.enabled: false)"
+    if account.get("fiscalization_enabled") is True:
+        return None
+    if account.get("fiscalization_enabled") is False:
+        return "в магазине ЮKassa не настроена отправка чеков (fiscalization_enabled: false)"
+    return "ЮKassa не сообщила, что магазин отправляет чеки (в ответе GET /me нет fiscalization)"
+
+
+def provider_problem(account: Mapping[str, Any], receipt: object) -> str | None:
+    """Чек, который «Чеки от ЮKassa» не примут: без почты покупателя или больше 80 позиций."""
+    if not email_only(account) or not isinstance(receipt, Mapping):
+        return None
+    customer = receipt.get("customer")
+    if not (isinstance(customer, Mapping) and customer.get("email")):
+        return "«Чеки от ЮKassa» отправляются только на почту: попросите у покупателя почту, телефона мало"
+    items = receipt.get("items")
+    if isinstance(items, list) and len(items) > YOO_RECEIPTS_MAX_ITEMS:
+        return f"в чеке «Чеков от ЮKassa» не больше {YOO_RECEIPTS_MAX_ITEMS} позиций, а в заказе {len(items)}"
+    return None
+
+
+# ЮKassa отвечает за 30 с, а если не успевает, сама присылает HTTP 500. Тайм-аут короче превратил бы
+# медленный, но готовый ответ в неясный исход, поиск по списку и вопрос владельцу.
+API_TIMEOUT: Final = 35.0
+
+
 class ApiTransport:
     """API ЮKassa как сервер MCP с девятью инструментами снимка; POST — с ключом идемпотентности."""
 
@@ -251,7 +305,7 @@ class ApiTransport:
         settings: ApiSettings,
         *,
         environ: Mapping[str, str] | None = None,
-        timeout: float = DEFAULT_TIMEOUT,
+        timeout: float = API_TIMEOUT,
         opener: urllib.request.OpenerDirector | None = None,
         new_key: Callable[[], str] = _new_key,
     ) -> None:
@@ -296,12 +350,11 @@ class ApiTransport:
 
     def _tool_result(self, tool: str, arguments: Mapping[str, Any], key: str | None) -> dict[str, Any]:
         """Ответ API в форме результата инструмента: данные или три текста ошибки, как у сервера MCP."""
-        if tool in MONEY_TOOLS and self.account.get("fiscalization_enabled") is False:
-            raise NotSentError(
-                "config",
-                "в магазине ЮKassa не настроена отправка чеков (fiscalization_enabled: false): "
-                "без чека 54-ФЗ деньги не двигаем, чтения работают",
-            )
+        if tool in MONEY_TOOLS:
+            if (off := receipts_off(self.account)) is not None:
+                raise NotSentError("config", f"{off}: без чека 54-ФЗ деньги не двигаем, чтения работают")
+            if (problem := provider_problem(self.account, arguments.get("receipt"))) is not None:
+                raise NotSentError("config", problem)
         status, data = self._send(api_request(tool, arguments, return_url=self.settings.return_url), key)
         if status != HTTPStatus.OK:
             texts = [
@@ -314,6 +367,23 @@ class ApiTransport:
         text = json.dumps(view, ensure_ascii=False, separators=(",", ":"))
         return {"content": [{"type": "text", "text": text}], "structuredContent": view, "isError": False}
 
+    def create_receipt(self, body: Mapping[str, Any], *, key: str) -> dict[str, Any]:
+        """Второй чек: `POST /v3/receipts` с ключом идемпотентности; ответ — объект чека ЮKassa.
+
+        Отказ ЮKassa — `ReceiptRefusedError` (чека нет). Исход неизвестен — `UnknownOutcomeError`:
+        повторите с тем же ключом, ЮKassa отдаст первый ответ и второй чек не выбьет.
+        """
+        if (off := receipts_off(self.account)) is not None:
+            raise NotSentError("config", off)
+        if (problem := provider_problem(self.account, body)) is not None:
+            raise NotSentError("config", problem)
+        status, data = self._send(ApiRequest("POST", "receipts", body=body), key)
+        if status != HTTPStatus.OK:
+            raise ReceiptRefusedError(
+                str(data.get("code", "")), str(data.get("description", "")), str(data.get("parameter") or "")
+            )
+        return dict(data)
+
     def _initialize(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """Проверка ключа запросом `GET /me`: неверный ключ виден сразу, а не на первом платеже."""
         status, account = self._send(ApiRequest("GET", "me"), None)
@@ -322,7 +392,9 @@ class ApiTransport:
                 status, f"HTTP {status} {account.get('code')}: {account.get('description')}"
             )
         self.account = {
-            key: account[key] for key in ("account_id", "test", "fiscalization_enabled") if key in account
+            key: copy.deepcopy(account[key])
+            for key in ("account_id", "test", "fiscalization", "fiscalization_enabled")
+            if key in account
         }
         asked = params.get("protocolVersion")
         return {
@@ -379,13 +451,15 @@ class ApiTransport:
 
 
 def kassa_client(
-    shop: Shop, *, environ: Mapping[str, str] | None = None, timeout: float = DEFAULT_TIMEOUT
+    shop: Shop, *, environ: Mapping[str, str] | None = None, timeout: float | None = None
 ) -> McpClient:
     """Клиент кассы магазина: через API ЮKassa, если в `shop.yaml` есть раздел `api`, иначе через MCP."""
     if shop.api is not None:
-        return McpClient(ApiTransport(shop.api, environ=environ, timeout=timeout))
+        wait = API_TIMEOUT if timeout is None else timeout
+        return McpClient(ApiTransport(shop.api, environ=environ, timeout=wait))
+    wait = DEFAULT_TIMEOUT if timeout is None else timeout
     return McpClient(
-        mcp_module.HttpTransport(shop.mcp.url, shop.mcp.token_env, environ=environ, timeout=timeout)
+        mcp_module.HttpTransport(shop.mcp.url, shop.mcp.token_env, environ=environ, timeout=wait)
     )
 
 

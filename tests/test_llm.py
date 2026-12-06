@@ -316,6 +316,17 @@ def test_content_filter_is_refused_but_counted(fake: FakeProvider) -> None:
     assert len(conv.messages) == 2
 
 
+def test_answer_cut_off_by_the_token_limit_never_reaches_the_buyer(fake: FakeProvider) -> None:
+    """Ответ, обрезанный лимитом, — полфразы: «доставка — 3…». Его не показывают, ход ведут правила."""
+    fake.replies.append(Reply(body=completion("Букет стоит 2 990 ₽, доставка — 3", finish="length")))
+    conv = conversation()
+    outcome = make_client(fake).complete(conv)
+    assert (outcome.status, outcome.code, outcome.handover) == ("refused", "CUT_OFF", "rules")
+    assert outcome.text is None
+    assert conv.tokens == 150
+    assert len(conv.messages) == 2
+
+
 @pytest.mark.parametrize("body", [{"choices": []}, {"choices": [{"message": {"content": 5}}]}, "не json"])
 def test_malformed_answer_is_unknown(fake: FakeProvider, body: Any) -> None:
     fake.replies.append(Reply(body=body))

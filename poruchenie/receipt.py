@@ -1,9 +1,14 @@
 """Чек для платежа и возврата: позиции собирает код, их сумма равна сумме платежа до копейки.
 
 ЮKassa отклоняет платёж, если позиции чека не дают его сумму, поэтому чек строится из той же
-посчитанной корзины, что и поручение, и сверяется до вызова MCP. Отдельного чека сервер MCP
-не выдаёт, чек бывает только внутри платежа, счёта или возврата. По умолчанию покупатель
-получает товар в момент оплаты, признак расчёта — полный расчёт.
+посчитанной корзины, что и поручение, и сверяется до вызова кассы.
+
+Признак способа расчёта (54-ФЗ, тег 1214) следует из того, когда покупатель получает товар. Заказ
+из переписки — это доставка или самовывоз, товар передаётся позже оплаты. Поэтому первый чек —
+«Предоплата 100 %» (`full_prepayment`). После передачи товара магазин выбивает второй чек «Полный
+расчёт» с зачётом предоплаты (`settlement_receipt`, запрос `POST /v3/receipts` в API ЮKassa: у
+сервера MCP такого инструмента нет). «Полный расчёт» в первом чеке — только если товар у покупателя
+в момент оплаты (`handover="at_payment"`).
 
 В чеке ЮKassa `amount` позиции — цена за единицу. Если скидка не делится на количество
 без остатка, позиция делится на две с ценами, которые отличаются на копейку.
@@ -12,7 +17,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal
 from typing import Any, Literal
@@ -20,7 +25,7 @@ from typing import Any, Literal
 from poruchenie.canonical import JsonValue
 from poruchenie.mandate import describe
 from poruchenie.money import CURRENCY, KOPECK, ZERO, format_amount
-from poruchenie.pricing import PricedCart, PricedLine
+from poruchenie.pricing import Fulfillment, PricedCart, PricedLine
 from poruchenie.shop import Shop
 
 MAX_ITEMS = 100
@@ -31,8 +36,11 @@ TAX_SYSTEM_CODES = range(1, 7)
 EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 PHONE = re.compile(r"\d{11,15}")  # E.164 без плюса, например 79000000000
 
+# at_payment — товар у покупателя в момент расчёта или уже передан; later — передаётся после оплаты.
 Handover = Literal["at_payment", "later"]
 PAYMENT_MODE: dict[Handover, str] = {"at_payment": "full_payment", "later": "full_prepayment"}
+# Доставка и самовывоз: товар получают после оплаты, поэтому первый чек — предоплата.
+HANDOVER: dict[Fulfillment, Handover] = {"delivery": "later", "pickup": "later"}
 
 
 class ReceiptError(ValueError):
@@ -104,15 +112,23 @@ def _line_items(line: PricedLine, mode: str) -> list[dict[str, JsonValue]]:
     ]
 
 
+def handover_of(cart: PricedCart) -> Handover:
+    """Когда покупатель получает товар этого заказа: от этого зависит признак расчёта в чеке."""
+    return HANDOVER[cart.fulfillment]
+
+
 def receipt_items(
     cart: PricedCart,
     *,
-    handover: Handover = "at_payment",
+    handover: Handover | None = None,
     only_skus: Collection[str] | None = None,
     with_delivery: bool = True,
 ) -> list[dict[str, JsonValue]]:
-    """Позиции чека по корзине. `only_skus` и `with_delivery` нужны для частичного возврата."""
-    mode = PAYMENT_MODE[handover]
+    """Позиции чека по корзине. `only_skus` и `with_delivery` нужны для частичного возврата.
+
+    Без `handover` признак расчёта берётся из способа получения (`handover_of`).
+    """
+    mode = PAYMENT_MODE[handover or handover_of(cart)]
     lines = [line for line in cart.lines if only_skus is None or line.sku in only_skus]
     if only_skus is not None and {line.sku for line in lines} != set(only_skus):
         raise ReceiptError("UNKNOWN_SKU", "в заказе нет части позиций, указанных для чека")
@@ -134,13 +150,12 @@ def build_receipt(
     customer: Customer,
     *,
     tax_system_code: int,
-    handover: Handover = "at_payment",
+    handover: Handover | None = None,
     only_skus: Collection[str] | None = None,
     with_delivery: bool = True,
 ) -> dict[str, JsonValue]:
     """Объект `receipt` для create_payment, create_invoice и create_refund."""
-    if tax_system_code not in TAX_SYSTEM_CODES:
-        raise ReceiptError("BAD_TAX_SYSTEM", f"система налогообложения {tax_system_code} вне справочника 1–6")
+    _check_tax_system(tax_system_code)
     items: list[JsonValue] = list(
         receipt_items(cart, handover=handover, only_skus=only_skus, with_delivery=with_delivery)
     )
@@ -150,6 +165,84 @@ def build_receipt(
         "tax_system_code": tax_system_code,
         "internet": True,
     }
+
+
+def _check_tax_system(code: int) -> None:
+    if code not in TAX_SYSTEM_CODES:
+        raise ReceiptError("BAD_TAX_SYSTEM", f"система налогообложения {code} вне справочника 1–6")
+
+
+def settlement_receipt(
+    payment_id: str,
+    first_items: Sequence[Mapping[str, Any]],
+    customer: Customer,
+    *,
+    tax_system_code: int,
+) -> dict[str, JsonValue]:
+    """Второй чек «Полный расчёт» после передачи товара: тело запроса `POST /v3/receipts`.
+
+    `first_items` — позиции первого чека (предоплата): из корзины (`receipt_items`) или из ответа
+    `get_receipts`. Позиции те же, признак — `full_payment`; оплата — зачёт предоплаты на сумму позиций
+    (`settlements`). Позиции без предоплаты — отказ: такой чек второго не требует.
+    """
+    if not payment_id:
+        raise ReceiptError("NO_PAYMENT", "второй чек привязывается к платежу: нужен его номер")
+    _check_tax_system(tax_system_code)
+    if not first_items:
+        raise ReceiptError("EMPTY", "в первом чеке нет позиций")
+    if any(item.get("payment_mode") != PAYMENT_MODE["later"] for item in first_items):
+        raise ReceiptError("NOT_PREPAID", "в первом чеке не предоплата: второй чек не нужен")
+    items: list[JsonValue] = []
+    for item in first_items:
+        unit = Decimal(str(item["amount"]["value"]))
+        qty = Decimal(str(item["quantity"]))
+        line = _item(
+            str(item["description"]),
+            int(qty) if qty == qty.to_integral_value() else 0,
+            unit,
+            vat_code=int(item["vat_code"]),
+            subject=str(item["payment_subject"]),
+            mode=PAYMENT_MODE["at_payment"],
+        )
+        if not line["quantity"]:
+            raise ReceiptError("BAD_QUANTITY", f"«{item['description']}»: количество не целое")
+        items.append(line)
+    total = sum((Decimal(str(i["amount"]["value"])) * Decimal(str(i["quantity"])) for i in first_items), ZERO)
+    body: dict[str, JsonValue] = {
+        "type": "payment",
+        "payment_id": payment_id,
+        "customer": customer.to_json(),
+        "items": items,
+        "settlements": [{"type": "prepayment", "amount": _money(total)}],
+        "tax_system_code": tax_system_code,
+        "send": True,
+    }
+    assert_receipt_matches(body, total)
+    return body
+
+
+# «Чеки от ЮKassa» (провайдеры в `GET /me` → `fiscalization.provider`), а не своя онлайн-касса магазина:
+# такой чек уходит только на почту и не длиннее 80 позиций.
+YOO_RECEIPTS = frozenset({"avanpost", "yoo_receipt"})
+YOO_RECEIPTS_MAX_ITEMS = 80
+
+
+def email_only(account: Mapping[str, Any]) -> bool:
+    """Чеки магазина отправляют «Чеки от ЮKassa»: телефона покупателя для чека мало, нужна почта."""
+    settings = account.get("fiscalization")
+    return isinstance(settings, Mapping) and settings.get("provider") in YOO_RECEIPTS
+
+
+def closes_prepayment(receipt: Mapping[str, Any]) -> bool:
+    """Чек зачитывает предоплату (`settlements[].type == "prepayment"`) — это второй чек.
+
+    Поле `settlements` есть у любого чека ЮKassa: у первого там `cashless`, оплата картой. Поэтому
+    «у чека есть settlements» — ещё не второй чек.
+    """
+    rows = receipt.get("settlements")
+    return isinstance(rows, list) and any(
+        isinstance(row, Mapping) and row.get("type") == "prepayment" for row in rows
+    )
 
 
 def receipt_total(receipt: Mapping[str, Any]) -> Decimal:
@@ -176,14 +269,15 @@ def payment_arguments(
     customer: Customer,
     shop: Shop,
     *,
-    handover: Handover = "at_payment",
+    handover: Handover | None = None,
     save_payment_method: bool = False,
     description: str | None = None,
 ) -> dict[str, JsonValue]:
     """Аргументы create_payment: сумма из корзины, код поручения в описании, чек со сверкой.
 
     `description` — описание из подписанного поручения (с ним в описании и срок получения);
-    без него описание собирается из кода поручения и корзины.
+    без него описание собирается из кода поручения и корзины. Признак расчёта в чеке — по способу
+    получения: доставка и самовывоз дают предоплату (`handover_of`).
     """
     if description is not None and not description.startswith(f"Поручение {mandate_id}"):
         raise ValueError("описание платежа начинается с кода поручения: по нему шлюз ищет платёж")
