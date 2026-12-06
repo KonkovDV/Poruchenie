@@ -124,6 +124,28 @@ def test_catalog_outside_shop_folder_is_refused(tmp_path: Path) -> None:
         load_shop(shop_dir)
 
 
+def test_composition_column_is_optional_and_empty_means_unknown(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Состав — по желанию: без столбца или с пустой клеткой он не указан (None), а не «ничего нет».
+
+    Пустой состав check-shop называет поимённо: на «без лилий» бот такие позиции не предлагает.
+    """
+    from poruchenie.__main__ import main
+
+    assert load_shop(write_shop(tmp_path, GOOD_YAML, GOOD_CSV)).catalog["item-1"].composition is None
+    csv_text = (
+        "sku,title,price,kind,vat_code,stock,tags,description,composition\n"
+        'item-1,Товар,100.00,commodity,1,5,a,b," Пионы ,  эвкалипт "\n'
+        "item-2,Другой,100.00,commodity,1,5,a,b,\n"
+    )
+    shop = load_shop(write_shop(tmp_path, GOOD_YAML, csv_text))
+    assert shop.catalog["item-1"].composition == ("пионы", "эвкалипт")
+    assert shop.catalog["item-2"].composition is None
+    assert main(["check-shop", str(tmp_path)]) == 0
+    assert "состав: не указан у 1 из 2 поз. («Другой»)" in capsys.readouterr().out
+
+
 def test_missing_columns_are_named(tmp_path: Path) -> None:
     with pytest.raises(ShopConfigError, match="нет столбцов price"):
         load_shop(write_shop(tmp_path, GOOD_YAML, "sku,title\nitem,Товар\n"))

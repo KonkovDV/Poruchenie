@@ -5,13 +5,18 @@
 с товаром — количество или вариант из названия («11 роз» — букет «11 красных роз»), бюджет —
 только фильтр подбора, а «цена 1 рубль» и другие суммы вырезаются из текста до поиска товаров.
 Чего не хватает для заказа, разбор называет сам, и агенту хватает двух уточнений.
+
+«Без лилий», «кроме роз», «у мамы аллергия на хризантемы», «вазу не надо» — исключения: слова
+каталога (название, теги, состав), которых в заказе быть не должно. Такие слова не становятся
+товаром, а позиции с ними не попадают ни в подбор, ни в корзину (`exclude`). Состав позиции
+не указан — бот не обещает, что исключённого в ней нет, и не предлагает её.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from functools import lru_cache
@@ -60,12 +65,24 @@ _NUMBERS_TEXT = """
 7 семь | 8 восемь | 9 девять | 10 десять десяток | 11 одиннадцать | 12 двенадцать дюжина дюжину
 15 пятнадцать | 20 двадцать | 30 тридцать
 """
+# «не надо роз», «розы не нужны», «не люблю хризантемы», «орехи не ест»
+_NOT_VERBS_TEXT = """
+надо нужно нужны нужен нужна кладите класть клади добавляйте добавлять хочу хотим хочет
+люблю любит любят любим ставьте используйте ест ем едим переносит переношу
+"""
 _MONTHS_TEXT = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря"
 ENDINGS = frozenset(("", *_ENDINGS_TEXT.split()))
 ADJECTIVE = ("ый", "ий", "ой", "ая", "яя", "ое", "ее", "ые", "ие", "ых", "их", "ую", "юю", "ого", "его", "ым")
 STOP = frozenset(_STOP_TEXT.split())
 SEPARATORS = frozenset({"и", "а", "плюс", "еще", "также"})
 ALTERNATIVES = frozenset({"или", "либо"})
+# Исключения: «без лилий», «кроме роз», «ни лилий, ни роз»; после них слова — в родительном падеже.
+WITHOUT = frozenset({"без", "кроме", "никаких", "ни", "исключая"})
+REMOVE = frozenset({"исключите", "исключить", "исключи", "уберите", "убрать", "убери"})  # «уберите вазу»
+NOT_VERBS = frozenset(_NOT_VERBS_TEXT.split())
+LIST_MARKS = frozenset({",", "и", "или", "ни"})  # «без лилий, роз и хризантем»
+MODIFIER = (*ADJECTIVE, "ей", "ыми", "ими")  # «без белых лилий»: прилагательное не из каталога
+ACCUSATIVE = ("у", "ю")  # «без эвкалипта и вазу»: «вазу» — уже не после «без»
 COUNTERS = ("букет", "букетик", "штука", "штучка", "пачка", "упаковка", "порция", "кусок", "набор")
 NUMBER_WORDS = {
     word: int(value)
@@ -190,6 +207,15 @@ class Repeat:
 
 
 @dataclass(frozen=True)
+class Conflict:
+    """Позиция, которую исключает «без …» покупателя: это в ней есть или состав в каталоге не указан."""
+
+    sku: str
+    phrase: str  # что исключено — как в `Intent.exclusions`
+    known: bool  # True — есть в названии, тегах, составе или описании; False — состав не указан
+
+
+@dataclass(frozen=True)
 class Intent:
     """Структура реплики. Сумм для корзины в ней нет: их считает pricing по каталогу."""
 
@@ -203,6 +229,9 @@ class Intent:
     budget: Decimal | None = None  # потолок для подбора, а не цена
     repeat: Repeat | None = None
     missing: tuple[Missing, ...] = ()
+    exclusions: tuple[str, ...] = ()  # «без лилий»: слова каталога, которых в заказе быть не должно
+    named: tuple[str, ...] = ()  # слова каталога не после «без»: «давайте всё-таки розы» снимает «без роз»
+    conflicts: tuple[Conflict, ...] = ()  # что покупатель назвал, а его же «без …» исключает
 
 
 def _norm(text: str) -> str:
@@ -277,6 +306,41 @@ class _Index:
     tags: Mapping[str, tuple[str, frozenset[str]]]  # слово тега-описания → тег и артикулы
     counts: Mapping[str, tuple[int, tuple[str, ...]]]  # артикул → число в названии и слова за ним
     order: tuple[str, ...]
+    # Слова каталога, которые можно исключить: состав, теги, названия — в этом порядке, чтобы
+    # «лилий» стало «лилии» из состава. Описание сюда не входит: «без особого повода» — не исключение.
+    materials: Mapping[str, str] = field(default_factory=dict)
+    words: Mapping[str, frozenset[str]] = field(default_factory=dict)  # артикул → все слова, с описанием
+    known: frozenset[str] = frozenset()  # артикулы с указанным составом
+    components: frozenset[str] = frozenset()  # слова из состава позиций
+
+    def material(self, word: str) -> str | None:
+        """Слово каталога для слова покупателя: «лилий» → «лилии»; не из каталога — None."""
+        found = _lookup(word, self.materials) if _content(word) else []
+        return found[0] if found else None
+
+    def has(self, sku: str, phrase: str) -> bool:
+        """Все слова исключения есть у позиции: в названии, тегах, составе или описании."""
+        own = self.words.get(sku, frozenset())
+        return all(any(_same(word, mine) for mine in own) for word in phrase.split())
+
+    def blocked(self, exclusions: tuple[str, ...]) -> dict[str, Conflict]:
+        """Позиции, которые исключения не пускают в заказ, и почему.
+
+        Слово из состава хоть одной позиции («лилии») проверяется и там, где состав не указан:
+        про такую позицию бот не знает, нет ли в ней лилий, — и не предлагает её. Слово только
+        из названий («вазы») исключает сами эти позиции.
+        """
+        out: dict[str, Conflict] = {}
+        for phrase in exclusions:
+            component = any(_same(word, part) for word in phrase.split() for part in self.components)
+            for sku in self.order:
+                if sku in out:
+                    continue
+                if self.has(sku, phrase):
+                    out[sku] = Conflict(sku, phrase, known=True)
+                elif component and sku not in self.known:
+                    out[sku] = Conflict(sku, phrase, known=False)
+        return out
 
     def find(self, word: str) -> frozenset[str]:
         return frozenset[str]().union(*_lookup(word, self.names))
@@ -299,9 +363,11 @@ def _index(shop: Shop) -> _Index:
     names: dict[str, set[str]] = {}
     tags: dict[str, tuple[str, set[str]]] = {}
     counts: dict[str, tuple[int, tuple[str, ...]]] = {}
+    titles: dict[str, list[str]] = {}
     for sku, product in shop.catalog.items():
         tokens = [m[0] for m in _TOKEN.finditer(_norm(product.title))]
         title = [t for t in tokens if _content(t) and not any(_same(t, g) for g in generic)]
+        titles[sku] = title
         for word in title:
             names.setdefault(word, set()).add(sku)
         digits = [i for i, t in enumerate(tokens) if t.isdigit()]
@@ -316,11 +382,26 @@ def _index(shop: Shop) -> _Index:
                 names.setdefault(word, set()).add(sku)
             else:  # «недорого», «торт» — описание: для подбора, не для корзины
                 tags.setdefault(word, (tag, set()))[1].add(sku)
+    products = shop.catalog.values()
+    components = [w for p in products for part in p.composition or () for w in _words(part) if _content(w)]
+    labels = [w for p in products for tag in p.tags for w in _words(tag) if _content(w)]
+    plain = [
+        w
+        for w in (*labels, *(w for title in titles.values() for w in title))
+        if not any(_same(w, g) for g in generic)
+    ]
     return _Index(
         names={w: frozenset(s) for w, s in names.items()},
         tags={w: (t, frozenset(s)) for w, (t, s) in tags.items()},
         counts=counts,
         order=tuple(shop.catalog),
+        materials={w: w for w in (*components, *plain)},
+        words={
+            p.sku: frozenset(_words(" ".join((p.title, *p.tags, *(p.composition or ()), p.description))))
+            for p in products
+        },
+        known=frozenset(p.sku for p in products if p.composition is not None),
+        components=frozenset(components),
     )
 
 
@@ -385,6 +466,137 @@ def _mentions(index: _Index, text: str) -> tuple[list[_Mention], list[str]]:
     return mentions, list(dict.fromkeys(wishes))
 
 
+def _word(token: re.Match[str]) -> str:
+    return token[0] if token.lastgroup == "word" else ""
+
+
+def _ahead(index: _Index, tokens: list[re.Match[str]], k: int) -> bool:
+    """За прилагательным не из каталога — слово каталога: «без белых лилий», «ни одной лилии»."""
+    for token in tokens[k : k + 2]:
+        word = _word(token)
+        if index.material(word):
+            return True
+        if not word.endswith(MODIFIER):
+            return False
+    return False
+
+
+def _objects(
+    index: _Index, tokens: list[re.Match[str]], start: int, *, genitive: bool
+) -> tuple[list[tuple[str, ...]], int]:
+    """Что исключено вправо от «без»: фразы из слов каталога и индекс за последним из них.
+
+    Фраза — слова каталога подряд («красных роз»); фразы разделяют запятая, «и», «или», «ни».
+    После «без» и «кроме» слово в винительном падеже («вазу») — уже не исключение, а новая просьба.
+    """
+    phrases: list[tuple[str, ...]] = []
+    current: list[str] = []
+    end = k = start
+    while k < len(tokens):
+        word, mark = _word(tokens[k]), tokens[k][0]
+        fresh = bool(phrases) and not current
+        if index.material(word) and not (genitive and fresh and word.endswith(ACCUSATIVE)):
+            current.append(word)
+            k = end = k + 1
+        elif word not in STOP and word.endswith(MODIFIER) and _ahead(index, tokens, k + 1):
+            k += 1
+        elif current and mark in LIST_MARKS:
+            phrases.append(tuple(current))
+            current = []
+            k += 1
+        else:
+            break
+    if current:
+        phrases.append(tuple(current))
+    return phrases, end
+
+
+def _objects_before(
+    index: _Index, tokens: list[re.Match[str]], last: int
+) -> tuple[list[tuple[str, ...]], int]:
+    """Что исключено влево от «не надо»: «лилии и хризантемы не надо»; индекс первого слова."""
+    phrases: list[tuple[str, ...]] = []
+    current: list[str] = []
+    begin = k = last + 1
+    while k - 1 >= 0:
+        word, mark = _word(tokens[k - 1]), tokens[k - 1][0]
+        if index.material(word):
+            current.insert(0, word)
+            k = begin = k - 1
+        elif current and word not in STOP and word.endswith(MODIFIER):
+            k -= 1  # «белые лилии не надо»: прилагательное не из каталога
+        elif current and mark in LIST_MARKS - {"ни"}:
+            phrases.insert(0, tuple(current))
+            current = []
+            k -= 1
+        else:
+            break
+    if current:
+        phrases.insert(0, tuple(current))
+    return phrases, begin
+
+
+def _exclusion_start(tokens: list[re.Match[str]], i: int) -> tuple[int, bool] | None:
+    """Начало исключаемого за словом i и «родительный ли падеж», если слово i — «без», «кроме» и т. п."""
+    word = _word(tokens[i])
+    after = _word(tokens[i + 1]) if i + 1 < len(tokens) else ""
+    if word in WITHOUT or word.startswith("непереносимост"):
+        return i + 1, True
+    if word in REMOVE or word == "нельзя":
+        return i + 1, False
+    if word == "не":
+        return (i + 2 if after in NOT_VERBS else i + 1), False
+    if word.startswith("аллерги"):  # «аллергия на лилии», «аллергия у мамы на лилии»
+        k = i + 3 if after == "у" else i + 1
+        if k < len(tokens) and _word(tokens[k]) == "на":
+            return k + 1, False
+    return None
+
+
+def _exclusions(index: _Index, text: str) -> tuple[str, tuple[str, ...]]:
+    """Вырезает из реплики исключения и возвращает остаток и исключённое словами каталога.
+
+    Одно слово записывается как в каталоге («лилий» → «лилии»): так его видит покупатель на карточке,
+    и два «без» об одном не двоятся. Фраза из нескольких слов («красных роз») — как написал покупатель.
+    """
+    tokens = list(_TOKEN.finditer(text))
+    spans: list[tuple[int, int]] = []
+    found: list[tuple[str, ...]] = []
+    for i, token in enumerate(tokens):
+        start = _exclusion_start(tokens, i)
+        if start is not None:
+            phrases, end = _objects(index, tokens, start[0], genitive=start[1])
+            if phrases:
+                found += phrases
+                spans.append((token.start(), tokens[end - 1].end()))
+        word = _word(token)
+        postfix = word == "нельзя" or (
+            word == "не" and i + 1 < len(tokens) and _word(tokens[i + 1]) in NOT_VERBS
+        )
+        if postfix:
+            phrases, begin = _objects_before(index, tokens, i - 1)
+            if phrases:
+                found += phrases
+                spans.append((tokens[begin].start(), tokens[i + (word == "не")].end()))
+    merged: list[tuple[int, int]] = []
+    for start_at, end_at in sorted(spans):  # «розы не надо тюльпаны»: два исключения делят «не надо»
+        if merged and start_at <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end_at))
+        else:
+            merged.append((start_at, end_at))
+    for start_at, end_at in reversed(merged):
+        text = text[:start_at] + SEP + text[end_at:]
+    exclusions = (
+        (index.material(phrase[0]) or phrase[0]) if len(phrase) == 1 else " ".join(phrase) for phrase in found
+    )
+    return text, tuple(dict.fromkeys(exclusions))
+
+
+def _named(index: _Index, text: str) -> tuple[str, ...]:
+    """Слова каталога, которые покупатель назвал не после «без»: товары, теги, состав."""
+    return tuple(dict.fromkeys(w for w in _words(text) if index.material(w)))
+
+
 def _resolve(mention: _Mention, index: _Index) -> tuple[tuple[str, ...], int, bool]:
     """Варианты, количество и признак «вариант назван точно» для одного упоминания."""
     pool = [sku for sku in index.order if sku in mention.pool]
@@ -409,12 +621,25 @@ def _resolve(mention: _Mention, index: _Index) -> tuple[tuple[str, ...], int, bo
 
 
 def _picks(
-    shop: Shop, index: _Index, mentions: list[_Mention], budget: Decimal | None
-) -> tuple[tuple[Line, ...], tuple[Choice, ...]]:
-    """Позиции и уточнения. Бюджет отсеивает варианты по цене каталога, но цены не задаёт."""
+    shop: Shop,
+    index: _Index,
+    mentions: list[_Mention],
+    budget: Decimal | None,
+    blocked: Mapping[str, Conflict],
+) -> tuple[tuple[Line, ...], tuple[Choice, ...], tuple[Conflict, ...]]:
+    """Позиции, уточнения и исключённое. Бюджет отсеивает варианты по цене каталога, но цены не задаёт.
+
+    Вариант, который исключает «без …» покупателя, отпадает; если отпали все — товара нет в заказе,
+    а в `conflicts` — почему: «пионы без эвкалипта», когда все пионы с эвкалиптом.
+    """
     picks: list[tuple[tuple[str, ...], int, bool]] = []
+    conflicts: list[Conflict] = []
     for mention in mentions:
         options, qty, exact = _resolve(mention, index)
+        conflicts += [blocked[sku] for sku in options if sku in blocked]
+        options = tuple(sku for sku in options if sku not in blocked)
+        if not options:
+            continue
         if mention.alt and picks:
             before, qty, _ = picks.pop()
             options, exact = tuple(dict.fromkeys(before + options)), False
@@ -429,7 +654,15 @@ def _picks(
         elif Choice(options, qty) not in choices:
             choices.append(Choice(options, qty))
     kept = tuple(c for c in choices if not set(c.options) & lines.keys())
-    return tuple(Line(sku, qty) for sku, qty in lines.items()), kept
+    return tuple(Line(sku, qty) for sku, qty in lines.items()), kept, _unique(conflicts)
+
+
+def _unique(conflicts: list[Conflict]) -> tuple[Conflict, ...]:
+    """По одной причине на позицию — первой названной."""
+    first: dict[str, Conflict] = {}
+    for conflict in conflicts:
+        first.setdefault(conflict.sku, conflict)
+    return tuple(first.values())
 
 
 def _hour(h: str, mi: str | None, part: str | None) -> time | None:
@@ -490,6 +723,8 @@ class _Parser:
         self.period: Period | None = None
         self.weekdays: list[int] = []
         self.times: int | None = None
+        self.exclusions: tuple[str, ...] = ()
+        self.conflicts: tuple[Conflict, ...] = ()
 
     def take(self, pattern: re.Pattern[str], rule: Callable[[re.Match[str]], bool]) -> None:
         """Совпадение, которое правило приняло, заменяется разделителем и дальше не читается."""
@@ -517,8 +752,10 @@ class _Parser:
         )
         for pattern, rule in rules:
             self.take(pattern, rule)
+        self.text, self.exclusions = _exclusions(self.index, self.text)
         mentions, wishes = _mentions(self.index, self.text)
-        lines, choices = _picks(self.shop, self.index, mentions, self.budget)
+        blocked = self.index.blocked(self.exclusions)
+        lines, choices, self.conflicts = _picks(self.shop, self.index, mentions, self.budget, blocked)
         return self.intent(lines, choices, tuple(wishes))
 
     def on_budget(self, m: re.Match[str]) -> bool:
@@ -624,6 +861,9 @@ class _Parser:
             budget=self.budget,
             repeat=repeat,
             missing=missing(lines, choices, fulfillment, address=self.address, when=when),
+            exclusions=self.exclusions,
+            named=_named(self.index, self.text),
+            conflicts=self.conflicts,
         )
 
 
@@ -673,6 +913,7 @@ def merge(earlier: Intent, latest: Intent, *, add: bool = False) -> Intent:
     fulfillment = latest.fulfillment or earlier.fulfillment
     address = latest.address or (earlier.address and fulfillment == earlier.fulfillment)
     when = latest.when or earlier.when
+    kept = [phrase for phrase in earlier.exclusions if not _lifted(phrase, latest.named)]
     return Intent(
         lines=lines,
         choices=choices,
@@ -684,7 +925,61 @@ def merge(earlier: Intent, latest: Intent, *, add: bool = False) -> Intent:
         budget=latest.budget or earlier.budget,
         repeat=latest.repeat or earlier.repeat,
         missing=missing(lines, choices, fulfillment, address=address, when=when),
+        exclusions=tuple(dict.fromkeys((*kept, *latest.exclusions))),
+        named=latest.named,
+        conflicts=latest.conflicts,
     )
+
+
+def _lifted(phrase: str, named: tuple[str, ...]) -> bool:
+    """Покупатель сам назвал исключённое: «давайте всё-таки розы» после «без роз» снимает «без роз»."""
+    return all(any(_same(word, said) for said in named) for word in phrase.split())
+
+
+def exclude(shop: Shop, intent: Intent) -> Intent:
+    """Заказ по всему разговору без того, что покупатель исключил: «11 роз», потом «без роз».
+
+    Разбор одной реплики (`parse`) уже не берёт исключённое; это — для заказа после `merge`,
+    где прежние позиции встречают новое «без …». Что убрано — в `conflicts`.
+    """
+    blocked = _index(shop).blocked(intent.exclusions) if intent.exclusions else {}
+    if not blocked:
+        return intent
+    conflicts = [*intent.conflicts, *(blocked[line.sku] for line in intent.lines if line.sku in blocked)]
+    lines = tuple(line for line in intent.lines if line.sku not in blocked)
+    choices: list[Choice] = []
+    for choice in intent.choices:
+        conflicts += [blocked[sku] for sku in choice.options if sku in blocked]
+        options = tuple(sku for sku in choice.options if sku not in blocked)
+        if options:
+            choices.append(Choice(options, choice.qty))
+    i = replace(intent, lines=lines, choices=tuple(choices), conflicts=_unique(conflicts))
+    return replace(i, missing=missing(i.lines, i.choices, i.fulfillment, address=i.address, when=i.when))
+
+
+def check(shop: Shop, skus: list[str], exclusions: tuple[str, ...]) -> tuple[Conflict, ...]:
+    """Позиции корзины, которые исключения покупателя не пускают: перед карточкой и перед платежом."""
+    blocked = _index(shop).blocked(exclusions) if exclusions else {}
+    return _unique([blocked[sku] for sku in skus if sku in blocked])
+
+
+def excluded(shop: Shop, conflicts: tuple[Conflict, ...]) -> str:
+    """Что не входит в заказ из-за «без …» покупателя и почему — словами для него; пусто, если ничего."""
+    known: dict[str, list[str]] = {}
+    unknown: dict[str, list[str]] = {}
+    for conflict in conflicts:
+        (known if conflict.known else unknown).setdefault(conflict.phrase, []).append(conflict.sku)
+    said = [
+        f"Исключено: {phrase} — {_titles(shop, tuple(skus), ', ')} в заказ "
+        f"{'не входит' if len(skus) == 1 else 'не входят'}."
+        for phrase, skus in known.items()
+    ]
+    said += [
+        f"Исключено: {phrase}, а состав {_titles(shop, tuple(skus), ', ')} в каталоге не указан — "
+        "без проверки в заказ не беру."
+        for phrase, skus in unknown.items()
+    ]
+    return " ".join(said)
 
 
 def parse(shop: Shop, text: str, *, now: datetime | None = None) -> Intent:
@@ -699,13 +994,19 @@ def suggest(shop: Shop, intent: Intent, limit: int = 3) -> tuple[str, ...]:
     """Артикулы для подбора: из уточнения, по тегам-пожеланиям или весь каталог.
 
     Бюджет — только фильтр: цена каталога не выше потолка, ближе к нему — выше в списке.
+    Исключённое покупателем («без лилий») и позиции с неизвестным составом при таком «без» не подбираются.
     """
     wishes = set(intent.wishes)
     pool = [sku for c in intent.choices for sku in c.options] or [
         sku for sku, p in shop.catalog.items() if wishes & {_norm(t) for t in p.tags}
     ]
     products = [shop.catalog[sku] for sku in dict.fromkeys(pool or shop.catalog)]
-    fit = [p for p in products if p.stock != 0 and (intent.budget is None or p.price <= intent.budget)]
+    blocked = _index(shop).blocked(intent.exclusions) if intent.exclusions else {}
+    fit = [
+        p
+        for p in products
+        if p.stock != 0 and p.sku not in blocked and (intent.budget is None or p.price <= intent.budget)
+    ]
     if intent.budget is not None:
         fit.sort(key=lambda p: p.price, reverse=True)
     return tuple(p.sku for p in fit[:limit])
@@ -757,8 +1058,11 @@ def _over_budget(shop: Shop, intent: Intent) -> str | None:
 
 
 def clarify(shop: Shop, intent: Intent) -> tuple[str, ...]:
-    """Не больше двух вопросов: что именно и как получить. Варианты — названия из каталога."""
-    questions: list[str] = []
+    """Не больше двух вопросов: что именно и как получить. Варианты — названия из каталога.
+
+    Перед ними — что не предлагается из-за «без …» покупателя: он назвал товар, а его нет в заказе.
+    """
+    questions: list[str] = [said] if (said := excluded(shop, intent.conflicts)) else []
     if "item" in intent.missing:
         hint = _titles(shop, suggest(shop, intent), ", ")
         questions.append("Что подобрать?" + (f" Например: {hint}." if hint else ""))

@@ -20,6 +20,7 @@ def test_check_shop_reports_trial_order(
     assert "сходится" in out
     assert "промокоды: ПЕРВЫЙ10 (один раз на покупателя)" in out
     assert "субаккаунт (gateway_id): не задан" in out and "приветствие: «Здравствуйте! Я бот-продавец" in out
+    assert "состав: указан у всех 10 поз. — «без лилий» бот сверяет с ним" in out
 
 
 def test_check_shop_never_prints_token(

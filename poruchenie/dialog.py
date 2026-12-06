@@ -54,7 +54,16 @@ from poruchenie.gateway import Intent as MoneyIntent
 from poruchenie.journal import Journal
 from poruchenie.links import payment_link_problem
 from poruchenie.llm import Budget, Conversation, Outcome, Tool, ToolCall
-from poruchenie.mandate import Mandate, MandateError, Receiving, assert_payable, confirm, issue, record
+from poruchenie.mandate import (
+    Mandate,
+    MandateError,
+    Receiving,
+    assert_payable,
+    confirm,
+    exclusions,
+    issue,
+    record,
+)
 from poruchenie.mcp import Caller
 from poruchenie.money import KOPECK, ZERO, display_rub, format_amount
 from poruchenie.pii import Kind
@@ -111,7 +120,10 @@ BUDGET_WORDS = re.compile(r"(?i)\b(?:бюджет\w*|в\s+пределах|не\
 FREE_WORDS = re.compile(
     r"\b(?:бесплатн\w*|даром|дарим|в\s+подарок\s+от\s+(?:нас|магазина)|за\s+наш\s+счет|без\s+доплат\w*)"
 )
-ADDING = re.compile(r"^\s*(?:и|а\s+ещ[её]|ещ[её]|плюс|также|добав\w*)\b", re.IGNORECASE)
+# «И вазу», «ещё открытку», «вазу тоже добавьте» — к заказу, а не вместо него.
+ADDING = re.compile(
+    r"^\s*(?:и|а\s+ещ[её]|ещ[её]|плюс|также|добав\w*)\b|\bдобав(?:ь|ьте|ить|им|лю)\b", re.IGNORECASE
+)
 CLAIM_WORDS: dict[str, str] = {
     "payment_link": "ссылка на оплату отправлена",
     "paid": "заказ оплачен",
@@ -213,6 +225,8 @@ def system_prompt(shop: Shop) -> str:
         "под вашим ответом код покажет карточку заказа с кнопкой.\n"
         "Называйте только суммы из справки кода и ответов инструментов, не складывайте их сами. "
         "Итог выше бюджета покупателя — скажите об этом прямо.\n"
+        "«Без лилий», «аллергия на орехи» код сверяет с составом в каталоге: позицию, где это есть или "
+        "состав не указан, корзина не примет. Не обещайте «без» сверх того, что подтвердил код.\n"
         "Платежей и возвратов вы не создаёте. Не пишите, что ссылка отправлена, заказ оплачен или "
         "деньги возвращены, пока справка кода этого не подтвердила.\n"
         "Подробностей, которых нет в справке кода и ответах инструментов, не придумывайте: отправителя "
@@ -231,6 +245,7 @@ def system_prompt(shop: Shop) -> str:
 NOTE_HEADINGS = (
     "Справка кода",
     "Разбор по каталогу:",
+    "Исключено покупателем:",
     "Вопросы правил:",
     "Корзина кода:",
     "Промокод покупателя:",
@@ -396,6 +411,7 @@ class Dialog:
         self._used: list[str] = []
         self._draft = ""
         self._failed: str | None = None
+        self._fresh: tuple[str, ...] = ()  # «без …», впервые прозвучавшее в этой реплике
         self._carded = False  # в этот ход код выпустил или показал поручение
         self._done: list[str] = []  # инструменты, успешно исполненные в этот ход
         self.served = ""  # модель, которую назвал сервер в ответе: в журнал рядом с хешем инструкции
@@ -419,6 +435,7 @@ class Dialog:
         """Реплика покупателя → ответ. Модель зовётся, только если отказа нет, а бюджет есть."""
         now = self.clock()
         self._buttons, self._used, self._done, self._carded = [], [], [], False
+        self._fresh = ()
         text = repair(text[:MAX_MESSAGE])
         self._expire(now)
         refusal = revoke.detect(text)
@@ -448,7 +465,9 @@ class Dialog:
         offer = nlu.nearest(self.shop, self.intent)
         if offer is not None and not (latest.lines or latest.choices) and nlu.accepts(text):
             latest = replace(latest, lines=(offer,))  # «подойдёт» на вопрос о ближайшем к бюджету варианте
-        self.intent = nlu.merge(self.intent, latest, add=ADDING.match(text) is not None)
+        merged = nlu.merge(self.intent, latest, add=ADDING.search(text) is not None)
+        self._fresh = tuple(p for p in merged.exclusions if p not in self.intent.exclusions)
+        self.intent = nlu.exclude(self.shop, merged)  # «без вазы» после «и вазу» убирает вазу из заказа
         self.conversation.add_user(inbound.text)
         self._terms_changed()  # после add_user: адрес из этой реплики уже в хранилище меток
         tokens, rub = self.conversation.tokens, self.conversation.rub
@@ -477,6 +496,7 @@ class Dialog:
         """
         now = self.clock()
         self._buttons, self._used, self._done, self._carded = [], [], [], False
+        self._fresh = ()
         self.conversation.add_note(f"Покупатель нажал кнопку «{button}».")
         if button == CONFIRM:
             if self._expire(now):
@@ -484,7 +504,7 @@ class Dialog:
             if mandate is not None and (self.mandate is None or self.mandate.id != mandate):
                 stale = "Эта кнопка устарела: заказ изменился. Подтвердите, пожалуйста, новую карточку."
                 return self._finish(Reply(stale, "code"), now)
-            return self._finish(self._pay(now), now)
+            return self._finish(self._recheck() or self._pay(now), now)
         scope = REVOKE_BUTTONS.get(button)
         if scope is not None:
             refusal = revoke.Refusal(scope, f"кнопка «{button}»", confirmed=True)
@@ -557,6 +577,7 @@ class Dialog:
             return None
         now = self.clock()
         self._buttons, self._used, self._done, self._carded = [], [], [], False
+        self._fresh = ()
         self._log("payment.renewed", {"payment_id": old, "mandate": mandate.id}, now)
         self.payment_id = self.link = self.link_refused = None
         self.expected, self._arguments, self._kassa_read = None, None, None
@@ -858,8 +879,14 @@ class Dialog:
         receipt = f" Чек — на {self.contact.email or self.contact.phone}." if self.contact else ""
         seller = self.shop.seller
         terms = f" Условия доставки и возврата: {seller.terms_url}" if seller.terms_url else ""
+        signed = exclusions(mandate)
+        without = (
+            f" Исключено по вашей просьбе: {', '.join(signed)} — сверено с составом в каталоге."
+            if signed
+            else ""
+        )
         return (
-            f"Поручение {mandate.id}: {_cart_text(cart)}.{self._receiving_text(mandate)}{receipt} "
+            f"Поручение {mandate.id}: {_cart_text(cart)}.{self._receiving_text(mandate)}{without}{receipt} "
             f"Кнопка «{CONFIRM}» действует до {until:%H:%M}. Продавец: {seller.requisites()}.{terms}"
         )
 
@@ -895,11 +922,14 @@ class Dialog:
         )
 
     def _terms_changed(self) -> None:
-        """Покупатель назвал другое время или адрес после карточки — старая кнопка их не подтвердит."""
+        """После карточки названы другое время, адрес или «без …» — старая кнопка их не подтвердит."""
         mandate, terms = self.mandate, self._receiving()
         if mandate is None or mandate.status != "issued" or terms is None:
             return
-        if mandate.doc.get("receiving") != terms.to_document():
+        if (
+            mandate.doc.get("receiving") != terms.to_document()
+            or exclusions(mandate) != self.intent.exclusions
+        ):
             self._drop_mandate()
 
     def _run(self) -> str | None:
@@ -940,6 +970,14 @@ class Dialog:
         lines = [
             "Справка кода к реплике покупателя (это не слова покупателя):",
             f"Разбор по каталогу: {'; '.join(found) or 'товары не названы'}.",
+            *(
+                [
+                    f"Исключено покупателем: {', '.join(intent.exclusions)}. Позиции, где это есть в "
+                    "составе или состав не указан, код в корзину не пустит."
+                ]
+                if intent.exclusions
+                else []
+            ),
             f"Бюджет: {'до ' + display_rub(intent.budget) if intent.budget else 'не назван'}; "
             f"получение: {way}; адрес: {'есть' if intent.address else 'нет'}; время: {_when(intent.when)}.",
             f"Вопросы правил: {' '.join(nlu.clarify(self.shop, intent)) or 'нет'}",
@@ -999,7 +1037,10 @@ class Dialog:
         return result
 
     def _find(self, arguments: Mapping[str, Any]) -> str:
-        intent = nlu.parse(self.shop, str(arguments.get("query", "")), now=self.clock())
+        query = nlu.parse(self.shop, str(arguments.get("query", "")), now=self.clock())
+        # Исключённое покупателем в разговоре («без лилий») не находится и по запросу модели «букеты до 4000».
+        without = tuple(dict.fromkeys((*self.intent.exclusions, *query.exclusions)))
+        intent = nlu.exclude(self.shop, replace(query, exclusions=without))
         named = [line.sku for line in intent.lines] + [sku for c in intent.choices for sku in c.options]
         skus = list(dict.fromkeys(named)) or list(nlu.suggest(self.shop, intent, limit=5))
         products = [self.shop.catalog[sku] for sku in skus]
@@ -1027,6 +1068,8 @@ class Dialog:
             if not isinstance(sku, str) or not isinstance(qty, int) or isinstance(qty, bool):
                 return "ошибка: каждая позиция — {sku: строка, qty: целое число}"
             items.append(CartItem(sku, qty))
+        if conflicts := nlu.check(self.shop, [item.sku for item in items], self.intent.exclusions):
+            return f"ошибка EXCLUDED: {self._conflict_note(conflicts)}"
         asked = arguments.get("promo")
         lines = tuple(nlu.Line(i.sku, i.qty) for i in items)
         self.intent = replace(self.intent, lines=lines, choices=(), fulfillment=fulfillment)
@@ -1045,6 +1088,21 @@ class Dialog:
         if self.promo_spent:
             notes.append(f"промокод {self.promo_spent} разовый, покупатель уже платил с ним — скидки нет")
         return f"корзина: {_cart_text(cart)}" + "".join(f"; {note}" for note in notes)
+
+    def _conflict_note(self, conflicts: tuple[nlu.Conflict, ...]) -> str:
+        """Для модели: какие позиции и почему не пускают в корзину исключения покупателя."""
+        said = []
+        for conflict in conflicts:
+            title = self.shop.catalog[conflict.sku].title
+            said.append(
+                f"в «{title}» есть «{conflict.phrase}», а покупатель это исключил"
+                if conflict.known
+                else f"состав «{title}» в каталоге не указан, а покупатель исключил «{conflict.phrase}»"
+            )
+        return (
+            "; ".join(said) + " — предложите позицию без этого; не знаете состава — не обещайте, "
+            "а предложите позвать сотрудника"
+        )
 
     def _promo_note(self) -> str:
         code = self.intent.promo
@@ -1211,6 +1269,8 @@ class Dialog:
             return self.mandate
         if self.mandate is not None:
             return "поручение по этому заказу уже подтверждено"
+        if conflicts := nlu.check(self.shop, [line.sku for line in self.cart.lines], self.intent.exclusions):
+            return nlu.excluded(self.shop, conflicts)
         mandate = issue(
             self.cart,
             buyer=self.buyer,
@@ -1218,6 +1278,7 @@ class Dialog:
             key=self.key,
             now=now,
             receiving=self._receiving(),
+            exclude=self.intent.exclusions,
         )
         verdict = verify_total(mandate.doc, self.shop)
         if not verdict.ok:
@@ -1263,6 +1324,24 @@ class Dialog:
         )
         sent = send(self.caller, self.ledger, operation, self._arguments, now=now)
         return self._after_send(sent, now)
+
+    def _recheck(self) -> Reply | None:
+        """«Без …» из подписанного поручения против каталога — ещё раз, по нажатию «Подтверждаю».
+
+        Каталог мог измениться после карточки: состав уточнили, а у позиции нашлись лилии.
+        """
+        mandate = self.mandate
+        if mandate is None or mandate.status != "issued":
+            return None
+        signed = [str(item["sku"]) for item in mandate.doc["items"]]
+        if not (conflicts := nlu.check(self.shop, signed, exclusions(mandate))):
+            return None
+        self._drop_mandate()
+        return Reply(
+            f"Платёж не создан: в заказе есть то, что вы исключили. {nlu.excluded(self.shop, conflicts)} "
+            "Ничего не списано — соберём заказ заново.",
+            "code",
+        )
 
     def _buyer_print(self) -> str:
         """Отпечаток покупателя для шлюза денег: канал и номер в нём, без самих данных в журнале."""
@@ -1440,16 +1519,24 @@ class Dialog:
             )
         return None
 
+    def _heard(self) -> str:
+        """«Исключено: лилии.» — на новое «без …» этой реплики, если о нём ещё ничего не сказано."""
+        told = {conflict.phrase for conflict in self.intent.conflicts}
+        fresh = [phrase for phrase in self._fresh if phrase not in told]
+        return f"Исключено: {', '.join(fresh)}." if fresh else ""
+
     def _rules_text(self, now: datetime) -> str:
         settled = self._settled()
         if settled is not None:
             return settled
+        heard = self._heard()
         if self.intent.missing:
-            return " ".join(nlu.clarify(self.shop, self.intent))
+            return " ".join(part for part in (heard, *nlu.clarify(self.shop, self.intent)) if part)
         if self.cart is None:
             return f"Не получается собрать заказ: {self.cart_error or 'корзина пуста'}."
         self._contact_from_messages()
-        summary = f"Корзина: {_cart_text(self.cart)}."
+        said = nlu.excluded(self.shop, self.intent.conflicts)
+        summary = " ".join(part for part in (heard, said, f"Корзина: {_cart_text(self.cart)}.") if part)
         if self.promo_spent:
             summary += f" Промокод {self.promo_spent} — на первый заказ, по нему уже была оплата: скидки нет."
         if (over := _over_budget(self.cart, self.intent.budget)) is not None:

@@ -43,7 +43,7 @@ API_SHOP_RE = re.compile(r"[1-9][0-9]{3,11}")  # shopId из личного ка
 TELEGRAM_HOST = "api.telegram.org"
 TELEGRAM_KEYS = frozenset({"token_env", "staff_chat_id"})
 CHAT_ID_RE = re.compile(r"-?[1-9][0-9]{0,15}")  # id чата Telegram: у групп отрицательный
-CATALOG_COLUMNS = ("sku", "title", "price", "kind", "vat_code", "stock", "tags", "description")
+CATALOG_COLUMNS = ("sku", "title", "price", "kind", "vat_code", "stock", "tags", "description", "composition")
 
 
 def token_env_for(shop_id: str) -> str:
@@ -145,6 +145,9 @@ class Product:
     stock: int | None  # None — без учёта остатков
     tags: tuple[str, ...] = ()
     description: str = ""
+    # Состав через запятую: «пионы, эвкалипт», «мука пшеничная, глютен, молоко». None — не указан:
+    # на «без лилий» по такой позиции бот ничего не обещает (`nlu.exclude`).
+    composition: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -340,10 +343,17 @@ def load_catalog(path: Path, problems: _Problems) -> dict[str, Product]:
                 stock=None if stock_raw == "" else _int(stock_raw, where, problems, 0, 1_000_000),
                 tags=tuple(t.strip().lower() for t in (row.get("tags") or "").split(",") if t.strip()),
                 description=(row.get("description") or "").strip(),
+                composition=_composition(row.get("composition")),
             )
     if not products and not problems.items:
         problems.add(path.name, "в каталоге нет ни одной позиции")
     return products
+
+
+def _composition(raw: str | None) -> tuple[str, ...] | None:
+    """Столбец composition: пусто — состав не указан (None), а не «ничего нет»."""
+    parts = tuple(" ".join(part.split()).lower() for part in (raw or "").split(","))
+    return tuple(part for part in parts if part) or None
 
 
 def _vat(raw: object, where: str, problems: _Problems) -> int:
@@ -538,8 +548,10 @@ def _seller(raw: Mapping[str, Any], problems: _Problems) -> Seller:
 
 
 def _jargon(raw: object, catalog: Mapping[str, Product], problems: _Problems) -> Jargon:
-    """Раздел `jargon`: словарь покупателя. Замены — только слова названий и тегов каталога."""
-    vocabulary = catalog_words(text for p in catalog.values() for text in (p.title, *p.tags))
+    """Раздел `jargon`: словарь покупателя. Замены — только слова названий, тегов и состава каталога."""
+    vocabulary = catalog_words(
+        text for p in catalog.values() for text in (p.title, *p.tags, *(p.composition or ()))
+    )
     jargon, notes = build_jargon(raw, vocabulary)
     for where, what in notes:
         problems.add(where, what)

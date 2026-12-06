@@ -1,6 +1,6 @@
 # ruff: noqa: E501 — таблица примеров читается строкой на случай
 from collections.abc import Iterator
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
@@ -9,9 +9,21 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from poruchenie.nlu import Intent, Line, When, accepts, clarify, merge, nearest, parse, suggest
+from poruchenie.nlu import (
+    Intent,
+    Line,
+    When,
+    accepts,
+    check,
+    clarify,
+    exclude,
+    merge,
+    nearest,
+    parse,
+    suggest,
+)
 from poruchenie.pricing import CartItem, price_cart
-from poruchenie.shop import load_shop
+from poruchenie.shop import Shop, load_shop
 
 SHOPS_DIR = Path(__file__).resolve().parents[1] / "data" / "shops"
 SHOPS = {name: load_shop(SHOPS_DIR / name) for name in ("flowers", "bakery")}
@@ -350,3 +362,118 @@ def test_nothing_in_budget_is_said_and_the_nearest_is_named() -> None:
 )
 def test_consent_is_a_whole_message(text: str, yes: bool) -> None:
     assert accepts(text) is yes
+
+
+# --- «без лилий»: исключения покупателя --------------------------------------------------------
+
+WITHOUT_CASES = [
+    # (магазин, реплика, исключено, позиции, чего нет в подборе)
+    ("flowers", "букет без роз до 3000", ("розы",), "", "rose-11"),
+    ("flowers", "букет до 4000, только без лилий — у мамы аллергия", ("лилии",), "", "lily-5"),
+    ("flowers", "у жены аллергия на хризантемы, что посоветуете до 2000", ("хризантемы",), "", "mono-chrys"),
+    ("flowers", "что угодно кроме тюльпанов до 2000", ("тюльпаны",), "", "tulip-15"),
+    ("flowers", "букет до 3000, но не розы", ("розы",), "", "rose-11"),
+    ("flowers", "тюльпаны без вазы", ("ваза",), "tulip-15×1", "vase-glass"),
+    ("flowers", "розы не надо, тюльпаны", ("розы",), "tulip-15×1", "rose-11"),
+    ("flowers", "лилии и хризантемы не надо, что есть до 3500?", ("лилии", "хризантемы"), "", "lily-5"),
+    ("flowers", "ни лилий, ни роз", ("лилии", "розы"), "", "rose-11"),
+    ("flowers", "открытку не надо, 11 роз", ("открытка",), "rose-11×1", "card-text"),
+    ("flowers", "пионы без эвкалипта и вазу", ("эвкалипт",), "peony-15×1, vase-glass×1", "peony-7"),
+    ("bakery", "у дочки аллергия на орехи, что есть к чаю?", ("орехи",), "", "cake-honey"),
+    ("bakery", "без яиц и без лактозы", ("яйца", "молоко"), "", "croissant"),
+]
+
+
+@pytest.mark.parametrize(("shop", "text", "without", "items", "never"), WITHOUT_CASES)
+def test_without_words_are_exclusions_not_products(
+    shop: str, text: str, without: tuple[str, ...], items: str, never: str
+) -> None:
+    """«Без роз» не кладёт розы в корзину: слово каталога после «без» — исключение, а не товар.
+
+    Исключённое записано словом каталога («лилий» → «лилии») и не попадает ни в корзину, ни в подбор.
+    «Пионы без эвкалипта и вазу»: «вазу» — уже не после «без», а новая просьба.
+    """
+    intent = parse(SHOPS[shop], text, now=NOW)
+    assert intent.exclusions == without
+    assert brief(intent)["items"] == items
+    assert never not in suggest(SHOPS[shop], intent, limit=10)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "без разницы, давайте 11 роз",
+        "без сдачи, 11 роз",
+        "исключительно розы",
+        "не могу выбрать, розы или пионы",
+        "не дороже 3000, пионы",
+        "самовывоз без доставки, 15 тюльпанов",
+        "без лишних вопросов, 11 роз",
+    ],
+)
+def test_words_outside_the_catalog_are_not_exclusions(text: str) -> None:
+    """«Без разницы», «без сдачи», «исключительно розы» — не исключения: исключить можно только слово каталога."""
+    intent = parse(SHOPS["flowers"], text, now=NOW)
+    assert intent.exclusions == ()
+    assert intent.lines or intent.choices
+
+
+def test_excluded_variant_drops_out_and_the_buyer_is_told_why() -> None:
+    flowers = SHOPS["flowers"]
+    peonies = parse(flowers, "хочу пионы, только без эвкалипта", now=NOW)
+    assert peonies.lines == (Line("peony-15", 1),)  # из двух пионов остался один — он и в заказе
+    assert [(c.sku, c.phrase, c.known) for c in peonies.conflicts] == [("peony-7", "эвкалипт", True)]
+    seven = parse(flowers, "7 пионов без эвкалипта", now=NOW)
+    assert not seven.lines and not seven.choices
+    assert (
+        clarify(flowers, seven)[0] == "Исключено: эвкалипт — «Букет из 7 розовых пионов» в заказ не входит."
+    )
+    assert "peony-7" not in suggest(flowers, seven, limit=10)
+
+
+def _unknown(shop: Shop, sku: str) -> Shop:
+    """Тот же магазин, но состав одной позиции в каталоге не указан."""
+    product = replace(shop.catalog[sku], composition=None)
+    return replace(shop, catalog={**shop.catalog, sku: product})
+
+
+def test_unknown_composition_is_not_promised_to_be_without() -> None:
+    """Состав не указан — бот не знает, нет ли там лилий, и позицию не предлагает: уточнение, а не догадка.
+
+    Исключение по названию («без вазы») состава не касается: тюльпаны с неизвестным составом подходят.
+    """
+    shop = _unknown(SHOPS["flowers"], "spring-box")
+    lilies = parse(shop, "что-нибудь до 4000, без лилий", now=NOW)
+    assert "spring-box" not in suggest(shop, lilies, limit=10)
+    named = parse(shop, "коробку весенних цветов, только без лилий", now=NOW)
+    assert not named.lines and [(c.sku, c.known) for c in named.conflicts] == [("spring-box", False)]
+    assert clarify(shop, named)[0] == (
+        "Исключено: лилии, а состав «Коробка весенних цветов» в каталоге не указан — без проверки в заказ не беру."
+    )
+    assert check(shop, ["spring-box"], ("лилии",))[0].known is False
+    tulips = _unknown(SHOPS["flowers"], "tulip-15")
+    assert parse(tulips, "тюльпаны без вазы", now=NOW).lines == (Line("tulip-15", 1),)
+
+
+def test_exclusions_live_across_the_conversation_until_the_buyer_names_the_thing_again() -> None:
+    """«Без вазы» после «и вазу» убирает вазу; «давайте всё-таки розы» после «без роз» снимает «без роз»."""
+    flowers = SHOPS["flowers"]
+    order = parse(flowers, "11 роз и вазу", now=NOW)
+    without = exclude(flowers, merge(order, parse(flowers, "ой, без вазы", now=NOW)))
+    assert without.lines == (Line("rose-11", 1),) and without.exclusions == ("ваза",)
+    no_roses = parse(flowers, "что-нибудь без роз", now=NOW)
+    later = merge(no_roses, parse(flowers, "пионы", now=NOW))
+    assert later.exclusions == ("розы",)  # пионы роз не называют — «без роз» в силе
+    again = exclude(flowers, merge(later, parse(flowers, "давайте всё-таки 11 роз", now=NOW)))
+    assert again.exclusions == () and again.lines == (Line("rose-11", 1),)
+
+
+def test_check_is_what_the_card_and_the_button_rely_on() -> None:
+    flowers, bakery = SHOPS["flowers"], SHOPS["bakery"]
+    assert [c.sku for c in check(flowers, ["rose-11", "lily-5", "peony-7"], ("эвкалипт",))] == [
+        "lily-5",
+        "peony-7",
+    ]
+    assert check(flowers, ["rose-11", "vase-glass"], ("лилии",)) == ()
+    assert [c.sku for c in check(bakery, ["sourdough", "coffee-beans"], ("глютен",))] == ["sourdough"]
+    assert check(flowers, ["rose-11"], ()) == ()

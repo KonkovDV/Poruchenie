@@ -1,9 +1,13 @@
 """Поручение покупателя: подписанная корзина, которую покупатель подтвердил сам.
 
 Поручение заменяет ручную проверку каждой ссылки сотрудником. Магазин подписывает корзину,
-итог, срок кнопки и то, как покупатель получит заказ (`Receiving`: доставка или самовывоз,
-день и окно по часам магазина, отпечаток адреса); покупатель подтверждает это кнопкой в том же
-канале, где шёл разговор. Платёж создаётся только по подтверждённому поручению и только на его сумму.
+итог, срок кнопки, то, как покупатель получит заказ (`Receiving`: доставка или самовывоз,
+день и окно по часам магазина, отпечаток адреса), и то, что покупатель исключил («без лилий»,
+`exclude`); покупатель подтверждает это кнопкой в том же канале, где шёл разговор. Платёж
+создаётся только по подтверждённому поручению и только на его сумму.
+
+Причину исключения («у мамы аллергия») документ не хранит — только что исключено: сведения
+о здоровье — особая категория персональных данных (152-ФЗ, ст. 10).
 
 Адреса в документе нет — только отпечаток HMAC ключом журнала (`Journal.fingerprint`). Документ
 пишется в неизменяемый журнал, а адрес — персональные данные: их удаляют по запросу покупателя
@@ -23,7 +27,7 @@ from poruchenie.journal import Journal
 from poruchenie.pricing import PricedCart
 from poruchenie.signing import SigningKey, secure_equal, verify
 
-MANDATE_VERSION = 2  # 2: в документе получение заказа (`receiving`)
+MANDATE_VERSION = 3  # 2: получение заказа (`receiving`); 3: исключённое покупателем (`exclude`)
 CONFIRM_WINDOW = timedelta(minutes=15)
 DESCRIPTION_LIMIT = 128  # длина description платежа ЮKassa
 
@@ -135,6 +139,7 @@ def issue(
     key: SigningKey,
     now: datetime | None = None,
     receiving: Receiving | None = None,
+    exclude: tuple[str, ...] = (),
 ) -> Mandate:
     """Выпускает поручение на корзину. До подтверждения покупателем оно ничего не разрешает."""
     issued = (now or datetime.now(UTC)).astimezone(UTC)
@@ -154,7 +159,15 @@ def issue(
     }
     if receiving is not None:
         doc["receiving"] = receiving.to_document()
+    if exclude:
+        doc["exclude"] = list(exclude)
     return Mandate(doc=doc, signature=key.sign(doc))
+
+
+def exclusions(mandate: Mandate) -> tuple[str, ...]:
+    """Что покупатель исключил — из подписанного документа; поручения версий 1–2 этого не знают."""
+    raw = mandate.doc.get("exclude")
+    return tuple(str(item) for item in raw) if isinstance(raw, list) else ()
 
 
 def confirm(

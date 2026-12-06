@@ -384,6 +384,66 @@ def test_cart_change_voids_the_old_confirm_button() -> None:
     assert len(stand.simulator.truth_payments()) == 1
 
 
+def test_model_cannot_put_what_the_buyer_excluded_into_the_cart() -> None:
+    """«Без эвкалипта»: букет с эвкалиптом в составе корзина не примет, и поиск модели его не покажет."""
+    stand = Stand(
+        [
+            Use("find_products", {"query": "пионы"}),
+            Use("update_cart", {"items": [{"sku": "peony-7", "qty": 1}], "fulfillment": "pickup"}),
+            "Собрал пионы.",
+        ]
+    )
+    stand.dialog.hear("пионы, только без эвкалипта")
+    tool = [m["content"] for m in stand.model.requests[-1]["messages"] if m["role"] == "tool"]
+    assert "peony-15" in tool[0] and "peony-7" not in tool[0]
+    assert tool[1].startswith("ошибка EXCLUDED: в «Букет из 7 розовых пионов» есть «эвкалипт»")
+    assert stand.dialog.cart is None
+    note = [m["content"] for m in stand.model.requests[0]["messages"] if m["role"] == "system"][-1]
+    assert "Исключено покупателем: эвкалипт." in note
+
+
+def test_card_signs_what_the_buyer_excluded_and_the_button_checks_it_again() -> None:
+    """«Исключено: лилии» — на карточке и в подписанном поручении; «Подтверждаю» сверяет его ещё раз.
+
+    Каталог поменялся после карточки — у букета в составе нашёлся эвкалипт: платёж не создаётся.
+    """
+    stand = Stand(model=False)
+    first = stand.dialog.hear("букет до 4000, только без лилий — у мамы аллергия")
+    assert first.text.startswith("Исключено: лилии. Что подобрать?") and "лилий»" not in first.text
+    reply = stand.dialog.hear("7 пионов, заберу сам завтра в 12, чек на anna@example.ru")
+    mandate = stand.dialog.mandate
+    assert mandate is not None and mandate.doc["exclude"] == ["лилии"] and mandate.doc["v"] == 3
+    assert (
+        reply.card is not None
+        and "Исключено по вашей просьбе: лилии — сверено с составом в каталоге." in reply.card
+    )
+    assert stand.dialog.press(CONFIRM, mandate=mandate.id).text.startswith("Ссылка на оплату")
+    later = Stand(model=False)
+    later.dialog.hear("15 пионов без эвкалипта, заберу сам завтра в 12, чек на anna@example.ru")
+    signed = later.dialog.mandate
+    assert signed is not None and signed.doc["exclude"] == ["эвкалипт"]
+    peony = SHOP.catalog["peony-15"]
+    changed = replace(peony, composition=("пионы", "эвкалипт"))
+    later.dialog.shop = replace(SHOP, catalog={**SHOP.catalog, "peony-15": changed})
+    refused = later.dialog.press(CONFIRM, mandate=signed.id)
+    assert refused.text.startswith("Платёж не создан: в заказе есть то, что вы исключили.")
+    assert later.simulator.truth_payments() == [] and later.dialog.mandate is None
+
+
+def test_new_exclusion_after_the_card_voids_the_old_button() -> None:
+    """«И без открытки» после карточки: состав не поменялся, но подписано не то — нужна новая карточка."""
+    stand = Stand(model=False)
+    stand.dialog.hear("11 роз, заберу сам завтра в 12, чек на anna@example.ru")
+    old = stand.dialog.mandate
+    assert old is not None and "exclude" not in old.doc
+    reply = stand.dialog.hear("и без открытки, пожалуйста")
+    new = stand.dialog.mandate
+    assert new is not None and new.id != old.id and new.doc["exclude"] == ["открытка"]
+    assert reply.text.startswith("Исключено: открытка. Корзина: «11 красных роз»")
+    assert stand.dialog.press(CONFIRM, mandate=old.id).text.startswith("Эта кнопка устарела")
+    assert stand.simulator.truth_payments() == []
+
+
 def test_rules_carry_the_order_to_payment_without_a_model() -> None:
     stand = Stand(model=False)
     first = stand.dialog.hear(ORDER_PHRASES[0])

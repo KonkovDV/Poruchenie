@@ -50,6 +50,7 @@ NO_DATA = (
 )
 MAX_REPORT_HOURS = 24 * 31  # сводка за период до месяца
 TRIAL_MANDATE = "M-0000000000"
+SHOWN_UNKNOWN = 5  # позиций без состава, названных в check-shop поимённо
 TRIAL_BUYER = Customer(email="buyer@example.com")
 
 
@@ -117,6 +118,19 @@ def _telegram_line(shop: Shop) -> str:
     return f"Telegram: токен бота в переменной {settings.token_env} — {token}; {staff}"
 
 
+def _composition_line(shop: Shop) -> str:
+    """Состав позиций: по нему бот сверяет «без лилий»; где он не указан, такое «без» не обещает."""
+    unknown = [p.title for p in shop.catalog.values() if p.composition is None]
+    if not unknown:
+        return f"состав: указан у всех {len(shop.catalog)} поз. — «без лилий» бот сверяет с ним"
+    shown = ", ".join(f"«{title}»" for title in unknown[:SHOWN_UNKNOWN])
+    more = f" и ещё {len(unknown) - SHOWN_UNKNOWN}" if len(unknown) > SHOWN_UNKNOWN else ""
+    return (
+        f"состав: не указан у {len(unknown)} из {len(shop.catalog)} поз. ({shown}{more}) — когда покупатель "
+        "исключает что-то из состава («без лилий»), их бот не предлагает (столбец composition в каталоге)"
+    )
+
+
 def check_shop(directory: Path) -> int:
     """Печатает отчёт о магазине; 0 — можно принимать покупателей, 1 — есть что исправить."""
     try:
@@ -133,6 +147,7 @@ def check_shop(directory: Path) -> int:
     token = "задана" if os.environ.get(shop.mcp.token_env) else "не задана"
     _say(f"«{shop.name}» ({shop.id}): настройка в порядке")
     _say(f"  каталог: {len(shop.catalog)} поз.; доставка {format_amount(shop.delivery.price)} ₽")
+    _say(f"  {_composition_line(shop)}")
     _say(
         f"  потолки: до {policy.max_qty_per_item} шт. позиции (платформа {PLATFORM.max_qty_per_item}), "
         f"заказ до {format_amount(policy.max_order_total)} ₽ "
