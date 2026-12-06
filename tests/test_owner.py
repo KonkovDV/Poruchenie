@@ -1,6 +1,7 @@
 import secrets
 import sqlite3
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -33,6 +34,7 @@ def test_owner_day_finds_every_case() -> None:
     assert "ссылка не оплачена 50 мин" in text
     assert "ссылка истекла без оплаты" in text
     assert "Путь заказов: разговоров 2 → карточка 2 → «Подтверждаю» 1 → «Оплачено» 1" in text
+    assert "Касса в тестовом режиме: деньги в этой сводке не настоящие." in text  # симулятор — тестовая касса
     assert "Где застряли деньги: карточка без «Подтверждаю» — 1 на 3340.00 ₽." in text
     assert "  — tg:100200301, 05.12 16:40: Букет из 7 розовых пионов × 1, 3340.00 ₽ — карточка не" in text
 
@@ -315,3 +317,20 @@ def test_live_report_reads_the_bot_journal_without_taking_it(
     assert main(["owner-report", "--live", "--since", "6", "--journal", str(path)]) == 0
     out = capsys.readouterr().out
     assert "журнал journal.db не сходится" in out and "Путь заказов" not in out
+
+
+def test_mixed_test_and_live_payments_are_named() -> None:
+    """Тестовые и боевые платежи в одной сводке — признак, что подключена не та касса."""
+    now = datetime(2026, 12, 5, 9, 0, tzinfo=UTC)
+    empty: tuple[dict[str, Any], ...] = ()
+    report = build_report(_Empty(), since=now - timedelta(hours=1), now=now)
+    assert report.modes == frozenset() and not any("режиме" in line for line in render(report))
+    mixed = replace(report, modes=frozenset({True, False}), paid=empty)
+    assert "В списках и тестовые, и боевые платежи — проверьте, какая касса подключена." in render(mixed)
+
+
+class _Empty:
+    """Касса без платежей за период."""
+
+    def call(self, tool: str, arguments: Mapping[str, Any]) -> Outcome:
+        return Outcome("ok", tool, {"items": []})

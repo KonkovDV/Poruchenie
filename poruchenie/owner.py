@@ -52,6 +52,7 @@ class OwnerReport:
     refunded_total: Decimal
     incomplete: tuple[str, ...]
     unreadable: tuple[str, ...] = ()  # записи списков без суммы или времени: в сверку не входят
+    modes: frozenset[bool] = frozenset()  # признак `test` платежей: тестовая касса или боевая
 
 
 class ReadOnly:
@@ -320,6 +321,7 @@ def build_report(caller: Caller, *, since: datetime, now: datetime) -> OwnerRepo
         refunded_total=_sum([r for r in refunds if r.get("status") == "succeeded"]),
         incomplete=tuple(tool for tool, listing in listings.items() if not listing.complete),
         unreadable=tuple(broken),
+        modes=frozenset(test for p in payments if isinstance(test := p.get("test"), bool)),
     )
 
 
@@ -358,6 +360,10 @@ def render(
         f"Оплачено заказов: {len(report.paid)} на {format_amount(report.paid_total)} ₽; "
         f"возвращено {format_amount(report.refunded_total)} ₽.",
     ]
+    if report.modes == {True}:  # показ на тестовой кассе не выдаётся за живые деньги
+        lines.append("Касса в тестовом режиме: деньги в этой сводке не настоящие.")
+    elif len(report.modes) > 1:
+        lines.append("В списках и тестовые, и боевые платежи — проверьте, какая касса подключена.")
     mine = [p for p in report.paid if by_agent(p)]
     others = [p for p in report.paid if not by_agent(p)]
     if others:  # списки отдают весь магазин: оборот агента не смешивается с чужим

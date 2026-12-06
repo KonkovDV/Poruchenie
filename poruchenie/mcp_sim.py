@@ -665,7 +665,12 @@ class McpSimulator:
     # --- представления --------------------------------------------------------------------------
 
     def _payment_view(self, payment: _Payment) -> View:
-        view: View = {"id": payment.id, "status": payment.status, "amount": _money(payment.amount)}
+        view: View = {
+            "id": payment.id,
+            "status": payment.status,
+            "amount": _money(payment.amount),
+            "test": self.account.get("test") is True,  # как у ЮKassa: признак тестового магазина в платеже
+        }
         if payment.status == "pending":
             view["confirmation_url"] = (
                 f"https://yoomoney.ru/checkout/payments/v2/contract?orderId={payment.id}"
