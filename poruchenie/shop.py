@@ -39,6 +39,10 @@ MCP_PATH_RE = re.compile(r"(?:/[a-z0-9-]{1,32})?/?")
 API_URL = "https://api.yookassa.ru/v3"
 API_HOST = "api.yookassa.ru"
 API_SHOP_RE = re.compile(r"[1-9][0-9]{3,11}")  # shopId из личного кабинета ЮKassa
+# Bot API Telegram: токен бота уходит только на этот хост, адрес в shop.yaml не настраивается.
+TELEGRAM_HOST = "api.telegram.org"
+TELEGRAM_KEYS = frozenset({"token_env", "staff_chat_id"})
+CHAT_ID_RE = re.compile(r"-?[1-9][0-9]{0,15}")  # id чата Telegram: у групп отрицательный
 CATALOG_COLUMNS = ("sku", "title", "price", "kind", "vat_code", "stock", "tags", "description")
 
 
@@ -50,6 +54,11 @@ def token_env_for(shop_id: str) -> str:
 def api_key_env_for(shop_id: str) -> str:
     """Имя переменной с секретным ключом API ЮKassa: POR_API_KEY_ и id магазина."""
     return "POR_API_KEY_" + shop_id.upper().replace("-", "_")
+
+
+def telegram_token_env_for(shop_id: str) -> str:
+    """Имя переменной с токеном бота Telegram: POR_TG_TOKEN_ и id магазина."""
+    return "POR_TG_TOKEN_" + shop_id.upper().replace("-", "_")
 
 
 OGRN_DIGITS = 13
@@ -235,6 +244,14 @@ class ApiSettings:
 
 
 @dataclass(frozen=True)
+class TelegramSettings:
+    """Бот магазина в Telegram. Токен — только в переменной окружения `token_env`."""
+
+    token_env: str
+    staff_chat_id: int | None = None  # чат сотрудников: «позовите человека», тревоги оплаты, /resume
+
+
+@dataclass(frozen=True)
 class Shop:
     id: str
     name: str
@@ -249,6 +266,7 @@ class Shop:
     llm: Mapping[str, Any] = field(default_factory=dict)  # раздел llm: провайдер, тариф, бюджет; ключа нет
     api: ApiSettings | None = None  # нет раздела api — касса только через сервер MCP
     jargon: Jargon = field(default_factory=Jargon)  # словарь покупателя: «розочки» → «розы»
+    telegram: TelegramSettings | None = None  # нет раздела telegram — бота у магазина нет
 
     def product(self, sku: str) -> Product | None:
         return self.catalog.get(sku)
@@ -434,6 +452,7 @@ def build_shop(data: Mapping[str, Any], catalog: dict[str, Product], problems: _
     gateway = mcp_raw.get("gateway_id")
     api = _api(data.get("api"), shop_id, problems)
     jargon = _jargon(data.get("jargon"), catalog, problems)
+    telegram = _telegram(data.get("telegram"), shop_id, problems)
     return Shop(
         id=shop_id,
         name=str(data.get("name", shop_id)),
@@ -449,6 +468,7 @@ def build_shop(data: Mapping[str, Any], catalog: dict[str, Product], problems: _
         llm=dict(data.get("llm") or {}),
         api=api,
         jargon=jargon,
+        telegram=telegram,
     )
 
 
@@ -553,6 +573,38 @@ def _api(raw: object, shop_id: str, problems: _Problems) -> ApiSettings | None:
     if (why := return_url_problem(return_url)) is not None:
         problems.add("api.return_url", f"куда ЮKassa вернёт покупателя после оплаты: {why}")
     return ApiSettings(shop_id=number, key_env=key_env, return_url=return_url)
+
+
+def _telegram(raw: object, shop_id: str, problems: _Problems) -> TelegramSettings | None:
+    """Раздел `telegram`: бот магазина. Адрес Bot API не настраивается: токен уходит только туда."""
+    if raw in (None, {}):
+        return None
+    if not isinstance(raw, dict):
+        problems.add("telegram", "ожидался раздел с token_env и, по желанию, staff_chat_id")
+        return None
+    for key in sorted(str(key) for key in raw.keys() - TELEGRAM_KEYS):
+        if key in {"token", "bot_token", "secret", "password"}:
+            why = "токен бота в файле хранить нельзя: только в переменной окружения из telegram.token_env"
+        elif key in {"url", "api_url"}:
+            why = f"адрес Bot API не настраивается: токен уходит только на https://{TELEGRAM_HOST}"
+        else:
+            why = "неизвестный ключ: в разделе telegram только token_env и staff_chat_id"
+        problems.add(f"telegram.{key}", why)
+    token_env = str(raw.get("token_env", ""))
+    own_env = telegram_token_env_for(shop_id)
+    if not ENV_NAME_RE.match(token_env):
+        problems.add("telegram.token_env", f"имя переменной окружения с токеном бота: {own_env}")
+    elif SHOP_ID_RE.match(shop_id) and token_env != own_env:
+        problems.add("telegram.token_env", f"токен бота этого магазина — только в {own_env}")
+    staff = raw.get("staff_chat_id")
+    if staff in (None, ""):
+        return TelegramSettings(token_env=token_env)
+    if isinstance(staff, bool) or not CHAT_ID_RE.fullmatch(str(staff)):
+        problems.add(
+            "telegram.staff_chat_id", "id чата сотрудников — целое число, у группы с минусом: -1001234567890"
+        )
+        return TelegramSettings(token_env=token_env)
+    return TelegramSettings(token_env=token_env, staff_chat_id=int(str(staff)))
 
 
 def load_shop(directory: Path) -> Shop:

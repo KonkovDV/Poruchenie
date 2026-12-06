@@ -68,3 +68,10 @@ mcp:
   url: https://mcp.yookassa.ru
   token_env: POR_MCP_TOKEN_FLOWERS
   gateway_id: null
+
+# Бот в Telegram: python -m poruchenie telegram --shop data/shops/flowers (docs/TELEGRAM.md).
+# Токен от @BotFather — только в переменной окружения из token_env. Чат сотрудников (staff_chat_id) —
+# число, у группы с минусом. Без него о «позовите человека» и тревогах оплаты знает только вывод бота,
+# а разговор после вызова человека помощнику не вернуть.
+telegram:
+  token_env: POR_TG_TOKEN_FLOWERS

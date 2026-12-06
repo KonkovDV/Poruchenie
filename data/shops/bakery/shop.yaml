@@ -51,3 +51,7 @@ mcp:
   url: https://mcp.yookassa.ru
   token_env: POR_MCP_TOKEN_BAKERY
   gateway_id: null
+
+# Бот в Telegram (docs/TELEGRAM.md): токен — только в переменной окружения из token_env.
+telegram:
+  token_env: POR_TG_TOKEN_BAKERY

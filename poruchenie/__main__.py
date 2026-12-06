@@ -13,10 +13,12 @@
                                                           --chat — покупатель пишет сам
     python -m poruchenie handed-over --shop DIR --payment-id ID --email E | --phone P
                                                           товар передан: второй чек «Полный расчёт»
+    python -m poruchenie telegram --shop DIR [--live] [--llm FILE] [--journal FILE]
+                                                          бот магазина в Telegram (docs/TELEGRAM.md)
 
 Проверка читает каталог и правила, сверяет их с потолками платформы и собирает пробный
-заказ: корзину, чек и аргументы платежа — без обращения к ЮKassa. Токен MCP не выводится,
-только имя переменной окружения и есть ли она.
+заказ: корзину, чек и аргументы платежа — без обращения к ЮKassa. Токен MCP и токен бота
+Telegram не выводятся, только имена переменных окружения и есть ли они.
 """
 
 from __future__ import annotations
@@ -40,10 +42,10 @@ if TYPE_CHECKING:
 
 DEMO_SHOP = Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers"
 # Демо-магазин и снимок tools/list лежат в data/ репозитория, а не в колесе пакета.
-NEEDS_DATA = frozenset({"demo", "dialog", "chaos", "owner-report", "probe", "stand"})
+NEEDS_DATA = frozenset({"demo", "dialog", "chaos", "owner-report", "probe", "stand", "telegram"})
 NO_DATA = (
-    "нет каталога data/ рядом с пакетом: demo, dialog, chaos, owner-report и probe запускаются "
-    "из клона репозитория (pip install -e .). Свой магазин проверяет check-shop ПАПКА."
+    "нет каталога data/ рядом с пакетом: demo, dialog, chaos, owner-report, probe, stand и telegram "
+    "запускаются из клона репозитория (pip install -e .). Свой магазин проверяет check-shop ПАПКА."
 )
 MAX_REPORT_HOURS = 24 * 31  # сводка за период до месяца
 TRIAL_MANDATE = "M-0000000000"
@@ -97,6 +99,23 @@ def _model_line(shop: Shop) -> str | None:
     )
 
 
+def _telegram_line(shop: Shop) -> str:
+    """Строка о боте Telegram: переменная с токеном (без значения) и чат сотрудников."""
+    from poruchenie.telegram import token_state  # noqa: PLC0415 — бот грузится только по команде
+
+    settings = shop.telegram
+    if settings is None:
+        return "Telegram: раздела telegram нет — бота у магазина нет"
+    staff = (
+        f"чат сотрудников {settings.staff_chat_id}"
+        if settings.staff_chat_id is not None
+        else "чат сотрудников не задан (staff_chat_id): «позовите человека» и тревоги оплаты в Telegram "
+        "никто не увидит"
+    )
+    token = token_state(settings.token_env, os.environ)
+    return f"Telegram: токен бота в переменной {settings.token_env} — {token}; {staff}"
+
+
 def check_shop(directory: Path) -> int:
     """Печатает отчёт о магазине; 0 — можно принимать покупателей, 1 — есть что исправить."""
     try:
@@ -144,6 +163,7 @@ def check_shop(directory: Path) -> int:
         )
     gateway = shop.mcp.gateway_id or "не задан — платежи идут без субаккаунта"
     _say(f"  субаккаунт (gateway_id): {gateway}")
+    _say(f"  {_telegram_line(shop)}")
     _say(f"  продавец на карточке заказа: {shop.seller.requisites()}")
     if missing := shop.seller.missing():
         _say(
@@ -449,6 +469,13 @@ def _run(argv: Sequence[str] | None) -> int:
     stand.add_argument("--port", type=int, default=8000, help="порт (по умолчанию 8000)")
     stand.add_argument("--llm", type=Path, help="живая модель: раздел llm, как у dialog --llm")
     stand.add_argument("--daily-rub", default="100.00", help="дневной лимит стенда на модель, ₽")
+    telegram = commands.add_parser(
+        "telegram", help="бот магазина в Telegram: тот же разговор и чат сотрудников"
+    )
+    telegram.add_argument("--shop", type=Path, required=True, help="папка магазина с разделом telegram")
+    telegram.add_argument("--live", action="store_true", help="касса магазина (секрет кассы в окружении)")
+    telegram.add_argument("--llm", type=Path, help="модель: раздел llm из файла; без него отвечают правила")
+    telegram.add_argument("--journal", type=Path, help="журнал в файле SQLite; ключ — в POR_JOURNAL_KEY")
     args = parser.parse_args(argv)
     if args.command in NEEDS_DATA and not DEMO_SHOP.is_dir():
         _say(NO_DATA)
@@ -465,6 +492,9 @@ def _run(argv: Sequence[str] | None) -> int:
         "stand": lambda: _stand(args.host, args.port, args.llm, args.daily_rub),
         "handed-over": lambda: handed_over(
             args.shop, args.payment_id, Customer(email=args.email, phone=args.phone)
+        ),
+        "telegram": lambda: _telegram(
+            args.shop, live=args.live, llm_file=args.llm, journal_path=args.journal
         ),
     }
     handler = handlers.get(args.command)
@@ -516,6 +546,12 @@ def _dialog(*, real_model: bool, llm_file: Path | None, html: Path | None, live:
 
     ask = _ask if chat else None
     return run_dialog_command(_say, real_model=real_model, llm_file=llm_file, html=html, live=live, ask=ask)
+
+
+def _telegram(shop: Path, *, live: bool, llm_file: Path | None, journal_path: Path | None) -> int:
+    from poruchenie.telegram import run_telegram_command  # noqa: PLC0415 — сеть грузится только по команде
+
+    return run_telegram_command(_say, shop, live=live, llm_file=llm_file, journal_path=journal_path)
 
 
 def _owner_day() -> int:
