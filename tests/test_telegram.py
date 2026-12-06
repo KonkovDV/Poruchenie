@@ -976,3 +976,36 @@ def test_telegram_command_needs_the_data_folder(
     monkeypatch.setattr("poruchenie.__main__.DEMO_SHOP", tmp_path / "missing")
     assert main(["telegram", "--shop", str(FLOWERS)]) == 2
     assert "pip install -e ." in capsys.readouterr().out
+
+
+def test_after_a_paid_order_the_same_chat_takes_a_new_one() -> None:
+    """Оплаченный заказ не меняется, но покупатель может заказать ещё: новый разговор в том же чате.
+    Вопрос о чеке прошлого заказа отвечает его разговор, по свежему чтению кассы."""
+    stand = Stand()
+    [link] = stand.click(stand.order())
+    stand.click(link)
+    stand.wait(120, until=lambda: bool(_paid(stand.texts())))
+    first = stand.dialog()
+    assert first.paid and first.payment_id is not None
+    assert [reply["text"] for reply in stand.write("спасибо!")] == [
+        "Заказ оплачен, чек зарегистрирован в ЮKassa. Чтобы заказать ещё, напишите, что нужно."
+    ]
+    assert stand.dialog() is first  # благодарность — не новый заказ
+
+    [question] = stand.write("хочу ещё 15 тюльпанов")
+    second = stand.dialog()
+    assert second is not first and second.ref != first.ref
+    assert "Доставить или заберёте сами?" in question["text"]
+    [answer] = stand.write("пришлите чек")  # о прошлом заказе: у нового платежа ещё нет
+    assert "Оплачено, чек на" in answer["text"] and "ФН 9286000100001341" in answer["text"]
+    assert stand.dialog() is second
+
+    *_, card = stand.write(f"к утру, {DELIVERY}")
+    assert second.cart is not None and [line.sku for line in second.cart.lines] == ["tulip-15"]
+    [again] = stand.click(card)
+    assert again["text"].startswith("Ссылка на оплату") and second.payment_id not in (None, first.payment_id)
+    stand.click(again)
+    stand.wait(120, until=lambda: len(_paid(stand.texts())) == 2)
+    assert second.paid and len(_paid(stand.texts())) == 2
+    paid = [e.ref for e in stand.journal.entries() if e.kind == "dialog.paid"]
+    assert paid == [first.ref, second.ref]

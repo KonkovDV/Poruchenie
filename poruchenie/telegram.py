@@ -446,6 +446,7 @@ class Chat:
     escalated: bool = False  # поиск не подтвердил платёж: разбирает владелец
     link_alarmed: bool = False
     recent: deque[str] = field(default_factory=_recent)
+    previous: Dialog | None = None  # оплаченный заказ до нынешнего: вопросы о его статусе — к нему
 
 
 def _quiet(_: str) -> None:
@@ -637,7 +638,14 @@ class TelegramBot:
             self.chats.move_to_end(chat_id)
             return chat, False
         self._make_room()
-        dialog = Dialog(
+        dialog = self._new_dialog(user)
+        chat = Chat(chat_id, user, dialog)
+        self.chats[chat_id] = chat
+        self._log(f"чат {chat_id}: новый разговор {dialog.ref}")
+        return chat, True
+
+    def _new_dialog(self, user: int) -> Dialog:
+        return Dialog(
             self.shop,
             buyer=f"tg:{user}",
             channel=CHANNEL,
@@ -649,10 +657,14 @@ class TelegramBot:
             caller=self.caller,
             ledger=self.ledger,
         )
-        chat = Chat(chat_id, user, dialog)
-        self.chats[chat_id] = chat
-        self._log(f"чат {chat_id}: новый разговор {dialog.ref}")
-        return chat, True
+
+    def _next_order(self, chat: Chat) -> None:
+        """Заказ оплачен, покупатель начал новый: новый разговор в том же чате, прежний — для вопросов."""
+        paid, dialog = chat.dialog, self._new_dialog(chat.user)
+        chat.previous, chat.dialog = paid, dialog
+        chat.search_at, chat.escalated, chat.link_alarmed, chat.sim_offered = None, False, False, False
+        self._drop_keyboard(chat)
+        self._log(f"чат {chat.id}: заказ разговора {paid.ref} оплачен, новый заказ — разговор {dialog.ref}")
 
     def _make_room(self) -> None:
         """Сверх `MAX_CHATS` забывается самый давний разговор без открытой оплаты и без сотрудника."""
@@ -668,6 +680,14 @@ class TelegramBot:
                 return
 
     def _turn(self, chat: Chat, text: str) -> None:
+        if chat.dialog.wants_new_order(text):
+            self._next_order(chat)
+        previous = chat.previous
+        if previous is not None and chat.dialog.payment_id is None and previous.answers_status(text):
+            # «Где мой чек?» о прошлом, оплаченном заказе: отвечает его разговор по свежему чтению кассы.
+            chat.recent.append(text)
+            self._send(chat.id, previous.hear(text).text)
+            return
         dialog = chat.dialog
         paused = dialog.human_since is not None
         before = tuple(chat.recent)

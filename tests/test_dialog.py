@@ -760,3 +760,26 @@ def test_same_order_comes_back_only_after_the_kassa_closed_the_old_link() -> Non
     assert link.text.startswith("Ссылка на оплату") and display_rub(grown) in link.text
     assert dialog.payment_id not in (None, first)
     assert dialog.relink(EXPIRED_FACT) is None  # новая ссылка открыта: третьей нет
+
+
+def test_a_new_order_after_payment_is_told_apart_from_questions_about_the_paid_one() -> None:
+    """Канал начинает новый разговор, только если покупатель заказывает снова; вопрос о чеке, отказ от
+    списаний, «позовите человека» и «спасибо» остаются у оплаченного заказа."""
+    stand = Stand(model=False)
+    ordered(stand)
+    dialog = stand.dialog
+    assert not dialog.wants_new_order("хочу ещё 15 тюльпанов")  # заказ ещё не оплачен: меняется он сам
+    dialog.press(CONFIRM)
+    dialog.mark_paid()
+    for text in ("хочу ещё 15 тюльпанов", "новый заказ", "закажу ещё", "ещё один букет", "букет до 3000"):
+        assert dialog.wants_new_order(text), text
+    for text in (
+        "спасибо!",
+        "пришлите чек",
+        "мой заказ ещё не пришёл",
+        "больше не списывайте с моей карты",
+        "позовите человека",
+        "доставка туда же",
+    ):
+        assert not dialog.wants_new_order(text), text
+    assert dialog.answers_status("пришлите чек") and not dialog.answers_status("хочу ещё 15 тюльпанов")

@@ -173,6 +173,11 @@ BUYER_BUSY_TEXT = (
     "станет ясно, чем он кончился. Сейчас ничего не списано; владелец магазина видит этот случай."
 )
 MONEY_SEEN = frozenset({"waiting_for_capture", "succeeded"})  # деньги пришли: получение уже по поручению
+# Просьба о новом заказе словами, без названных товаров: «новый заказ», «закажу ещё», «ещё один букет».
+NEW_ORDER = re.compile(
+    r"\b(?:нов\w*|друг\w*|ещё|еще)\s+(?:один\s+)?заказ|\bзакаж\w*\s+(?:ещё|еще)|\b(?:ещё|еще)\s+(?:один\s+)?букет",
+    re.IGNORECASE,
+)
 
 
 def _changes_order(intent: nlu.Intent) -> bool:
@@ -514,6 +519,26 @@ class Dialog:
                 },
                 now=self.clock(),
             )
+
+    def wants_new_order(self, text: str) -> bool:
+        """Заказ оплачен, а покупатель называет товары, бюджет или просит новый заказ — это уже другой заказ.
+
+        Состав оплаченного заказа не меняется, поэтому канал начинает для такой реплики новый разговор.
+        Вопрос о статусе, отказ от списаний и просьба позвать человека остаются у этого заказа.
+        """
+        if not self.paid or self.human_since is not None:
+            return False
+        text = repair(text[:MAX_MESSAGE])
+        if asks_status(text) or revoke.detect(text) is not None or handoff.detect(text) is not None:
+            return False
+        latest = nlu.parse(self.shop, text, now=self.clock())
+        return bool(latest.lines or latest.choices or latest.budget) or NEW_ORDER.search(text) is not None
+
+    def answers_status(self, text: str) -> bool:
+        """Реплика — вопрос о статусе этого заказа, и код ответит на него по свежему чтению кассы."""
+        if self.payment_id is None or self.expected is None or not asks_status(text):
+            return False
+        return not _changes_order(nlu.parse(self.shop, repair(text[:MAX_MESSAGE]), now=self.clock()))
 
     def relink(self, fact: str) -> Reply | None:
         """ЮKassa закрыла ссылку без оплаты: тот же заказ — новым поручением, с карточкой и «Подтверждаю».
@@ -1405,7 +1430,7 @@ class Dialog:
 
     def _settled(self) -> str | None:
         if self.paid:
-            return "Заказ оплачен, чек зарегистрирован в ЮKassa. Если что-то нужно — напишите."
+            return "Заказ оплачен, чек зарегистрирован в ЮKassa. Чтобы заказать ещё, напишите, что нужно."
         if self.link:
             return f"Ссылка на оплату: {self.link}. «Оплачено» напишу, когда ЮKassa зарегистрирует чек."
         if self._locked():
