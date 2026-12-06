@@ -109,6 +109,10 @@ class PlatformLimits:
     max_promo_percent: Decimal = Decimal(50)
     min_reminder_minutes: int = 10
     max_reminder_minutes: int = 55  # неоплаченный платёж сервер отменяет примерно через 62 минуты
+    max_refund_approval_minutes: int = 60  # одобрение возврата живёт не дольше часа
+    max_daily_refund_total: Decimal = Decimal("300000.00")  # возвраты агента за день магазина, рублей
+    max_daily_refunds: int = 100  # возвратов агента за день магазина, штук
+    max_daily_refunds_per_buyer: int = 10  # возвратов агента одному покупателю за день
 
 
 PLATFORM = PlatformLimits()
@@ -151,8 +155,14 @@ class Promo:
 
 @dataclass(frozen=True)
 class RefundPolicy:
+    """Правила возврата из `policy.refund`. Суточные потолки — на возвраты агента, не кабинета ЮKassa."""
+
     days: int
     second_approver_from: Decimal  # с этой суммы возврат подтверждают двое
+    approval_minutes: int = 15  # одобрение возврата годится столько минут и на один возврат
+    daily_total: Decimal = Decimal("30000.00")  # за день магазина агент возвращает не больше этой суммы
+    daily_count: int = 10  # и не больше стольких возвратов
+    daily_per_buyer: int = 3  # одному покупателю — не больше стольких возвратов за день
 
 
 @dataclass(frozen=True)
@@ -387,14 +397,7 @@ def build_shop(data: Mapping[str, Any], catalog: dict[str, Product], problems: _
         max_order_total=max_total,
         price_floor_ratio=floor,
         promos=promos,
-        refund=RefundPolicy(
-            days=_int(refund_raw.get("days", 14), "policy.refund.days", problems, 0, 365),
-            second_approver_from=_amount(
-                refund_raw.get("second_approver_from", "10000.00"),
-                "policy.refund.second_approver_from",
-                problems,
-            ),
-        ),
+        refund=_refund_policy(refund_raw, max_total, problems),
         quiet_start=_time(quiet_raw.get("start"), "policy.quiet_hours.start", problems),
         quiet_end=_time(quiet_raw.get("end"), "policy.quiet_hours.end", problems),
         reminder_after_minutes=reminder,
@@ -446,6 +449,41 @@ def build_shop(data: Mapping[str, Any], catalog: dict[str, Product], problems: _
         llm=dict(data.get("llm") or {}),
         api=api,
         jargon=jargon,
+    )
+
+
+def _refund_policy(raw: Mapping[str, Any], max_total: Decimal, problems: _Problems) -> RefundPolicy:
+    """Раздел `policy.refund`: срок кнопки, второй человек, срок одобрения и суточные потолки агента.
+
+    Потолки по умолчанию: за день магазина — сумма самого крупного заказа (`max_order_total`),
+    10 возвратов, 3 одному покупателю. Магазин может их только ужесточить: выше платформы нельзя.
+    """
+    where = "policy.refund."
+    count = _int(raw.get("daily_count", 10), where + "daily_count", problems, 1, PLATFORM.max_daily_refunds)
+    most = PLATFORM.max_daily_refunds_per_buyer
+    per_buyer = _int(raw.get("daily_per_buyer", 3), where + "daily_per_buyer", problems, 1, most)
+    if per_buyer > count:
+        problems.add(where + "daily_per_buyer", f"не больше daily_count ({count})")
+    total = max_total  # ошибку в max_order_total уже назвали: второй раз её не повторяем
+    if "daily_total" in raw:
+        total = _amount(raw["daily_total"], where + "daily_total", problems)
+        if total > PLATFORM.max_daily_refund_total:
+            problems.add(where + "daily_total", f"больше потолка платформы {PLATFORM.max_daily_refund_total}")
+    return RefundPolicy(
+        days=_int(raw.get("days", 14), where + "days", problems, 0, 365),
+        second_approver_from=_amount(
+            raw.get("second_approver_from", "10000.00"), where + "second_approver_from", problems
+        ),
+        approval_minutes=_int(
+            raw.get("approval_minutes", 15),
+            where + "approval_minutes",
+            problems,
+            1,
+            PLATFORM.max_refund_approval_minutes,
+        ),
+        daily_total=total,
+        daily_count=count,
+        daily_per_buyer=per_buyer,
     )
 
 

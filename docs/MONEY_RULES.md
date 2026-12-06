@@ -46,6 +46,12 @@
 | Намерение и отметка «отправлено» лежат на диске до денежного вызова | `tests/test_ledger_journal.py::test_intent_and_sent_are_on_disk_before_the_money_call` |
 | После перезапуска возврат находит поиск, второго возврата нет | `tests/test_ledger_journal.py::test_restart_after_sending_finds_the_refund_and_never_sends_it_twice` |
 | Подправленный журнал денежных операций останавливает деньги | `tests/test_ledger_journal.py::test_tampered_journal_stops_money` |
+| Файл журнала ведёт один процесс: второй получает отказ с номером первого и денег не двигает | `tests/test_journal_lock.py::test_second_process_gets_a_clear_refusal_and_moves_no_money` |
+| Закрытый журнал отпускает блокировку; `journal verify` читает чужой журнал без блокировки и не пишет | `tests/test_journal_lock.py::test_second_open_of_a_journal_file_is_refused_until_the_first_closes`, `tests/test_journal_lock.py::test_verify_reads_a_journal_another_process_holds_and_writes_nothing` |
+| Без `fcntl` журнал в файле для денег не открывается | `tests/test_journal_lock.py::test_without_fcntl_a_file_journal_is_not_opened_for_money` |
+| Первая денежная операция привязывает журнал к магазину, `account_id` и `test` из `GET /me` | `tests/test_journal_lock.py::test_first_money_binds_the_journal_to_the_shop_account_and_mode` |
+| Журнал одной кассы не двигает денег другой: тестовый журнал — боевых, боевой — тестовых | `tests/test_journal_lock.py::test_journal_of_one_kassa_moves_no_money_of_another` |
+| Ключ другой кассы останавливает деньги, а чтения и карточка заказа работают | `tests/test_journal_lock.py::test_live_key_on_a_test_journal_stops_money_but_reads_work`, `tests/test_journal_lock.py::test_demo_with_a_journal_of_another_kassa_stops_before_the_purchase` |
 | Сбои сети и падения процесса на сотнях заказов не дают ни лишнего платежа, ни лишнего возврата | `tests/test_chaos.py::test_chaos_leaves_no_extra_money` |
 | Сверка с кабинетом ловит повторно отправленный платёж | `tests/test_chaos.py::test_reconcile_catches_a_resent_payment` |
 | Изменилась схема денежного инструмента — деньги стоят до решения человека | `tests/test_mcp.py::test_changed_money_tool_stops_money_until_a_person_confirms` |
@@ -58,6 +64,15 @@
 | Вернуть больше остатка нельзя, даже после возврата из кабинета | `tests/test_refund.py::test_refund_made_in_the_cabinet_lowers_what_is_left` |
 | Потерянный ответ на возврат находится поиском, второе нажатие «Вернуть» получает отказ | `tests/test_refund.py::test_lost_refund_answer_is_found_by_search_and_second_press_is_refused` |
 | Отказ сервера освобождает заказ, возврат не уходит дважды | `tests/test_refund.py::test_server_refusal_frees_the_order_and_sends_nothing_twice` |
+| Одобрение привязано к заказу, платежу, сумме, позициям, признаку расчёта и уже возвращённому; номер и отпечаток одобрения — в намерении возврата | `tests/test_refund_approval.py::test_approval_binds_order_payment_amount_positions_mode_and_refunded` |
+| Одобрение другого возврата или заказа, а также данное до нового возврата или передачи товара, — `APPROVAL_STALE`, денег нет, отказ в журнале | `tests/test_refund_approval.py::test_approval_for_another_amount_or_positions_is_stale`, `tests/test_refund_approval.py::test_approval_goes_stale_when_refunds_change_after_it`, `tests/test_refund_approval.py::test_approval_goes_stale_when_goods_are_handed_over` |
+| Одобрение живёт `approval_minutes` (15 мин) по правилам магазина, дописанный срок не продлевает его | `tests/test_refund_approval.py::test_expired_approval_moves_no_money` |
+| Одно одобрение — один возврат, даже если ЮKassa первый отклонила | `tests/test_refund_approval.py::test_used_approval_moves_no_money_twice` |
+| Одобрение без отпечатка, срока или номера денег не двигает | `tests/test_refund_approval.py::test_unbound_approval_moves_no_money` |
+| С порога `second_approver_from` и привязанное одобрение дают два разных человека | `tests/test_refund_approval.py::test_bound_approval_still_needs_two_different_people_from_the_threshold` |
+| Суточные потолки возвратов агента: штуки и рубли на магазин, штуки на покупателя; сверх — кабинет ЮKassa | `tests/test_refund_approval.py::test_daily_count_cap_refuses_and_sends_the_owner_to_the_cabinet`, `tests/test_refund_approval.py::test_daily_total_cap_counts_rubles_of_the_shop_day`, `tests/test_refund_approval.py::test_daily_cap_per_buyer_counts_that_buyer_only` |
+| Возврат с неизвестным исходом тратит потолок, отклонённый — нет; день — по часам магазина и через перезапуск | `tests/test_refund_approval.py::test_refund_with_unknown_outcome_counts_as_spent_and_refused_one_does_not`, `tests/test_refund_approval.py::test_daily_caps_follow_the_shop_clock`, `tests/test_refund_approval.py::test_daily_caps_survive_a_restart_through_the_journal` |
+| Потолки в `shop.yaml` магазин может только ужесточить; `check-shop` их показывает | `tests/test_shop.py::test_refund_caps_can_only_tighten_platform_limits`, `tests/test_cli.py::test_check_shop_shows_refund_approval_and_daily_caps` |
 
 Правила возврата из `shop.yaml` — срок действия кнопки «Вернуть» и второй подтверждающий для крупных возвратов — тоже закреплены тестами (`tests/test_refund.py`).
 

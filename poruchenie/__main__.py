@@ -121,6 +121,18 @@ def check_shop(directory: Path) -> int:
     promos = [f"{p.code}{' (один раз на покупателя)' if p.once else ''}" for p in policy.promos.values()]
     _say(f"  промокоды: {', '.join(sorted(promos)) or 'нет'}")
     _say(f"  тихие часы: {policy.quiet_start:%H:%M}–{policy.quiet_end:%H:%M}")
+    refund = policy.refund
+    _say(
+        f"  возврат: кнопка «Вернуть» — {refund.days} дн. от оплаты; "
+        f"с {format_amount(refund.second_approver_from)} ₽ по заказу — двое; "
+        f"одобрение — {refund.approval_minutes} мин и на один возврат"
+    )
+    _say(
+        f"  потолки возвратов агента за день: {refund.daily_count} шт. "
+        f"и {format_amount(refund.daily_total)} ₽ на магазин, {refund.daily_per_buyer} шт. на покупателя "
+        f"(платформа {PLATFORM.max_daily_refunds} шт., {format_amount(PLATFORM.max_daily_refund_total)} ₽, "
+        f"{PLATFORM.max_daily_refunds_per_buyer} шт.); сверх — только в кабинете ЮKassa"
+    )
     _say(f"  MCP ЮKassa: {shop.mcp.url}; токен в переменной {shop.mcp.token_env} — {token}")
     if shop.api is None:
         _say("  API ЮKassa: не подключён (раздел api); на боевом сервере MCP нет чеков и возвратов")
@@ -325,7 +337,7 @@ def _kassa_secret_missing(shop: Shop) -> str | None:
 def _demo(*, live: bool, lose_answer: bool, journal_path: Path | None = None) -> int:
     from poruchenie.demo import run_demo  # noqa: PLC0415 — сценарий грузится только по команде
     from poruchenie.gateway import GatewayError  # noqa: PLC0415
-    from poruchenie.journal import open_file  # noqa: PLC0415
+    from poruchenie.journal import Journal, open_file  # noqa: PLC0415
 
     if live and lose_answer:
         _say("потерю ответа показывает симулятор: запустите без --live")
@@ -335,15 +347,19 @@ def _demo(*, live: bool, lose_answer: bool, journal_path: Path | None = None) ->
         return 2
     if journal_path is None:
         return run_demo(_say, live=live, lose_answer=lose_answer)
+    journal: Journal | None = None
     try:
-        journal = open_file(journal_path, os.environ)
+        journal = open_file(journal_path, os.environ)  # под блокировкой: второй процесс получит отказ
         return run_demo(_say, live=live, lose_answer=lose_answer, journal=journal, journal_path=journal_path)
     except ValueError as exc:
         _say(str(exc))
         return 2
-    except GatewayError as exc:  # журнал сломан: деньги стоят, пока человек не разберётся
+    except GatewayError as exc:  # журнал сломан или чужой кассы: деньги стоят, пока человек не разберётся
         _say(exc.detail)
         return 1
+    finally:
+        if journal is not None:
+            journal.close()  # блокировка снята: журнал может открыть следующий запуск
 
 
 def verify_journal(path: Path, anchor: str | None) -> int:
@@ -355,18 +371,22 @@ def verify_journal(path: Path, anchor: str | None) -> int:
         return 2
     try:
         head = Head.parse(anchor) if anchor else None
-        journal = open_file(path, os.environ)
+        journal = open_file(path, os.environ, lock=False)  # только чтение: агенту проверка не мешает
     except ValueError as exc:
         _say(str(exc))
         return 2
-    problems = journal.verify(anchor=head)
+    try:
+        problems = journal.verify(anchor=head)
+        last = journal.head()
+    finally:
+        journal.close()
     for problem in problems:
         _say(f"  — {problem}")
     if problems:
         _say(f"{path}: журнал повреждён — деньги по нему не двигать, разбирается человек")
         return 1
     tail = "; отпечаток совпал" if head else "; без отпечатка обрезку хвоста не увидеть"
-    _say(f"{path}: цепочка и HMAC целы, последняя запись {journal.head()}{tail}")
+    _say(f"{path}: цепочка и HMAC целы, последняя запись {last}{tail}")
     return 0
 
 

@@ -31,7 +31,7 @@ from poruchenie.canonical import JsonValue
 from poruchenie.checker import verify_total
 from poruchenie.demo_dialog import ORDER_PHRASES, SHOWCASE_PRICES, order_script, rub
 from poruchenie.dialog import CONFIRM, TOOLS, Dialog
-from poruchenie.gateway import Intent, Ledger, Sent, refusal, search_arguments, send, settle
+from poruchenie.gateway import Intent, Kassa, Ledger, Sent, refusal, search_arguments, send, settle
 from poruchenie.journal import Journal
 from poruchenie.kassa_api import kassa_client, kassa_label
 from poruchenie.links import payment_link_problem
@@ -52,7 +52,7 @@ from poruchenie.nlu import clarify, parse
 from poruchenie.owner import alarms, build_report, model_cost, render
 from poruchenie.pricing import CartItem, PricedCart, price_cart
 from poruchenie.receipt import Customer, payment_arguments, receipt_total
-from poruchenie.refund import Approval, Selection, order_card, refund
+from poruchenie.refund import RefundError, Selection, approve, order_card, refund
 from poruchenie.shop import Shop, load_shop
 from poruchenie.signing import SigningKey
 from poruchenie.watch import PaymentWatch, Watchlist, run_once
@@ -323,12 +323,24 @@ def run_demo(
     )
 
 
+def _kassa(stand: Stand) -> Kassa:
+    """Касса стенда: у симулятора — его тестовый магазин, у живой кассы — ответ `GET /me` через API."""
+    if stand.simulator is not None:
+        account = stand.simulator.account
+        return Kassa(stand.shop.id, str(account["account_id"]), account["test"] is True)
+    return Kassa.of(stand.shop.id, stand.client.server_info)
+
+
 def run_purchase(stand: Stand) -> int:
     """Покупка на готовом стенде: от подключения к MCP до «Оплачено» и проверки журнала."""
     report = stand.client.connect()
     pinned = "совпадает со снимком" if report.matches else "отличается от снимка"
     server = kassa_label(stand.shop) if stand.live else "симулятор сервера ЮKassa"
     stand.say(f"Магазин «{stand.shop.name}». Касса — {server}; tools/list {pinned}.")
+    kassa = stand.ledger.kassa = _kassa(stand)
+    stand.ledger.check_kassa()  # журнал другой кассы: денег не будет — сказать до покупки, а не на оплате
+    if stand.journal_path is not None:
+        stand.say(f"Журнал ведёт деньги одной кассы: {kassa.label()}; другая касса по нему денег не двинет.")
     cart, receiving = _cart(stand)
     mandate = _mandate(stand, cart, receiving)
     payment_id = _payment(stand, mandate, cart)
@@ -487,7 +499,22 @@ class _Day:
             self.say(f"  {line}")
 
     def press(self, sale: _Sale, label: str, selection: Selection) -> None:
-        """Владелец нажал «Вернуть» в карточке: возврат идёт через шлюз денег."""
+        """Владелец подтвердил возврат в карточке и нажал «Вернуть»: возврат идёт через шлюз денег."""
+        try:
+            approval = approve(
+                self.client,
+                self.ledger,
+                order=sale.order,
+                payment_id=sale.payment_id,
+                cart=sale.cart,
+                selection=selection,
+                shop=self.shop,
+                by=("владелец",),
+                now=self.clock.now(),
+            )
+        except RefundError as exc:
+            self.say(f"{label} — отказ: {exc.detail}")
+            return
         result = refund(
             self.client,
             self.ledger,
@@ -498,7 +525,7 @@ class _Day:
             customer=BUYER,
             shop=self.shop,
             reason="доставка не понадобилась",
-            approval=Approval(("владелец",)),
+            approval=approval,
             now=self.clock.now(),
         )
         self.say(f"{label}: {result.text}" if result.status == "done" else f"{label} — отказ: {result.text}")

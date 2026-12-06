@@ -32,6 +32,12 @@
 Операция, которая застыла на намерении, на сервер не уходила и становится `failed`. Застывшая
 на «отправлено» могла дойти до сервера: она получает неизвестный исход, и новых денег по заказу
 нет, пока её не найдёт поиск или не решит владелец. Сломанный журнал останавливает деньги.
+
+Журнал ведёт деньги одной кассы. Первая денежная операция пишет запись `journal.bound`: магазин,
+номер кассы `account_id` и режим `test` из ответа `GET /me`. Дальше каждая операция сверяет с ней
+кассу процесса (`Ledger.kassa`): другой магазин, другая касса или другой режим — отказ
+`KASSA_MISMATCH`, деньги стоят, а чтения идут как шли. Тестовый журнал не двигает боевые деньги,
+боевой — тестовые. Журнал в файле под блокировкой без названной кассы денег не двигает.
 """
 
 from __future__ import annotations
@@ -57,6 +63,8 @@ CLOCK_SKEW = timedelta(minutes=2)  # часы сервера и наши мог�
 # Заказ занят, пока операция в пути, с неизвестным исходом или ждёт решения владельца.
 OPEN_STATES = frozenset({"intent", "sent", "unknown", "escalated"})
 MONEY = "money."  # префикс записей журнала о денежных операциях
+BOUND = "journal.bound"  # запись журнала: чьи деньги он ведёт — магазин, касса и её режим
+BOUND_REF = "journal"
 TOOLS: dict[str, str] = {"payment": "create_payment", "refund": "create_refund", "invoice": "create_invoice"}
 
 Row = Mapping[str, Any]
@@ -81,6 +89,9 @@ class Intent:
     positions: tuple[str, ...] = ()  # у возврата — какие позиции заказа он возвращает
     approved_by: tuple[str, ...] = ()  # у возврата — кто из людей его подтвердил
     note: str = ""  # у возврата после срока магазина — почему всё же возвращаем, целиком
+    buyer: str = ""  # у возврата — отпечаток контакта покупателя из чека: потолок на покупателя
+    nonce: str = ""  # у возврата — одноразовый номер одобрения: второй возврат по нему не уйдёт
+    digest: str = ""  # у возврата — отпечаток одобренного: сумма, позиции, признак расчёта, что уже вернули
 
     def __post_init__(self) -> None:
         if not self.marker:
@@ -117,7 +128,7 @@ def _state(raw: str) -> State:
 
 
 def _intent_record(intent: Intent) -> dict[str, JsonValue]:
-    return {
+    record: dict[str, JsonValue] = {
         "kind": intent.kind,
         "marker": intent.marker,
         "amount": str(intent.amount),
@@ -127,6 +138,9 @@ def _intent_record(intent: Intent) -> dict[str, JsonValue]:
         "approved_by": list(intent.approved_by),
         "note": intent.note,
     }
+    approval = {"buyer": intent.buyer, "nonce": intent.nonce, "digest": intent.digest}
+    record.update({name: value for name, value in approval.items() if value})  # у платежа их нет
+    return record
 
 
 def _intent_from(payload: Mapping[str, Any]) -> Intent:
@@ -144,9 +158,67 @@ def _intent_from(payload: Mapping[str, Any]) -> Intent:
             tuple(str(position) for position in payload.get("positions") or ()),
             tuple(str(person) for person in payload.get("approved_by") or ()),
             str(payload.get("note") or ""),
+            str(payload.get("buyer") or ""),
+            str(payload.get("nonce") or ""),
+            str(payload.get("digest") or ""),
         )
     except (KeyError, InvalidOperation, ValueError) as exc:
         raise _broken(f"намерение не читается: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class Kassa:
+    """Чьи деньги двигает процесс: магазин и касса ЮKassa — номер и режим из ответа `GET /me`.
+
+    Сервер MCP номера и режима кассы не сообщает: у такой кассы они `None`, и сверка с журналом
+    видит только магазин и то, что номер и режим неизвестны.
+    """
+
+    shop: str
+    account_id: str | None = None
+    test: bool | None = None
+
+    @classmethod
+    def of(cls, shop: str, server_info: Mapping[str, Any]) -> Kassa:
+        """Касса из `serverInfo` подключения: API ЮKassa кладёт туда `account_id` и `test` из `GET /me`."""
+        account, test = server_info.get("account_id"), server_info.get("test")
+        return cls(
+            shop,
+            None if account is None or str(account) == "" else str(account),
+            test if isinstance(test, bool) else None,
+        )
+
+    @classmethod
+    def from_record(cls, payload: Mapping[str, Any]) -> Kassa:
+        account, test = payload.get("account_id"), payload.get("test")
+        return cls(
+            str(payload.get("shop", "")),
+            None if account is None else str(account),
+            test if isinstance(test, bool) else None,
+        )
+
+    def record(self) -> dict[str, JsonValue]:
+        return {"shop": self.shop, "account_id": self.account_id, "test": self.test}
+
+    def label(self) -> str:
+        """«магазин flowers, касса 100500, тестовый режим» — для сообщений человеку."""
+        account = f"касса {self.account_id}" if self.account_id else "номер кассы неизвестен"
+        mode = {True: "тестовый режим", False: "боевой режим", None: "режим неизвестен"}[self.test]
+        return f"магазин {self.shop}, {account}, {mode}"
+
+
+def _foreign(bound: Kassa, current: Kassa) -> GatewayError:
+    """Отказ, когда журнал привязан к одной кассе, а процесс подключён к другой."""
+    why = "журнал ведёт деньги одной кассы"
+    if bound.test is True and current.test is False:
+        why = "тестовый журнал не двигает боевые деньги"
+    elif bound.test is False and current.test is True:
+        why = "боевой журнал не двигает тестовые деньги"
+    return GatewayError(
+        "KASSA_MISMATCH",
+        f"журнал привязан к кассе «{bound.label()}», а подключена «{current.label()}»: {why}. "
+        "Деньги по этому журналу стоят, чтения работают; для этой кассы заведите свой файл журнала",
+    )
 
 
 def _amount(row: Row) -> Decimal | None:
@@ -234,23 +306,65 @@ class Ledger:
     """Денежные операции заказов: одна в работе на заказ, с неизвестным исходом — новых нет.
 
     С журналом (`journal` и часы `clock`) каждый шаг пишется в журнал до того, как случится.
+    `kassa` — касса, через которую процесс двигает деньги: с журналом она сверяется до каждой операции.
     """
 
     operations: dict[str, list[Operation]] = field(default_factory=dict)
     journal: Journal | None = None
     clock: Callable[[], datetime] | None = None
+    kassa: Kassa | None = None
+    _bound: Kassa | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.journal is not None and self.clock is None:
             raise GatewayError("NO_CLOCK", "журналу операций нужны часы: время приходит параметром")
 
+    def bound(self) -> Kassa | None:
+        """К какой кассе привязан журнал: первая запись `journal.bound`; None — ещё ни к какой."""
+        if self._bound is None and self.journal is not None:
+            first = next((e for e in self.journal.entries(BOUND_REF) if e.kind == BOUND), None)
+            self._bound = None if first is None else Kassa.from_record(first.payload)
+        return self._bound
+
+    def check_kassa(self) -> None:
+        """Касса процесса против кассы журнала: чужая — `KASSA_MISMATCH`, денег нет, чтения идут."""
+        bound = self.bound()
+        if bound is not None and self.kassa is not None and bound != self.kassa:
+            raise _foreign(bound, self.kassa)
+
+    def _bind(self) -> None:
+        """Перед денежной операцией: первая привязывает журнал к кассе, следующие сверяются с ней."""
+        if self.journal is None or self.clock is None:
+            return
+        if self.kassa is None:
+            if self.journal.exclusive:
+                raise GatewayError(
+                    "NO_KASSA",
+                    "журнал в файле ведёт деньги одной кассы, а процесс не назвал свою — деньги стоят",
+                )
+            return
+        self.check_kassa()
+        if self.bound() is None:
+            self.journal.append(BOUND, BOUND_REF, self.kassa.record(), now=self.clock())
+            self.journal.commit()
+            self._bound = self.kassa
+
+    def note(self, kind: str, ref: str, payload: dict[str, JsonValue]) -> None:
+        """Запись в журнал не о движении денег — например, отказ в возврате; без журнала — ничего."""
+        if kind.startswith(MONEY) or kind == BOUND:
+            raise GatewayError("BAD_KIND", f"запись {kind} пишет только сам шлюз")
+        if self.journal is None or self.clock is None:
+            return
+        self.journal.append(kind, ref, payload, now=self.clock())
+        self.journal.commit()
+
     @classmethod
-    def restore(cls, journal: Journal, clock: Callable[[], datetime]) -> Ledger:
+    def restore(cls, journal: Journal, clock: Callable[[], datetime], kassa: Kassa | None = None) -> Ledger:
         """Операции из журнала после перезапуска процесса; журнал сначала проверяется целиком."""
         problems = journal.verify()
         if problems:
             raise _broken("; ".join(problems[:3]))
-        ledger = cls(journal=journal, clock=clock)
+        ledger = cls(journal=journal, clock=clock, kassa=kassa)
         by_key: dict[str, Operation] = {}
         for entry in journal.entries():
             if not entry.kind.startswith(MONEY):
@@ -293,6 +407,7 @@ class Ledger:
         return tuple(self.operations.get(order, []))
 
     def begin(self, order: str, intent: Intent) -> Operation:
+        self._bind()
         if self.busy(order):
             raise GatewayError(
                 "ORDER_BUSY", "по заказу есть операция в пути, с неизвестным исходом или на решении владельца"

@@ -24,29 +24,45 @@
 
 Кто подтвердил возврат, пишется в намерение операции в журнале. Позиции возврата пишутся и в его
 описание в ЮKassa: даже без нашего журнала по `get_refunds` видно, что уже возвращено.
+
+Одобрение (`approve`) привязано к тому, что люди одобрили: отпечаток SHA-256 заказа, платежа, суммы,
+позиций, признака расчёта в чеке возврата и того, что по платежу уже вернули. Оно живёт
+`approval_minutes` из shop.yaml и годится на один возврат: его номер пишется в намерение операции.
+Перед отправкой код считает отпечаток заново по свежим данным ЮKassa. Изменилось хоть что-то —
+`APPROVAL_STALE`, срок вышел — `APPROVAL_EXPIRED`, номер уже был — `APPROVAL_USED`, одобрения
+без отпечатка — `APPROVAL_UNBOUND`. Каждый такой отказ — запись `refund.refused` в журнале.
+
+Суточные потолки `daily_total`, `daily_count`, `daily_per_buyer` считаются по операциям шлюза, а их
+после перезапуска поднимает журнал. В счёт идут возвраты, которые ушли или могли уйти: неизвестный
+исход — тоже потрачено. День — по часам магазина. Сверх потолка агент возврат не отправляет:
+владелец делает его в личном кабинете ЮKassa. Отказ тоже пишется в журнал.
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
-from collections.abc import Iterable, Mapping
+import secrets
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
-from poruchenie.canonical import JsonValue
+from poruchenie.canonical import JsonValue, canonical_json
 from poruchenie.gateway import GatewayError, Intent, Ledger, Operation, Resolution, refusal, send, settle
 from poruchenie.mcp import Caller, Outcome, fetch_all
-from poruchenie.money import CURRENCY, ZERO, format_amount
+from poruchenie.money import CURRENCY, KOPECK, ZERO, format_amount
 from poruchenie.pricing import PricedCart
 from poruchenie.receipt import (
+    PAYMENT_MODE,
     Customer,
     Handover,
     ReceiptError,
     assert_receipt_matches,
     build_receipt,
     closes_prepayment,
+    handover_of,
 )
 from poruchenie.shop import RefundPolicy, Shop
 
@@ -55,6 +71,24 @@ DESCRIPTION_LIMIT = 250  # description в схеме create_refund
 LATE_REASON_LIMIT = 100  # причина после срока в описании; целиком она в журнале
 # «Возврат по поручению M-… (sku,sku,delivery): …» — позиции возврата видны и в самой ЮKassa.
 POSITIONS = re.compile(r"Возврат по поручению (\S+) \(([^)]*)\)")
+APPROVAL_DOMAIN = b"poruchenie/refund-approval/v1\n"  # отпечаток одобрения не совпадёт с другим хешем
+REFUSED = "refund.refused"  # запись журнала: отказ одобрения или суточного потолка
+NOTED = frozenset(
+    {
+        "APPROVAL_UNBOUND",
+        "APPROVAL_USED",
+        "APPROVAL_EXPIRED",
+        "APPROVAL_STALE",
+        "REFUND_DAILY_COUNT",
+        "REFUND_DAILY_TOTAL",
+        "REFUND_DAILY_BUYER",
+    }
+)
+MODES = {
+    PAYMENT_MODE["later"]: "предоплата — товар ещё не передан",
+    PAYMENT_MODE["at_payment"]: "полный расчёт — товар передан",
+}
+CABINET = "агент такой возврат не отправит — вернуть деньги можно в личном кабинете ЮKassa"
 
 Status = Literal["done", "searching", "owner", "refused"]
 Row = Mapping[str, Any]
@@ -86,17 +120,100 @@ class Selection:
         return (*sorted(self.skus), *((DELIVERY,) if self.delivery else ()))
 
 
+def _names(positions: Iterable[str]) -> str:
+    return ", ".join("доставка" if position == DELIVERY else position for position in positions)
+
+
+def _quoted(positions: Sequence[str]) -> str:
+    return f"«{_names(positions)}»" if positions else "нет"
+
+
+def _rub(value: Decimal) -> str:
+    """Сумма до копейки для отпечатка: 350.0 из списка и 350.00 из журнала — одна и та же сумма."""
+    return format_amount(value.quantize(KOPECK))
+
+
+@dataclass(frozen=True)
+class Effect:
+    """Что именно сделает возврат — то, что одобряют люди; по этим полям считается отпечаток.
+
+    Изменилось хоть одно поле — одобряли другой возврат: другую сумму или позиции, другой признак
+    расчёта в чеке возврата или при другом остатке по платежу.
+    """
+
+    order: str
+    payment_id: str
+    amount: Decimal
+    positions: tuple[str, ...]
+    payment_mode: str  # признак расчёта в чеке возврата: full_prepayment или full_payment
+    refunded: Decimal  # сколько по платежу уже вернули или возвращают
+    returned: tuple[str, ...]  # какие позиции уже вернули или возвращают
+
+    def record(self) -> dict[str, JsonValue]:
+        return {
+            "order": self.order,
+            "payment_id": self.payment_id,
+            "amount": _rub(self.amount),
+            "positions": list(self.positions),
+            "payment_mode": self.payment_mode,
+            "refunded": _rub(self.refunded),
+            "returned": list(self.returned),
+        }
+
+    @property
+    def digest(self) -> str:
+        """Отпечаток: SHA-256 канонического JSON полей. Тот же возврат — тот же отпечаток."""
+        return "sha256:" + hashlib.sha256(APPROVAL_DOMAIN + canonical_json(self.record())).hexdigest()
+
+    def changes(self, now: Effect) -> list[str]:
+        """Что изменилось после одобрения — словами владельца."""
+        found = []
+        if (self.order, self.payment_id) != (now.order, now.payment_id):
+            found.append(
+                f"одобряли возврат по заказу {self.order} (платёж {self.payment_id}), "
+                f"а нажат по заказу {now.order} (платёж {now.payment_id})"
+            )
+        if (self.amount, self.positions) != (now.amount, now.positions):
+            found.append(
+                f"одобряли возврат {_quoted(self.positions)} на {format_amount(self.amount)} ₽, "
+                f"а нажат {_quoted(now.positions)} на {format_amount(now.amount)} ₽"
+            )
+        if self.payment_mode != now.payment_mode:
+            was, became = MODES.get(self.payment_mode, "?"), MODES.get(now.payment_mode, "?")
+            found.append(f"признак расчёта в чеке возврата был «{was}», стал «{became}»")
+        if _rub(self.refunded) != _rub(now.refunded):
+            was, became = _rub(self.refunded), _rub(now.refunded)
+            found.append(f"по платежу уже вернули {became} ₽, а при одобрении — {was} ₽")
+        if self.returned != now.returned:
+            was, became = _quoted(self.returned), _quoted(now.returned)
+            found.append(f"уже возвращённые позиции: при одобрении {was}, сейчас {became}")
+        return found
+
+
 @dataclass(frozen=True)
 class Approval:
-    """Кто из людей разрешил возврат и, если срок магазина прошёл, почему всё же возвращаем."""
+    """Кто из людей разрешил возврат, какой именно и до какого времени (`approve`).
+
+    `effect` — что одобрили, `nonce` — одноразовый номер, `issued_at`/`expires_at` — срок. Одобрение
+    без них (`Approval(("владелец",))`) годится для `check_policy`, но денег не двигает: `refund`
+    отказывает с `APPROVAL_UNBOUND`. Если срок магазина прошёл — `late_reason`, почему всё же возвращаем.
+    """
 
     by: tuple[str, ...]
     late_reason: str = ""
+    effect: Effect | None = None
+    issued_at: datetime | None = None
+    expires_at: datetime | None = None
+    nonce: str = ""
 
     @property
     def people(self) -> tuple[str, ...]:
         """Разные люди, без пустых имён и повторов: один человек дважды — это не двое."""
         return tuple(dict.fromkeys(name.strip() for name in self.by if name.strip()))
+
+    @property
+    def digest(self) -> str:
+        return self.effect.digest if self.effect is not None else ""
 
 
 @dataclass(frozen=True)
@@ -273,31 +390,162 @@ def check_policy(
         )
 
 
+def check_approval(
+    approval: Approval, ledger: Ledger, *, minutes: int, now: datetime, utc_offset_hours: int = 0
+) -> None:
+    """Одобрение привязано к возврату, не истекло и ещё не двигало денег. Отпечаток — в `_check`."""
+    issued, expires = approval.issued_at, approval.expires_at
+    if approval.effect is None or not approval.nonce or issued is None or expires is None:
+        raise RefundError(
+            "APPROVAL_UNBOUND",
+            "одобрение не привязано к возврату: в нём нет отпечатка суммы и позиций, срока или номера. "
+            "Подтвердите возврат в карточке заказа",
+        )
+    if any(op.intent.nonce == approval.nonce for ops in ledger.operations.values() for op in ops):
+        raise RefundError(
+            "APPROVAL_USED",
+            "по этому одобрению возврат уже отправляли: одно одобрение — один возврат. "
+            "Для нового возврата подтвердите его заново",
+        )
+    deadline = min(expires, issued + timedelta(minutes=minutes))
+    if not issued <= now <= deadline:
+        zone = timezone(timedelta(hours=utc_offset_hours))
+        raise RefundError(
+            "APPROVAL_EXPIRED",
+            f"одобрение действовало с {issued.astimezone(zone):%H:%M} "
+            f"до {deadline.astimezone(zone):%H:%M} ({minutes} мин по правилам магазина), "
+            f"а сейчас {now.astimezone(zone):%H:%M}. Подтвердите возврат заново",
+        )
+
+
+def refunds_today(ledger: Ledger, *, now: datetime, utc_offset_hours: int) -> list[Intent]:
+    """Возвраты агента за день магазина по его часам, которые ушли или могли уйти.
+
+    Не в счёт только `failed` — возврата точно нет; неизвестный исход и решение владельца — потрачено.
+    Операции шлюза после перезапуска поднимает журнал, поэтому потолок помнит день и через перезапуск.
+    """
+    zone = timezone(timedelta(hours=utc_offset_hours))
+    today = now.astimezone(zone).date()
+    return [
+        op.intent
+        for ops in ledger.operations.values()
+        for op in ops
+        if op.intent.kind == "refund"
+        and op.state != "failed"
+        and op.intent.sent_at.astimezone(zone).date() == today
+    ]
+
+
+def check_caps(policy: RefundPolicy, today: Sequence[Intent], *, amount: Decimal, buyer: str) -> None:
+    """Суточные потолки возвратов агента: на магазин — штуки и рубли, на покупателя — штуки."""
+    if len(today) >= policy.daily_count:
+        raise RefundError(
+            "REFUND_DAILY_COUNT",
+            f"возвратов агента за сегодня по часам магазина уже {len(today)} из {policy.daily_count} "
+            f"(policy.refund.daily_count): {CABINET}",
+        )
+    spent = sum((intent.amount for intent in today), start=ZERO)
+    if spent + amount > policy.daily_total:
+        raise RefundError(
+            "REFUND_DAILY_TOTAL",
+            f"возвраты агента за сегодня — {format_amount(spent)} ₽, с этим выйдет "
+            f"{format_amount(spent + amount)} ₽, а потолок дня — {format_amount(policy.daily_total)} ₽ "
+            f"(policy.refund.daily_total): {CABINET}",
+        )
+    same = sum(1 for intent in today if buyer and intent.buyer == buyer)
+    if same >= policy.daily_per_buyer:
+        raise RefundError(
+            "REFUND_DAILY_BUYER",
+            f"возвратов этому покупателю за сегодня уже {same} из {policy.daily_per_buyer} "
+            f"(policy.refund.daily_per_buyer): {CABINET}",
+        )
+
+
+def buyer_key(ledger: Ledger, customer: Customer) -> str:
+    """Покупатель для потолка: контакт из чека. В журнал идёт отпечаток HMAC, а не почта или телефон."""
+    contact = customer.email or customer.phone or ""
+    if ledger.journal is not None:
+        return ledger.journal.fingerprint("buyer", contact)
+    normalized = " ".join(contact.casefold().split())  # без журнала отпечаток живёт только в памяти
+    return "sha256:" + hashlib.sha256(f"buyer\n{normalized}".encode()).hexdigest()
+
+
 def _already(positions: frozenset[str], selection: Selection) -> None:
     again = positions & set(selection.positions)
     if again:
-        names = ", ".join("доставка" if position == DELIVERY else position for position in sorted(again))
-        raise RefundError("ALREADY_REFUNDED", f"эти позиции уже возвращены: {names}")
+        raise RefundError("ALREADY_REFUNDED", f"эти позиции уже возвращены: {_names(sorted(again))}")
+
+
+def _effect(
+    order: str,
+    payment_id: str,
+    *,
+    cart: PricedCart,
+    selection: Selection,
+    handover: Handover | None,
+    payment: Row,
+    refunds: Sequence[Row],
+    operations: Sequence[Operation],
+) -> Effect:
+    """Возврат по свежим данным: сумма и позиции из заказа, признак расчёта, что уже вернули."""
+    left = refundable(payment, refunds, operations)
+    return Effect(
+        order,
+        payment_id,
+        refund_amount(cart, selection),
+        selection.positions,
+        PAYMENT_MODE[handover or handover_of(cart)],
+        (_value(payment) or ZERO) - left,
+        tuple(sorted(refunded_positions(operations, payment_id, refunds))),
+    )
 
 
 @dataclass(frozen=True)
 class _Press:
-    """Одно нажатие «Вернуть»: что, на сколько, кем и когда."""
+    """Одно нажатие «Вернуть»: что, на сколько, кем, кому и когда."""
 
     order: str
     payment_id: str
+    cart: PricedCart
     selection: Selection
     amount: Decimal
+    handover: Handover | None
+    buyer: str
     approval: Approval
     now: datetime
 
 
-def _check(caller: Caller, ledger: Ledger, press: _Press, policy: RefundPolicy) -> None:
-    """До денег: заказ свободен, позиции не возвращены, платёж оплачен, остаток есть, правила соблюдены."""
-    if ledger.busy(press.order):
+def _ready(
+    ledger: Ledger,
+    *,
+    order: str,
+    payment_id: str,
+    selection: Selection,
+    approval: Approval,
+    now: datetime,
+    shop: Shop,
+) -> None:
+    """Без вызовов, до любого чтения: заказ свободен, одобрение годно, свои возвраты позиций не трогали.
+
+    Второе нажатие получает отказ здесь же — сбой сети на чтении его не подменит другим отказом.
+    """
+    if ledger.busy(order):
         raise RefundError("ORDER_BUSY", "по заказу уже идёт операция с деньгами — дождитесь её исхода")
+    check_approval(
+        approval,
+        ledger,
+        minutes=shop.policy.refund.approval_minutes,
+        now=now,
+        utc_offset_hours=shop.utc_offset_hours,
+    )
+    _already(refunded_positions(ledger.of(order), payment_id), selection)
+
+
+def _check(caller: Caller, ledger: Ledger, press: _Press, shop: Shop) -> Effect:
+    """После `_ready`, по свежим данным ЮKassa: платёж оплачен, позиции не возвращены, остаток есть,
+    одобряли именно этот возврат, потолки дня и правила магазина соблюдены."""
+    policy = shop.policy.refund
     operations = ledger.of(press.order)
-    _already(refunded_positions(operations, press.payment_id), press.selection)
     payment = caller.call("get_payment", {"id": press.payment_id})
     if not payment.ok or payment.result is None:
         raise RefundError("PAYMENT_UNREAD", "статус платежа не прочитан — возврат не отправлен")
@@ -313,6 +561,26 @@ def _check(caller: Caller, ledger: Ledger, press: _Press, policy: RefundPolicy) 
             "OVER_REFUND",
             f"к возврату осталось {format_amount(left)} ₽, а выбрано на {format_amount(press.amount)} ₽",
         )
+    effect = _effect(
+        press.order,
+        press.payment_id,
+        cart=press.cart,
+        selection=press.selection,
+        handover=press.handover,
+        payment=payment.result,
+        refunds=listing.items,
+        operations=operations,
+    )
+    approved = press.approval.effect
+    if approved is None or approved.digest != effect.digest:
+        changed = "; ".join(approved.changes(effect) if approved is not None else []) or "возврат изменился"
+        raise RefundError(
+            "APPROVAL_STALE",
+            f"одобрение устарело: {changed}. Люди одобряли другой возврат — "
+            "откройте карточку заказа и подтвердите заново",
+        )
+    today = refunds_today(ledger, now=press.now, utc_offset_hours=shop.utc_offset_hours)
+    check_caps(policy, today, amount=press.amount, buyer=press.buyer)
     total = _value(payment.result) or ZERO
     check_policy(
         policy,
@@ -322,6 +590,7 @@ def _check(caller: Caller, ledger: Ledger, press: _Press, policy: RefundPolicy) 
         approval=press.approval,
         now=press.now,
     )
+    return effect
 
 
 def _server_refusal(outcome: Outcome) -> str:
@@ -445,6 +714,49 @@ def handed_over_already(caller: Caller, payment_id: str) -> Handover | None:
     return "at_payment" if closed else None
 
 
+def approve(
+    caller: Caller,
+    ledger: Ledger,
+    *,
+    order: str,
+    payment_id: str,
+    cart: PricedCart,
+    selection: Selection,
+    shop: Shop,
+    by: Sequence[str],
+    now: datetime,
+    late_reason: str = "",
+    handover: Handover | None = None,
+) -> Approval:
+    """Люди одобрили ровно этот возврат — по свежим данным ЮKassa, как их видит карточка заказа.
+
+    Отпечаток берёт заказ, платёж, сумму, позиции, признак расчёта в чеке возврата и что по платежу
+    уже вернули. Одобрение живёт `approval_minutes` из shop.yaml и годится на один возврат.
+    Правила магазина (второй человек, срок кнопки) проверяет сам возврат: одобрение их не обходит.
+    """
+    refund_amount(cart, selection)  # пустой или чужой выбор одобрить нельзя — до чтений
+    if handover is None:
+        handover = handed_over_already(caller, payment_id)
+    payment = caller.call("get_payment", {"id": payment_id})
+    if not payment.ok or payment.result is None:
+        raise RefundError("PAYMENT_UNREAD", "статус платежа не прочитан — одобрять нечего")
+    listing = fetch_all(caller, "get_refunds", {"payment_id": payment_id})
+    if not listing.complete:
+        raise RefundError("REFUNDS_UNREAD", "список возвратов прочитан не целиком — остаток не посчитать")
+    effect = _effect(
+        order,
+        payment_id,
+        cart=cart,
+        selection=selection,
+        handover=handover,
+        payment=payment.result,
+        refunds=listing.items,
+        operations=ledger.of(order),
+    )
+    expires = now + timedelta(minutes=shop.policy.refund.approval_minutes)
+    return Approval(tuple(by), late_reason, effect, now, expires, secrets.token_hex(16))
+
+
 def refund(
     caller: Caller,
     ledger: Ledger,
@@ -463,19 +775,30 @@ def refund(
 ) -> RefundResult:
     """Нажатие «Вернуть» в карточке заказа. Деньги уходят один раз; каждый отказ — с кодом и текстом.
 
-    `approval` — кто из людей подтвердил возврат; модель и переписка человеком не считаются.
+    `approval` — одобрение людей из `approve`: оно привязано к этому возврату, живёт недолго и годится
+    один раз; модель и переписка человеком не считаются.
     `handover="at_payment"` — товар передан и второй чек выбит: чек возврата с полным расчётом.
     """
+    amount = ZERO
     try:
         amount = refund_amount(cart, selection)
-        if handover is None:
-            handover = handed_over_already(caller, payment_id)
         if proposed is not None and proposed != amount:
             raise RefundError(
                 "AMOUNT_MISMATCH",
                 f"по позициям заказа возврат {format_amount(amount)} ₽, "
                 f"а предложено {format_amount(proposed)} ₽",
             )
+        _ready(
+            ledger,
+            order=order,
+            payment_id=payment_id,
+            selection=selection,
+            approval=approval,
+            now=now,
+            shop=shop,
+        )
+        if handover is None:
+            handover = handed_over_already(caller, payment_id)
         args = refund_arguments(
             order,
             payment_id,
@@ -487,8 +810,9 @@ def refund(
             late_reason=approval.late_reason,
             handover=handover,
         )
-        press = _Press(order, payment_id, selection, amount, approval, now)
-        _check(caller, ledger, press, shop.policy.refund)
+        buyer = buyer_key(ledger, customer)
+        press = _Press(order, payment_id, cart, selection, amount, handover, buyer, approval, now)
+        effect = _check(caller, ledger, press, shop)
         intent = Intent(
             "refund",
             order,
@@ -498,9 +822,23 @@ def refund(
             selection.positions,
             approval.people,
             note=approval.late_reason.strip(),  # причина после срока — в журнал целиком
+            buyer=buyer,
+            nonce=approval.nonce,
+            digest=effect.digest,
         )
         operation = ledger.begin(order, intent)
     except (RefundError, ReceiptError, GatewayError) as exc:
+        if exc.code in NOTED:
+            note: dict[str, JsonValue] = {
+                "code": exc.code,
+                "detail": exc.detail,
+                "amount": format_amount(amount),
+                "positions": list(selection.positions),
+                "approved_by": list(approval.people),
+                "nonce": approval.nonce,
+                "digest": approval.digest,
+            }
+            ledger.note(REFUSED, order, note)
         return RefundResult("refused", proposed if proposed is not None else ZERO, exc.detail, exc.code)
     sent = send(caller, ledger, operation, args, now=now)
     if sent.status == "created":

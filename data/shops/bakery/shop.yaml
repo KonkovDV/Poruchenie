@@ -38,6 +38,10 @@ policy:
   refund:
     days: 1
     second_approver_from: "5000.00"
+    approval_minutes: 15
+    daily_total: "15000.00"  # возвраты агента за день магазина; больше — в кабинете ЮKassa
+    daily_count: 20
+    daily_per_buyer: 3
   quiet_hours:
     start: "21:00"
     end: "07:00"

@@ -22,6 +22,7 @@ from poruchenie.refund import (
     RefundError,
     RefundResult,
     Selection,
+    approve,
     check_policy,
     follow_up,
     order_card,
@@ -70,10 +71,28 @@ class Stand:
             customer=BUYER,
             shop=SHOP,
             reason="курьер опоздал",
-            approval=OWNER,
+            approval=self.approval(selection),
             now=self.clock.now(),
             proposed=proposed,
         )
+
+    def approval(self, selection: Selection, late_reason: str = "") -> Approval:
+        """Владелец одобрил ровно этот возврат по карточке заказа — сейчас, по свежим данным ЮKassa."""
+        try:
+            return approve(
+                self.client,
+                self.ledger,
+                order=self.order,
+                payment_id=self.payment_id,
+                cart=self.cart,
+                selection=selection,
+                shop=SHOP,
+                by=OWNER.by,
+                now=self.clock.now(),
+                late_reason=late_reason,
+            )
+        except RefundError:
+            return OWNER  # пустой или чужой выбор не одобрить: отказ назовёт сам возврат, до вызовов
 
     def refunds(self) -> list[Mapping[str, Any]]:
         """Все возвраты платежа на сервере — после задержки списка."""
@@ -346,7 +365,9 @@ def test_late_refund_goes_with_the_reason_in_yookassa() -> None:
         customer=BUYER,
         shop=SHOP,
         reason="курьер опоздал",
-        approval=Approval(("владелец",), late_reason="претензия пришла позже, курьер подтвердил опоздание"),
+        approval=stand.approval(
+            Selection(delivery=True), late_reason="претензия пришла позже, курьер подтвердил опоздание"
+        ),
         now=stand.clock.now(),
     )
     assert result.status == "done"

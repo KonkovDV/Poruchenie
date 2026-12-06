@@ -16,6 +16,11 @@
 - ни одна позиция заказа не возвращена дважды, возвраты по платежу не больше платежа;
 - «Оплачено» сказано только при зарегистрированном чеке;
 - открытых операций не осталось, а шлюз, поднятый из журнала, совпадает с живым.
+
+Одобрение возврата владелец даёт по карточке заказа без сбоев сети: оно читает ту же правду сервера,
+что и возврат, но не тратит случайных чисел — прогон с тем же зерном повторяет сбои один в один.
+Суточные потолки возвратов в прогоне сняты: тысячи заказов одного покупателя — не день магазина,
+потолки проверяют тесты `tests/test_refund_approval.py`.
 """
 
 from __future__ import annotations
@@ -26,7 +31,7 @@ import secrets
 import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -40,19 +45,20 @@ from poruchenie.mcp_schema import MONEY_TOOLS
 from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport
 from poruchenie.pricing import CartItem, PricedCart, PricingError, price_cart
 from poruchenie.receipt import Customer, payment_arguments
-from poruchenie.refund import Approval, RefundResult, Selection, refund
+from poruchenie.refund import Approval, RefundError, RefundResult, Selection, approve, refund
 from poruchenie.shop import Shop, load_shop
 from poruchenie.watch import PaymentWatch, run_once
 
 SHOP_DIR = Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers"
 BUYER = Customer(email="buyer@example.com")
 # Возврат подтверждают двое: в прогоне бывают заказы дороже порога второго подтверждающего.
-APPROVAL = Approval(("владелец", "управляющий"))
+APPROVERS = ("владелец", "управляющий")
 SEARCH_EVERY = 5  # с между поисками после потерянного ответа
 ATTEMPTS = 4  # столько раз агент или владелец пробуют снова, если операции точно не было
 WATCH_STEPS = 5000  # предохранитель: наблюдение за одним платежом не бесконечно
 MARKER = re.compile(r"M-[0-9A-F]{10}")
-SECOND_PRESS_REFUSALS = frozenset({"ORDER_BUSY", "ALREADY_REFUNDED", "OVER_REFUND"})
+# Второе нажатие с тем же одобрением: деньги в пути, позиции уже вернули или одобрение потрачено.
+SECOND_PRESS_REFUSALS = frozenset({"ORDER_BUSY", "ALREADY_REFUNDED", "OVER_REFUND", "APPROVAL_USED"})
 
 Say = Callable[[str], None]
 
@@ -77,6 +83,13 @@ class Mix:
     double_press: float = 0.3  # владелец нажал «Вернуть» дважды
     second_refund: float = 0.3  # потом вернул ещё одну позицию
     crash: float = 0.08  # процесс упал сразу после денежного вызова
+
+
+def without_daily_caps(shop: Shop) -> Shop:
+    """Магазин без суточных потолков возвратов: прогон проверяет деньги при сбоях, а не потолки."""
+    many = 10**9
+    refund = replace(shop.policy.refund, daily_total=Decimal(many), daily_count=many, daily_per_buyer=many)
+    return replace(shop, policy=replace(shop.policy, refund=refund))
 
 
 class Crash(Exception):  # noqa: N818 — так в прогоне выглядит падение процесса
@@ -171,9 +184,12 @@ class _Run:
         self.transport = ChaosTransport(self.simulator, faults, self.rng)
         self.client = McpClient(self.transport, sleep=self.clock.advance)
         self.client.connect()
+        # Карточка заказа у владельца: та же правда сервера, но без сбоев и без случайных чисел.
+        self.cabinet = McpClient(SimulatorTransport(self.simulator), sleep=lambda _: None)
+        self.cabinet.connect()
         self.journal = Journal(sqlite3.connect(":memory:"), secrets.token_bytes(32))
         self.ledger = Ledger(journal=self.journal, clock=self.clock.now)
-        self.shop: Shop = load_shop(SHOP_DIR)
+        self.shop: Shop = without_daily_caps(load_shop(SHOP_DIR))
         self.skus = sorted(sku for sku, product in self.shop.catalog.items() if product.stock != 0)
         self.report = ChaosReport(orders, seed)
 
@@ -279,7 +295,28 @@ class _Run:
 
     # --- возврат -------------------------------------------------------------------------------
 
-    def _press(self, order: _Order, selection: Selection, *, crash: bool = True) -> RefundResult:
+    def _approve(self, order: _Order, selection: Selection) -> Approval:
+        """Двое одобряют возврат по карточке заказа; не собралось — одобрения нет, возврат откажет."""
+        assert order.payment_id is not None  # noqa: S101 — возврат только по созданному платежу
+        try:
+            return approve(
+                self.cabinet,
+                self.ledger,
+                order=order.marker,
+                payment_id=order.payment_id,
+                cart=order.cart,
+                selection=selection,
+                shop=self.shop,
+                by=APPROVERS,
+                now=self.clock.now(),
+            )
+        except RefundError as exc:
+            self.report.problems.append(f"{order.marker}: одобрение не собрано — {exc.detail}")
+            return Approval(APPROVERS)
+
+    def _press(
+        self, order: _Order, selection: Selection, approval: Approval, *, crash: bool = True
+    ) -> RefundResult:
         """Нажатие «Вернуть»; бывает, процесс падает сразу после денежного вызова."""
         assert order.payment_id is not None  # noqa: S101 — возврат только по созданному платежу
         caller = self._caller() if crash else self.client
@@ -294,7 +331,7 @@ class _Run:
                 customer=BUYER,
                 shop=self.shop,
                 reason="хаос-прогон",
-                approval=APPROVAL,
+                approval=approval,
                 now=self.clock.now(),
             )
         except Crash:
@@ -306,9 +343,10 @@ class _Run:
     def _refund(self, order: _Order, selection: Selection) -> None:
         double = self.rng.random() < self.mix.double_press
         for attempt in range(ATTEMPTS):
-            result = self._press(order, selection)
+            approval = self._approve(order, selection)  # каждая попытка — новое одобрение
+            result = self._press(order, selection, approval)
             if double and attempt == 0 and result.status in ("searching", "done"):
-                second = self._press(order, selection, crash=False)
+                second = self._press(order, selection, approval, crash=False)  # то же одобрение
                 if second.status == "refused" and second.code in SECOND_PRESS_REFUSALS:
                     self.report.second_press_refused += 1
                 else:

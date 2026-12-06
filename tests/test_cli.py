@@ -60,6 +60,25 @@ def test_check_shop_names_a_broken_model_section(tmp_path: Path, capsys: pytest.
     assert "llm.daily_rub" in capsys.readouterr().out
 
 
+def test_check_shop_shows_refund_approval_and_daily_caps(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["check-shop", str(SHOPS / "flowers")]) == 0
+    out = capsys.readouterr().out
+    assert "с 10000.00 ₽ по заказу — двое; одобрение — 15 мин и на один возврат" in out
+    assert "потолки возвратов агента за день: 10 шт. и 30000.00 ₽ на магазин, 3 шт. на покупателя" in out
+    assert "(платформа 100 шт., 300000.00 ₽, 10 шт.); сверх — только в кабинете ЮKassa" in out
+    shop = tmp_path / "loose-refunds"
+    shop.mkdir()
+    source = (SHOPS / "flowers" / "shop.yaml").read_text(encoding="utf-8")
+    (shop / "shop.yaml").write_text(source.replace("daily_count: 10 ", "daily_count: 500 "), encoding="utf-8")
+    (shop / "catalog.csv").write_text(
+        (SHOPS / "flowers" / "catalog.csv").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    assert main(["check-shop", str(shop)]) == 1
+    assert "policy.refund.daily_count: нужно число от 1 до 100, а не 500" in capsys.readouterr().out
+
+
 def test_both_demo_shops_pass() -> None:
     assert main(["check-shop", str(SHOPS / "flowers"), str(SHOPS / "bakery")]) == 0
 

@@ -211,3 +211,49 @@ def test_bad_requisites_are_named(tmp_path: Path, seller: str, problem: str) -> 
     with pytest.raises(ShopConfigError) as err:
         load_shop(write_shop(tmp_path, text, GOOD_CSV))
     assert any(p.startswith(problem) for p in err.value.problems), err.value.problems
+
+
+def test_refund_approval_and_daily_caps_have_sensible_defaults(tmp_path: Path) -> None:
+    refund = load_shop(write_shop(tmp_path, GOOD_YAML, GOOD_CSV)).policy.refund
+    assert (refund.approval_minutes, refund.daily_count, refund.daily_per_buyer) == (15, 10, 3)
+    assert refund.daily_total == Decimal("30000.00")  # по умолчанию — потолок одного заказа
+    flowers, bakery = (load_shop(SHOPS / name).policy.refund for name in ("flowers", "bakery"))
+    assert (flowers.approval_minutes, flowers.daily_count, flowers.daily_per_buyer) == (15, 10, 3)
+    assert (flowers.daily_total, bakery.daily_total, bakery.daily_count) == (
+        Decimal("30000.00"),
+        Decimal("15000.00"),
+        20,
+    )
+
+
+def test_refund_caps_can_only_tighten_platform_limits(tmp_path: Path) -> None:
+    minutes = PLATFORM.max_refund_approval_minutes + 1
+    count, per_buyer = PLATFORM.max_daily_refunds + 1, PLATFORM.max_daily_refunds_per_buyer + 1
+    loose = GOOD_YAML.replace(
+        "policy:\n",
+        f'policy:\n  refund: {{approval_minutes: {minutes}, daily_total: "300000.01", '
+        f"daily_count: {count}, daily_per_buyer: {per_buyer}}}\n",
+    )
+    with pytest.raises(ShopConfigError) as err:
+        load_shop(write_shop(tmp_path, loose, GOOD_CSV))
+    text = " | ".join(err.value.problems)
+    assert "policy.refund.approval_minutes: нужно число от 1 до 60" in text
+    assert "policy.refund.daily_total: больше потолка платформы 300000.00" in text
+    assert "policy.refund.daily_count: нужно число от 1 до 100" in text
+    assert "policy.refund.daily_per_buyer: нужно число от 1 до 10" in text
+
+
+@pytest.mark.parametrize(
+    ("refund", "problem"),
+    [
+        ("{daily_count: 2, daily_per_buyer: 3}", "policy.refund.daily_per_buyer: не больше daily_count (2)"),
+        ('{daily_total: "0"}', "policy.refund.daily_total:"),
+        ("{approval_minutes: 0}", "policy.refund.approval_minutes: нужно число от 1 до 60"),
+        ("{daily_count: много}", "policy.refund.daily_count: нужно целое число"),
+    ],
+)
+def test_bad_refund_caps_are_named(tmp_path: Path, refund: str, problem: str) -> None:
+    text = GOOD_YAML.replace("policy:\n", f"policy:\n  refund: {refund}\n")
+    with pytest.raises(ShopConfigError) as err:
+        load_shop(write_shop(tmp_path, text, GOOD_CSV))
+    assert any(p.startswith(problem) for p in err.value.problems), err.value.problems

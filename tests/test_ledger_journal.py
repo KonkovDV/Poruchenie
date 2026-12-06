@@ -17,13 +17,13 @@ from poruchenie.mcp import Caller, McpClient, Outcome
 from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport
 from poruchenie.pricing import CartItem, price_cart
 from poruchenie.receipt import Customer, payment_arguments
-from poruchenie.refund import Approval, RefundResult, Selection, follow_up, refund
+from poruchenie.refund import Approval, RefundResult, Selection, approve, follow_up, refund
 from poruchenie.shop import load_shop
 
 SHOP = load_shop(Path(__file__).resolve().parents[1] / "data" / "shops" / "flowers")
 BUYER = Customer(email="buyer@example.com")
 KEY = b"k" * 32
-OWNER = Approval(("владелец",))
+OWNER = ("владелец",)
 
 
 class Crash(Exception):  # noqa: N818 — так в тесте выглядит падение процесса
@@ -79,7 +79,21 @@ class Stand:
             customer=BUYER,
             shop=SHOP,
             reason="курьер опоздал",
-            approval=OWNER,
+            approval=self.approval(selection),
+            now=self.clock.now(),
+        )
+
+    def approval(self, selection: Selection) -> Approval:
+        """Владелец одобрил ровно этот возврат по карточке заказа — сейчас, по свежим данным ЮKassa."""
+        return approve(
+            self.client,
+            self.ledger,
+            order=self.order,
+            payment_id=self.payment_id,
+            cart=self.cart,
+            selection=selection,
+            shop=SHOP,
+            by=OWNER,
             now=self.clock.now(),
         )
 
@@ -235,6 +249,17 @@ def test_refund_by_positions_works_after_restart(tmp_path: Path) -> None:
     assert (recalled.doc, recalled.status) == (confirmed.doc, "confirmed")
     cart = cart_from_document(recalled.doc)
     assert cart == stand.cart
+    approval = approve(  # владелец одобряет возврат по той же корзине из журнала
+        stand.client,
+        stand.ledger,
+        order=stand.order,
+        payment_id=stand.payment_id,
+        cart=cart,
+        selection=Selection(delivery=True),
+        shop=SHOP,
+        by=OWNER,
+        now=stand.clock.now(),
+    )
     result = refund(
         stand.client,
         stand.ledger,
@@ -245,7 +270,7 @@ def test_refund_by_positions_works_after_restart(tmp_path: Path) -> None:
         customer=BUYER,
         shop=SHOP,
         reason="курьер опоздал",
-        approval=OWNER,
+        approval=approval,
         now=stand.clock.now(),
     )
     assert (result.status, result.amount) == ("done", Decimal("350.00"))
