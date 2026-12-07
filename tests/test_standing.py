@@ -13,6 +13,7 @@ import pytest
 
 from poruchenie import standing
 from poruchenie.standing import Plan, Repeat, Standing, Terms, heard, plan, plan_days
+from poruchenie.telegram import STOP_DATA
 from tests.test_telegram import BUYER, DELIVERY, STAFF, Stand
 
 WEEKLY = "букет до 3000 к утру, жена любит пионы, и потом каждую пятницу на месяц"
@@ -189,6 +190,28 @@ def test_stop_ends_the_standing_mandate_and_nothing_is_charged_later() -> None:
     assert len(stand.simulator.truth_payments()) == 1
     stopped = [e.payload for e in stand.journal.entries() if e.kind == "standing.stopped"]
     assert stopped == [{"mandate": mandate, "reason": "revoked", "by": "buyer", "quote": "стоп"}]
+
+
+def test_the_stop_button_under_the_reminder_stops_charges_in_one_press() -> None:
+    """Отказ так же прост, как согласие: кнопка «Остановить» под напоминанием, и списания нет."""
+    stand = Stand()
+    mandate = _subscribed(stand)
+    due = _due(stand)
+    _at(stand, due - timedelta(hours=23))
+    notice = stand.telegram.chats[BUYER][-1]
+    assert "нажмите «Остановить» или напишите «стоп»" in notice["text"]
+    replies = stand.click(notice)
+    assert (
+        replies[0]["text"] == f"Постоянное поручение {mandate} остановлено: списаний по нему больше не будет."
+    )
+    _at(stand, due + timedelta(minutes=1))
+    assert len(stand.simulator.truth_payments()) == 1
+    stopped = [e.payload for e in stand.journal.entries() if e.kind == "standing.stopped"]
+    assert stopped == [
+        {"mandate": mandate, "reason": "revoked", "by": "buyer", "quote": "кнопка «Остановить»"}
+    ]
+    again = stand.click(notice, STOP_DATA)  # кнопку бот уже снял; нажатие старой копии ничего не ломает
+    assert again[-1]["text"] == "Действующих постоянных поручений нет — списывать нечего."
 
 
 def test_after_a_restart_the_book_comes_from_the_journal_and_the_contact_from_its_file(

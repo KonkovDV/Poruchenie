@@ -103,6 +103,7 @@ GREET_COMMANDS = frozenset({"start", "help"})
 STAFF_COMMANDS = frozenset({"resume", "reply", "stock", "restock"})
 CONFIRM_DATA = "ok:"  # данные кнопки «Подтверждаю»: ok:<номер поручения>
 SIM_DATA = "sim:"  # данные кнопки оплаты на симуляторе: sim:<номер платежа>
+STOP_DATA = "standing:stop"  # кнопка «Остановить» под напоминанием о списании по постоянному поручению
 REVOKE_DATA = {CANCEL_SUBSCRIPTION: "revoke:subscription", UNLINK_CARD: "revoke:card"}
 # Цвет кнопок (Bot API 9.4, поле `style`): согласие — зелёное, отзыв карты и подписки — красное.
 # Старые приложения Telegram покажут обычные кнопки: смысл несёт текст, а не цвет.
@@ -786,6 +787,10 @@ class TelegramBot:
         if data.startswith(SIM_DATA):
             self._simulate(chat, data.removeprefix(SIM_DATA))
             return
+        if data == STOP_DATA:
+            if not self._stop_standing(chat.id, dialog.buyer, f"кнопка «{standing.STOP_BUTTON}»", by="buyer"):
+                self._send(chat.id, "Действующих постоянных поручений нет — списывать нечего.")
+            return
         if data.startswith(CONFIRM_DATA):
             reply = dialog.press(CONFIRM, mandate=data.removeprefix(CONFIRM_DATA) or None)
         elif data in REVOKE_BUTTON:
@@ -1126,6 +1131,7 @@ class TelegramBot:
             self._alarm_buyer,
             self._watch_autopay,
             self._sheet_of_buyer,
+            notice=self._notice,
         )
         self.book.tick(now, tools)
 
@@ -1140,6 +1146,12 @@ class TelegramBot:
     def _tell(self, buyer: str, text: str) -> bool:
         chat_id = self._chat_of(buyer)
         return chat_id is not None and self._send(chat_id, text) is not None
+
+    def _notice(self, buyer: str, text: str) -> bool:
+        """Напоминание о списании с кнопкой «Остановить»: отказ — одним нажатием, как и согласие."""
+        chat_id = self._chat_of(buyer)
+        button = {"text": standing.STOP_BUTTON, "callback_data": STOP_DATA}
+        return chat_id is not None and self._send(chat_id, text, {"inline_keyboard": [[button]]}) is not None
 
     def _sheet_of_buyer(self, buyer: str, payment_id: str, text: str) -> None:
         chat_id = self._chat_of(buyer)

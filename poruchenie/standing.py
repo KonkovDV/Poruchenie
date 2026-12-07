@@ -137,6 +137,10 @@ def offer_text(repeat: Repeat) -> str:
     )
 
 
+STOP_BUTTON = "Остановить"
+STOP_BUTTON_HOW = f"нажмите «{STOP_BUTTON}» или напишите «стоп»"
+
+
 @dataclass(frozen=True)
 class Repeat:
     """Повтор из слов покупателя: день недели доставки (0 — понедельник; None — «каждую неделю»)."""
@@ -383,6 +387,9 @@ class Tools:
     alarm: Callable[[str, str], None]
     watch: Callable[[str, Expected, str], None] | None = None
     staff: Callable[[str, str, str], None] | None = None  # лист заказа: покупатель, платёж, текст
+    # Напоминание с кнопкой «Остановить» (ст. 16.1 п. 4.2 ЗоЗПП: отказ от подписки — так же просто, как
+    # согласие); без него напоминание уходит через `tell`, и отказ — словом «стоп».
+    notice: Callable[[str, str], bool] | None = None
 
 
 class Book:
@@ -582,9 +589,10 @@ class Book:
         text = (
             f"Напоминание по постоянному поручению {standing.id}: {when} спишу "
             f"{display_rub(standing.amount)} — {self._label(standing, delivery)}. "
-            "Если пора остановиться, напишите «стоп» — и списаний больше не будет."
+            f"Если пора остановиться, {STOP_BUTTON_HOW if tools.notice else 'напишите «стоп»'} — и "
+            "списаний больше не будет."
         )
-        if tools.tell(standing.buyer, text):
+        if (tools.notice or tools.tell)(standing.buyer, text):
             moment: dict[str, JsonValue] = {
                 "delivery": delivery,
                 "at": now.isoformat(timespec="seconds"),
