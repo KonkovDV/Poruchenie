@@ -41,6 +41,10 @@ Handover = Literal["at_payment", "later"]
 PAYMENT_MODE: dict[Handover, str] = {"at_payment": "full_payment", "later": "full_prepayment"}
 # Доставка и самовывоз: товар получают после оплаты, поэтому первый чек — предоплата.
 HANDOVER: dict[Fulfillment, Handover] = {"delivery": "later", "pickup": "later"}
+# Чек предоплаты несёт расчётную ставку НДС, чек полного расчёта — обычную (54-ФЗ, тег 1199;
+# коды ЮKassa): 10% → 10/110, 20% → 20/120, 5% → 5/105, 7% → 7/107, 22% → 22/122. «Без НДС» и 0% — те же.
+PREPAID_VAT: dict[int, int] = {3: 5, 4: 6, 7: 9, 8: 10, 11: 12}
+SETTLED_VAT: dict[int, int] = {calculated: rate for rate, calculated in PREPAID_VAT.items()}
 
 
 class ReceiptError(ValueError):
@@ -89,6 +93,10 @@ def _item(
         raise ReceiptError("ZERO_PRICE", f"«{title}»: цена позиции в чеке должна быть больше нуля")
     if vat_code not in VAT_CODES:
         raise ReceiptError("BAD_VAT", f"«{title}»: ставка НДС {vat_code} вне справочника 1–12")
+    if mode == PAYMENT_MODE["later"]:
+        vat_code = PREPAID_VAT.get(vat_code, vat_code)
+    elif mode == PAYMENT_MODE["at_payment"]:
+        vat_code = SETTLED_VAT.get(vat_code, vat_code)
     return {
         "description": _title(title),
         "quantity": qty,

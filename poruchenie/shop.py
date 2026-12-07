@@ -27,6 +27,10 @@ Kind = Literal["commodity", "service"]
 KINDS: tuple[Kind, ...] = ("commodity", "service")
 # Коды ставок НДС из справочника ЮKassa для чека (vat_code).
 VAT_CODES = frozenset(range(1, 13))
+# Расчётные ставки 10/110, 20/120, 5/105, 7/107, 22/122: их ставит сам чек предоплаты, в каталоге — обычная.
+CALCULATED_VAT = frozenset({5, 6, 9, 10, 12})
+# Системы налогообложения для чека: 4 — ЕНВД, отменён с 2021 года, чек с ним не пробить.
+TAX_SYSTEMS = {1: "ОСН", 2: "УСН «доходы»", 3: "УСН «доходы минус расходы»", 5: "ЕСХН", 6: "патент"}
 SKU_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,47}$")
 SHOP_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
@@ -357,9 +361,30 @@ def _composition(raw: str | None) -> tuple[str, ...] | None:
 
 
 def _vat(raw: object, where: str, problems: _Problems) -> int:
+    if raw is None or raw == "":
+        problems.add(where, "укажите код ставки НДС: 1 — без НДС, 2 — 0%, 3 — 10%, 7 — 5%, 8 — 7%, 11 — 22%")
+        return 1
     code = _int(raw, where, problems, 1, 12)
     if code not in VAT_CODES:
         problems.add(where, f"код ставки НДС {code} не из справочника ЮKassa (1–12)")
+    elif code in CALCULATED_VAT:
+        problems.add(
+            where, f"код {code} — расчётная ставка: укажите обычную, расчётную чек предоплаты ставит сам"
+        )
+    elif code == 4:  # noqa: PLR2004 — код 20% из справочника ЮKassa
+        problems.add(where, "код 4 — НДС 20%: с 1 января 2026 года основная ставка 22%, её код — 11")
+    return code
+
+
+def _tax_system(raw: object, problems: _Problems) -> int:
+    where = "seller.tax_system_code"
+    if raw is None or raw == "":
+        known = ", ".join(f"{code} — {name}" for code, name in TAX_SYSTEMS.items())
+        problems.add(where, f"укажите систему налогообложения для чека: {known}")
+        return 1
+    code = _int(raw, where, problems, 1, 6)
+    if code not in TAX_SYSTEMS:
+        problems.add(where, f"{code} — ЕНВД, его отменили с 2021 года: укажите действующую систему")
     return code
 
 
@@ -437,7 +462,7 @@ def build_shop(data: Mapping[str, Any], catalog: dict[str, Product], problems: _
         free_from=None
         if free_from_raw in (None, "")
         else _amount(free_from_raw, "delivery.free_from", problems),
-        vat_code=_vat(delivery_raw.get("vat_code", 1), "delivery.vat_code", problems),
+        vat_code=_vat(delivery_raw.get("vat_code"), "delivery.vat_code", problems),
     )
     token_env = str(mcp_raw.get("token_env", ""))
     own_env = token_env_for(shop_id)
@@ -538,7 +563,7 @@ def _seller(raw: Mapping[str, Any], problems: _Problems) -> Seller:
         urls[name] = url
     return Seller(
         name=str(raw.get("name", "")),
-        tax_system_code=_int(raw.get("tax_system_code", 1), "seller.tax_system_code", problems, 1, 6),
+        tax_system_code=_tax_system(raw.get("tax_system_code"), problems),
         ogrn=ogrn,
         inn=inn,
         address=" ".join(str(raw.get("address") or "").split()),

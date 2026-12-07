@@ -279,3 +279,23 @@ def test_bad_refund_caps_are_named(tmp_path: Path, refund: str, problem: str) ->
     with pytest.raises(ShopConfigError) as err:
         load_shop(write_shop(tmp_path, text, GOOD_CSV))
     assert any(p.startswith(problem) for p in err.value.problems), err.value.problems
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "problem"),
+    [
+        ("tax_system_code: 2}", "tax_system_code: 4}", "seller.tax_system_code: 4 — ЕНВД"),
+        (", tax_system_code: 2}", "}", "seller.tax_system_code: укажите систему налогообложения"),
+        ("vat_code: 1}", "vat_code: 12}", "delivery.vat_code: код 12 — расчётная ставка"),
+        ("vat_code: 1}", "vat_code: 4}", "delivery.vat_code: код 4 — НДС 20%"),
+        (", vat_code: 1}", "}", "delivery.vat_code: укажите код ставки НДС"),
+    ],
+)
+def test_tax_system_and_vat_rate_are_explicit_and_current(
+    tmp_path: Path, old: str, new: str, problem: str
+) -> None:
+    text = GOOD_YAML.replace(old, new)
+    assert text != GOOD_YAML
+    with pytest.raises(ShopConfigError) as err:
+        load_shop(write_shop(tmp_path, text, GOOD_CSV))
+    assert any(p.startswith(problem) for p in err.value.problems), err.value.problems

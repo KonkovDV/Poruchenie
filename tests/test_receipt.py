@@ -243,3 +243,25 @@ def test_gateway_id_from_the_shop_goes_into_the_payment() -> None:
     assert "gateway_id" not in payment_arguments("M-1A2B3C4D5E", cart, BUYER, FLOWERS)
     split = replace(FLOWERS, mcp=replace(FLOWERS.mcp, gateway_id="gw-0001"))
     assert payment_arguments("M-1A2B3C4D5E", cart, BUYER, split)["gateway_id"] == "gw-0001"
+
+
+@pytest.mark.parametrize(("rate", "calculated"), [(11, 12), (3, 5), (7, 9), (8, 10), (4, 6), (1, 1), (2, 2)])
+def test_prepayment_receipt_carries_the_calculated_vat_rate_and_settlement_the_plain_one(
+    rate: int, calculated: int
+) -> None:
+    cart = price_cart(FLOWERS, [CartItem("peony-7", 1)])
+    assert cart.delivery is not None
+    cart = replace(
+        cart,
+        lines=tuple(replace(line, vat_code=rate) for line in cart.lines),
+        delivery=replace(cart.delivery, vat_code=rate),
+    )
+    first = receipt_items(cart)  # доставка: товар передадут после оплаты — предоплата
+    assert {(i["payment_mode"], i["vat_code"]) for i in first} == {("full_prepayment", calculated)}
+    second = settlement_receipt("pay-1", first, BUYER, tax_system_code=1)["items"]
+    assert isinstance(second, list)
+    assert {(i["payment_mode"], i["vat_code"]) for i in second if isinstance(i, dict)} == {
+        ("full_payment", rate)
+    }
+    handed = receipt_items(cart, handover="at_payment")  # чек возврата после передачи — обычная ставка
+    assert {i["vat_code"] for i in handed} == {rate}
