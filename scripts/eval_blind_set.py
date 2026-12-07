@@ -80,6 +80,7 @@ def ask(model: str, prompt: str, key: str) -> str:
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.9,
+        "provider": {"data_collection": "deny", "zdr": True},  # только провайдеры без хранения реплик
     }
     request = urllib.request.Request(
         URL,

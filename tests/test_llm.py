@@ -2,7 +2,7 @@ import json
 import socket
 import threading
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -437,6 +437,27 @@ def test_config_reads_prices_and_budget() -> None:
         ({"budget": {"on_exhausted": "nobody"}}, "on_exhausted"),
         ({"price_per_1m": {"input": "0.001"}}, "price_per_1m.input"),
         ({"daily_rub": "0"}, "daily_rub"),
+        (
+            {
+                "provider": "openai",
+                "model": "m",
+                "key_env": KEY_ENV,
+                "base_url": "https://openrouter.ai/api/v1",
+            },
+            "data_collection: deny, zdr: true",
+        ),
+        (
+            {
+                "provider": "openai",
+                "model": "m",
+                "key_env": KEY_ENV,
+                "base_url": "https://openrouter.ai/api/v1",
+            }
+            | {"routing": {"data_collection": "deny"}},
+            "data_collection: deny, zdr: true",
+        ),
+        ({"provider": "openai", "model": "m", "routing": {"sort": "price"}}, "routing.sort"),
+        ({"provider": "openai", "model": "m", "routing": "deny"}, "llm.routing"),
     ],
 )
 def test_bad_config_names_the_field(data: dict[str, Any], where: str) -> None:
@@ -465,3 +486,16 @@ def test_bad_config_names_the_field(data: dict[str, Any], where: str) -> None:
 def test_known_provider_key_goes_only_to_its_host(data: dict[str, str]) -> None:
     with pytest.raises(LlmConfigError):
         load_llm_config(data)
+
+
+def test_openrouter_goes_only_to_providers_that_keep_nothing(fake: FakeProvider) -> None:
+    """Маршрут OpenRouter уходит в каждом запросе: провайдер без нулевого хранения реплик не получит."""
+    config = load_llm_config(
+        {"provider": "openai", "model": "m", "base_url": "https://openrouter.ai/api/v1", "key_env": KEY_ENV}
+        | {"routing": {"data_collection": "deny", "zdr": True}}
+    )
+    assert config.provider.routing == {"data_collection": "deny", "zdr": True}
+    routed = replace(config.provider, base_url=fake.url)
+    fake.replies.append(Reply(body=completion("Здравствуйте!")))
+    LlmClient(routed, environ={KEY_ENV: "k-test"}).complete(conversation())
+    assert fake.requests[0][2]["provider"] == {"data_collection": "deny", "zdr": True}

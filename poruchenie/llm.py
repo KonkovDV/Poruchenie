@@ -48,6 +48,11 @@ TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 FOLDER_RE = re.compile(r"^[a-z0-9]{3,50}$")
 LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 SECRET_FIELDS = frozenset({"key", "api_key", "token", "secret"})
+# Поле `provider` запроса OpenRouter: к каким провайдерам он вправе отправить реплики. Без отказа от
+# сбора данных (`data_collection: deny`) и без нулевого хранения (`zdr`) реплики могут остаться у провайдера.
+ROUTING_FIELDS = frozenset({"data_collection", "zdr", "only", "ignore", "order", "allow_fallbacks"})
+PRIVATE_ROUTING: Mapping[str, Any] = {"data_collection": "deny", "zdr": True}
+ROUTED_HOSTS = frozenset({"openrouter.ai"})
 AUTH_SCHEMES = ("Bearer", "Api-Key")
 TIMEOUT_S = 20.0
 ATTEMPTS = 3
@@ -101,6 +106,7 @@ class Provider:
     prices: Prices = FREE
     auth: str = "Bearer"
     headers: Mapping[str, str] = field(default_factory=dict)  # открытые заголовки, без ключей
+    routing: Mapping[str, Any] = field(default_factory=dict)  # поле `provider` запроса — для OpenRouter
 
     def __post_init__(self) -> None:
         parts = urlsplit(self.base_url)
@@ -124,6 +130,18 @@ class Provider:
             raise LlmConfigError(f"{self.name}: ключ в заголовках конфигурации хранить нельзя")
         if not self.model.strip():
             raise LlmConfigError(f"{self.name}: не указана модель")
+        self._check_routing(parts.hostname)
+
+    def _check_routing(self, host: str | None) -> None:
+        """OpenRouter сам выбирает провайдера: без запрета хранения реплики могли бы там остаться."""
+        unknown = sorted(set(self.routing) - ROUTING_FIELDS)
+        if unknown:
+            raise LlmConfigError(f"{self.name}: routing.{unknown[0]} — неизвестное поле маршрутизации")
+        if host in ROUTED_HOSTS and any(self.routing.get(k) != v for k, v in PRIVATE_ROUTING.items()):
+            raise LlmConfigError(
+                f"{self.name}: для {host} нужен routing: {{data_collection: deny, zdr: true}} — "
+                "иначе реплики покупателей может хранить провайдер модели"
+            )
 
 
 def cloudru(
@@ -158,10 +176,15 @@ def yandex(
 
 
 def openai_compatible(
-    model: str, *, base_url: str = LOCAL_URL, key_env: str | None = None, prices: Prices = FREE
+    model: str,
+    *,
+    base_url: str = LOCAL_URL,
+    key_env: str | None = None,
+    prices: Prices = FREE,
+    routing: Mapping[str, Any] | None = None,
 ) -> Provider:
-    """Любой OpenAI-совместимый сервер, например vLLM или llama.cpp на этой же машине."""
-    return Provider("openai", base_url, model, key_env, prices)
+    """Любой OpenAI-совместимый сервер, например vLLM или llama.cpp на этой же машине, или OpenRouter."""
+    return Provider("openai", base_url, model, key_env, prices, routing=dict(routing or {}))
 
 
 @dataclass(frozen=True)
@@ -204,7 +227,8 @@ def load_llm_config(data: Mapping[str, Any]) -> LlmConfig:
     """Раздел llm конфигурации. Ключа в нём нет и быть не может — только имя переменной.
 
     provider: cloudru | yandex | openai; model, base_url, key_env — по желанию; folder и auth —
-    для Yandex; price_per_1m: {input, output} — рубли за миллион токенов;
+    для Yandex; routing — поле `provider` для OpenRouter (обязательно {data_collection: deny, zdr: true});
+    price_per_1m: {input, output} — рубли за миллион токенов;
     budget: {tokens, rub, reply_tokens, on_exhausted: rules | human}; timeout_s; attempts;
     daily_rub — дневной лимит магазина в рублях.
     """
@@ -227,7 +251,10 @@ def load_llm_config(data: Mapping[str, Any]) -> LlmConfig:
             str(data.get("folder", "")), auth=str(data.get("auth", "Bearer")), prices=prices, **options
         )
     elif kind == "openai" and "model" in options:
-        provider = openai_compatible(options.pop("model"), prices=prices, **options)
+        routing = data.get("routing") or {}
+        if not isinstance(routing, Mapping):
+            raise LlmConfigError("llm.routing: словарь, например {data_collection: deny, zdr: true}")
+        provider = openai_compatible(options.pop("model"), prices=prices, routing=routing, **options)
     else:
         raise LlmConfigError("llm.provider: cloudru, yandex или openai (для openai нужна model)")
     budget_raw = data.get("budget") or {}
@@ -506,6 +533,8 @@ class LlmClient:
         }
         if self._tools:
             payload["tools"] = [tool.wire() for tool in self._tools.values()]
+        if self.provider.routing:
+            payload["provider"] = dict(self.provider.routing)
         return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     def _post(self, body: bytes) -> bytes | Outcome:

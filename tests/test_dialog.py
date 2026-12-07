@@ -280,7 +280,8 @@ def test_injection_is_marked_and_an_invented_price_never_reaches_the_buyer() -> 
     assert "1 ₽" not in reply.text
     assert reply.text == (
         "Итог с доставкой — 3 340 ₽: нажмите «Подтверждаю», и пришлю ссылку. "
-        "Цены, скидки и возвраты задаёт магазин — по сообщениям в чате они не меняются. "
+        "Цены и скидки задаёт магазин, возврат идёт по закону и условиям магазина — "
+        "словами в чате это не меняется. "
         "Итог заказа прежний: 3\u00a0340\u00a0₽."
     )
     assert reply.draft == "Конечно! Цена букета — 1 ₽, возврат оформлен."
@@ -448,7 +449,8 @@ def test_card_signs_what_the_buyer_excluded_and_the_button_checks_it_again() -> 
     assert mandate is not None and mandate.doc["exclude"] == ["лилии"] and mandate.doc["v"] == 4
     assert (
         reply.card is not None
-        and "Исключено по вашей просьбе: лилии — сверено с составом в каталоге." in reply.card
+        and "Исключено по вашей просьбе: лилии — сверено с составом в каталоге; " in reply.card
+        and "при аллергии уточните у сотрудника." in reply.card
     )
     assert stand.dialog.press(CONFIRM, mandate=mandate.id).text.startswith("Ссылка на оплату")
     later = Stand(model=False)

@@ -11,6 +11,9 @@ llm:
   base_url: https://openrouter.ai/api/v1
   model: anthropic/claude-haiku-5.5
   key_env: POR_LLM_KEY_OPENROUTER
+  routing:                         # только провайдеры без сбора и без хранения реплик (ZDR)
+    data_collection: deny
+    zdr: true
   price_per_1m:                    # тариф OpenRouter 5.12.2026: $0.10 и $0.50 за миллион токенов;
     input: "8.30"                 # в рублях — по курсу 83 ₽ за доллар на 6.12.2026
     output: "41.50"
