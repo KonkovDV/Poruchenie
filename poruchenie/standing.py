@@ -49,7 +49,7 @@ from poruchenie.canonical import JsonValue
 from poruchenie.checker import verify_total
 from poruchenie.gateway import GatewayError, Intent, Ledger, send
 from poruchenie.journal import Journal
-from poruchenie.mandate import Mandate, MandateError, Receiving, describe, recall
+from poruchenie.mandate import Mandate, MandateError, Receiving, describe, order_sheet, recall
 from poruchenie.mcp import Caller
 from poruchenie.money import display_rub, format_amount
 from poruchenie.pricing import PricedCart, cart_from_document
@@ -294,9 +294,14 @@ class Contacts:
             raw = json.loads(path.read_text(encoding="utf-8"))
             self._data = {str(key): dict(value) for key, value in raw.items() if isinstance(value, dict)}
 
-    def put(self, mandate: str, customer: Customer) -> None:
+    def put(self, mandate: str, customer: Customer, address: str | None = None) -> None:
         self._data[mandate] = {k: str(v) for k, v in customer.to_json().items()}
+        if address:
+            self._data[mandate]["address"] = address  # куда везти следующие доставки — для листа заказа
         self._save()
+
+    def address(self, mandate: str) -> str | None:
+        return self._data.get(mandate, {}).get("address")
 
     def get(self, mandate: str) -> Customer | None:
         found = self._data.get(mandate)
@@ -333,6 +338,7 @@ class Tools:
     tell: Callable[[str, str], bool]
     alarm: Callable[[str, str], None]
     watch: Callable[[str, Expected, str], None] | None = None
+    staff: Callable[[str, str, str], None] | None = None  # лист заказа: покупатель, платёж, текст
 
 
 class Book:
@@ -392,7 +398,12 @@ class Book:
     # --- начало, пауза, отказ ---------------------------------------------------------------
 
     def start(
-        self, mandate: Mandate, payment: Mapping[str, Any] | None, contact: Customer | None, now: datetime
+        self,
+        mandate: Mandate,
+        payment: Mapping[str, Any] | None,
+        contact: Customer | None,
+        now: datetime,
+        address: str | None = None,
     ) -> tuple[str, str | None]:
         """Первая доставка оплачена и чек сверен: поручение начинает действовать.
 
@@ -418,7 +429,7 @@ class Book:
         standing = self._started(mandate.id, method)
         if standing is None:  # pragma: no cover — поручение только что записано в журнал тем же процессом
             return "", None
-        self.contacts.put(mandate.id, contact)
+        self.contacts.put(mandate.id, contact, address)
         return f"Постоянное поручение {mandate.id} действует. {self._next_text(standing)}", None
 
     def _next_text(self, standing: Standing) -> str:
@@ -582,6 +593,20 @@ class Book:
         self, standing: Standing, delivery: int, payment_id: str, now: datetime, tools: Tools
     ) -> None:
         self._log(standing, "standing.charged", {"delivery": delivery, "payment": payment_id}, now)
+        if tools.staff is not None:
+            contact = self.contacts.get(standing.id)
+            head = (
+                f"Оплачена {self._label(standing, delivery)} по постоянному поручению {standing.id} "
+                f"на {display_rub(standing.amount)} — собрать и передать:"
+            )
+            sheet = order_sheet(
+                standing.mandate.doc,
+                head=head,
+                address=self.contacts.address(standing.id),
+                phone=contact.phone if contact is not None else None,
+                day=standing.terms.days[delivery],
+            )
+            tools.staff(standing.buyer, payment_id, sheet)
         tools.tell(
             standing.buyer,
             f"Списано {display_rub(standing.amount)} по постоянному поручению {standing.id}: "

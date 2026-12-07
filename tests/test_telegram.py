@@ -30,7 +30,7 @@ from poruchenie import handoff, standing, telegram
 from poruchenie.__main__ import main
 from poruchenie.demo_dialog import PICKED, PROPOSED, showcase_script
 from poruchenie.dialog import CONFIRM, TOOLS, Dialog
-from poruchenie.gateway import BOUND, BOUND_REF, MONEY, Kassa
+from poruchenie.gateway import BOUND, BOUND_REF, MONEY, Kassa, Ledger
 from poruchenie.journal import Journal, open_file
 from poruchenie.llm import Prices
 from poruchenie.llm_sim import ScriptedModel, Use
@@ -300,6 +300,7 @@ class Stand:
             log=self.logs.append,
             sleep=self.sleeps.append,
             book=standing.Book.restore(self.journal, standing.Contacts(self.contacts)),
+            ledger=Ledger.restore(self.journal, self.clock.now),  # как в бою: операции — из журнала
         )
         assert self.bot.start() == BOT_NAME
         return self.bot
@@ -1101,3 +1102,42 @@ def test_the_last_bouquet_goes_to_the_first_confirm_in_telegram() -> None:
     [late] = stand.click(second, chat=BUYER + 1)
     assert late["text"].startswith("Пока вы подтверждали, товар разобрали: «Букет из 7 розовых пионов»")
     assert len(stand.simulator.truth_payments()) == 1
+
+
+# --- лист заказа и перезапуск ----------------------------------------------------------------
+
+
+def _sheets(stand: Stand) -> list[str]:
+    return [text for text in stand.texts(STAFF) if text.startswith("Оплачен заказ")]
+
+
+def test_staff_get_the_order_sheet_once_when_money_arrives() -> None:
+    stand = Stand()
+    card = stand.order()
+    [link] = stand.click(card)
+    stand.click(link)  # покупатель платит
+    stand.wait(120, until=lambda: bool(_paid(stand.texts())))
+    [sheet] = _sheets(stand)  # одно поступление денег — один лист, и после «Оплачено» второго нет
+    assert "• «Букет из 7 розовых пионов» × 1" in sheet
+    assert "ул. Садовая, д. 5" in sheet and f"/reply {BUYER} текст" in sheet
+    assert "buyer@example.com" not in sheet  # почта нужна для чека, сотрудникам — нет
+
+
+def test_link_paid_after_a_restart_is_still_paid_sheeted_and_not_repeated() -> None:
+    stand = Stand()
+    card = stand.order()
+    stand.click(card)  # ссылка ушла покупателю
+    [payment] = stand.simulator.truth_payments()
+    stand.restart()  # разговоры пропали, а ссылка у покупателя жива
+    assert any("снова под наблюдением после перезапуска" in line for line in stand.logs)
+    stand.simulator.pay(payment["id"])
+    stand.wait(120, until=lambda: bool(_paid(stand.texts())))
+    assert _paid(stand.texts()), "покупатель узнал «Оплачено» и без разговора в памяти"
+    [sheet] = _sheets(stand)
+    assert "адреса у бота нет: уточните у покупателя" in sheet  # адрес жил в разговоре, документ — отпечатком
+    assert [e.kind for e in stand.journal.entries()].count("dialog.paid") == 1
+    paid_said = stand.texts().count(_paid(stand.texts())[-1])
+    stand.restart()  # ещё один перезапуск: «Оплачено» и лист заказа не повторяются
+    stand.wait(120)
+    assert stand.texts().count(_paid(stand.texts())[-1]) == paid_said
+    assert len(_sheets(stand)) == 1

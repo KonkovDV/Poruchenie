@@ -173,6 +173,37 @@ def issue(
     return Mandate(doc=doc, signature=key.sign(doc))
 
 
+def order_sheet(
+    doc: dict[str, JsonValue],
+    *,
+    head: str,
+    address: str | None = None,
+    phone: str | None = None,
+    day: date | None = None,
+) -> str:
+    """Лист заказа для сотрудников: что собрать, когда и куда отдать, без чего, кому звонить.
+
+    Всё — из подписанного документа, кроме адреса и телефона: документ хранит адрес только отпечатком,
+    а сам адрес знает разговор. `day` — день повторной доставки постоянного поручения.
+    """
+    items = doc.get("items")
+    lines = [head]
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict):
+            lines.append(f"• «{item.get('title')}» × {item.get('qty')}")
+    receiving = Receiving.from_document(doc.get("receiving"))
+    if receiving is not None:
+        receiving = replace(receiving, day=day) if day is not None else receiving
+        unknown = " — адреса у бота нет: уточните у покупателя" if receiving.way == "delivery" else ""
+        lines.append(f"{receiving.label().capitalize()}{f' — {address}' if address else unknown}.")
+    excluded = doc.get("exclude")
+    if isinstance(excluded, list) and excluded:
+        lines.append("Без: " + ", ".join(str(item) for item in excluded) + ".")
+    if phone:
+        lines.append(f"Телефон покупателя: {phone}.")
+    return "\n".join(lines)
+
+
 def exclusions(mandate: Mandate) -> tuple[str, ...]:
     """Что покупатель исключил — из подписанного документа; поручения версий 1–2 этого не знают."""
     raw = mandate.doc.get("exclude")

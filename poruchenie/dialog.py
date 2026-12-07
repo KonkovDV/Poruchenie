@@ -63,6 +63,7 @@ from poruchenie.mandate import (
     confirm,
     exclusions,
     issue,
+    order_sheet,
     record,
 )
 from poruchenie.mcp import Caller
@@ -653,6 +654,24 @@ class Dialog:
                 },
                 now=self.clock(),
             )
+
+    def order_sheet(self) -> str | None:
+        """Лист заказа сотрудникам, когда деньги пришли; None — подтверждённого поручения нет."""
+        mandate = self.mandate
+        if mandate is None or mandate.status != "confirmed":
+            return None
+        phones = self.conversation.vault.values("phone")
+        return order_sheet(
+            mandate.doc,
+            head=f"Оплачен заказ {mandate.id} на {display_rub(Decimal(mandate.total))} — собрать и передать:",
+            address=self._address(),
+            phone=phones[-1] if phones else None,
+        )
+
+    @property
+    def address(self) -> str | None:
+        """Адрес доставки словами покупателя — для листа заказа и повторных доставок."""
+        return self._address()
 
     def wants_new_order(self, text: str) -> bool:
         """Заказ оплачен, а покупатель называет товары, бюджет или просит новый заказ — это уже другой заказ.

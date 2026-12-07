@@ -147,6 +147,11 @@ def test_weekly_order_saves_the_card_reminds_and_charges_within_the_signed_limit
     # Второго списания той же доставки нет: следующий ход часов ждёт напоминания о третьей.
     _at(stand, due + timedelta(hours=1))
     assert len(stand.simulator.truth_payments()) == 2
+    # Сотрудники получают лист на каждую оплаченную доставку: день — этой доставки, адрес — из первой.
+    first_sheet, second_sheet = [t for t in stand.texts(STAFF) if t.startswith("Оплачен")]
+    assert first_sheet.startswith(f"Оплачен заказ {mandate} на 3\xa0340\xa0₽")
+    assert second_sheet.startswith(f"Оплачена доставка 2 из 4 (18.12) по постоянному поручению {mandate}")
+    assert "Доставка 18.12" in second_sheet and "ул. Садовая, д. 5" in second_sheet
 
 
 def test_bank_decline_pauses_without_retry_and_continue_resumes_from_the_next_delivery() -> None:
