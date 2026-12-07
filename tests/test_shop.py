@@ -8,9 +8,11 @@ from poruchenie.shop import (
     DEFAULT_MCP_URL,
     PLATFORM,
     ShopConfigError,
+    inn_ok,
     load_shop,
     load_shops,
     mcp_url_problem,
+    ogrn_ok,
     token_env_for,
 )
 
@@ -200,7 +202,8 @@ def test_seller_requisites_and_terms_reach_the_buyer(tmp_path: Path) -> None:
     assert flowers.missing() == []
     assert (
         flowers.requisites()
-        == "ИП Садовая А. В., ОГРНИП 000000000000000, ИНН 000000000000, г. Москва, ул. Садовая, д. 1"
+        == "ИП Садовая А. В., ОГРНИП 000000000000000, ИНН 000000000000, г. Москва, ул. Садовая, д. 1, "
+        "hello@flowers.example"
     )
     assert (
         load_shop(SHOPS / "bakery")
@@ -209,7 +212,14 @@ def test_seller_requisites_and_terms_reach_the_buyer(tmp_path: Path) -> None:
     )
     minimal = load_shop(write_shop(tmp_path, GOOD_YAML, GOOD_CSV)).seller
     assert minimal.requisites() == "ИП Тест"  # реквизиты не обязательны для загрузки, check-shop предупредит
-    assert minimal.missing() == ["ogrn", "inn", "address", "terms_url", "privacy_url"]
+    assert minimal.missing() == ["ogrn", "inn", "address", "contact", "terms_url", "privacy_url"]
+    assert flowers.placeholders() == ["ogrn", "inn"]  # нули — заглушка: check-shop предупредит
+
+
+def test_real_shaped_requisites_load() -> None:
+    """Номера с верными контрольными цифрами проходят: и у организации, и у ИП."""
+    assert ogrn_ok("1027700123450") and ogrn_ok("312774600123451")
+    assert inn_ok("7701234560") and inn_ok("770123456703")
 
 
 @pytest.mark.parametrize(
@@ -218,6 +228,10 @@ def test_seller_requisites_and_terms_reach_the_buyer(tmp_path: Path) -> None:
         ('{ogrn: "12345", inn: "000000000000"}', "seller.ogrn: ОГРН — 13 цифр, ОГРНИП — 15 цифр"),
         ('{ogrn: "000000000000000", inn: "123"}', "seller.inn: ИНН — 10 цифр у организации, 12 у ИП"),
         ('{ogrn: "000000000000000", inn: "0000000000"}', "seller.inn: у организации ОГРН и ИНН из 10 цифр"),
+        ('{ogrn: "1027700123451", inn: "7701234560"}', "seller.ogrn: контрольная цифра не сходится"),
+        ('{ogrn: "312774600123452", inn: "770123456703"}', "seller.ogrn: контрольная цифра не сходится"),
+        ('{ogrn: "1027700123450", inn: "7701234561"}', "seller.inn: контрольные цифры не сходятся"),
+        ('{ogrn: "312774600123451", inn: "770123456704"}', "seller.inn: контрольные цифры не сходятся"),
         ('{terms_url: "http://shop.example/terms"}', "seller.terms_url: нужен адрес https"),
         (
             '{privacy_url: "https://user:pw@shop.example/p"}',

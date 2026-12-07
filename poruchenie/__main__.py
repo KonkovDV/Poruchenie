@@ -187,6 +187,11 @@ def check_shop(directory: Path) -> int:
             f"  ВНИМАНИЕ: в seller не заданы {', '.join(missing)} — покупатель должен видеть реквизиты "
             "продавца и условия возврата до оплаты (ст. 26.1 ЗоЗПП), а политику ПДн — до сбора данных"
         )
+    if zeros := shop.seller.placeholders():
+        _say(
+            f"  ВНИМАНИЕ: {', '.join(zeros)} из одних нулей — заглушка демо-магазина; настоящему магазину "
+            "нужны свои реквизиты из выписки ЕГРЮЛ или ЕГРИП"
+        )
     _say(f"  приветствие: «{shop.greeting}»" if shop.greeting else "  приветствие: нет")
     rules = len(shop.jargon.rules)
     _say(

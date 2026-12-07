@@ -67,6 +67,8 @@ def telegram_token_env_for(shop_id: str) -> str:
 
 OGRN_DIGITS = 13
 OGRNIP_DIGITS = 15
+INN10_WEIGHTS = (2, 4, 10, 3, 5, 9, 4, 6, 8)
+INN12_WEIGHTS = (3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8)  # без первого веса — для 11-й цифры
 INN_DIGITS = {OGRN_DIGITS: 10, OGRNIP_DIGITS: 12}  # у организации ИНН из 10 цифр, у ИП — из 12
 
 
@@ -209,17 +211,25 @@ class Seller:
     address: str = ""  # адрес места нахождения
     terms_url: str = ""  # условия: доставка, оплата, возврат и обмен
     privacy_url: str = ""  # политика обработки персональных данных (152-ФЗ, ст. 18.1)
+    contact: str = ""  # телефон или почта для вопросов и претензий покупателя
 
     def requisites(self) -> str:
-        """«ИП Садовая А. В., ОГРНИП …, ИНН …, адрес» — что есть; пустое не пишется."""
+        """«ИП Садовая А. В., ОГРНИП …, ИНН …, адрес, контакт» — что есть; пустое не пишется."""
         kind = "ОГРНИП" if len(self.ogrn) == OGRNIP_DIGITS else "ОГРН"
         parts = [
             self.name,
             f"{kind} {self.ogrn}" if self.ogrn else "",
             f"ИНН {self.inn}" if self.inn else "",
             self.address,
+            self.contact,
         ]
         return ", ".join(part for part in parts if part)
+
+    def placeholders(self) -> list[str]:
+        """Реквизиты из одних нулей — заглушка демо-магазина: контрольные цифры у нулей сходятся."""
+        return [
+            name for name, value in (("ogrn", self.ogrn), ("inn", self.inn)) if value and not value.strip("0")
+        ]
 
     def missing(self) -> list[str]:
         """Чего не хватает покупателю до оплаты: названия полей `seller` в shop.yaml."""
@@ -227,6 +237,7 @@ class Seller:
             "ogrn": self.ogrn,
             "inn": self.inn,
             "address": self.address,
+            "contact": self.contact,
             "terms_url": self.terms_url,
             "privacy_url": self.privacy_url,
         }
@@ -551,10 +562,16 @@ def _seller(raw: Mapping[str, Any], problems: _Problems) -> Seller:
     ogrn, inn = str(raw.get("ogrn") or "").strip(), str(raw.get("inn") or "").strip()
     if ogrn and not (ogrn.isdigit() and len(ogrn) in INN_DIGITS):
         problems.add("seller.ogrn", "ОГРН — 13 цифр, ОГРНИП — 15 цифр")
+    elif ogrn and not ogrn_ok(ogrn):
+        problems.add(
+            "seller.ogrn", "контрольная цифра не сходится — проверьте номер по выписке ЕГРЮЛ или ЕГРИП"
+        )
     if inn and not (inn.isdigit() and len(inn) in INN_DIGITS.values()):
         problems.add("seller.inn", "ИНН — 10 цифр у организации, 12 у ИП")
     elif ogrn and inn and INN_DIGITS.get(len(ogrn)) != len(inn):
         problems.add("seller.inn", "у организации ОГРН и ИНН из 10 цифр, у ИП ОГРНИП и ИНН из 12")
+    elif inn and not inn_ok(inn):
+        problems.add("seller.inn", "контрольные цифры не сходятся — проверьте номер")
     urls = {}
     for name in ("terms_url", "privacy_url"):
         url = str(raw.get(name) or "").strip()
@@ -569,7 +586,26 @@ def _seller(raw: Mapping[str, Any], problems: _Problems) -> Seller:
         address=" ".join(str(raw.get("address") or "").split()),
         terms_url=urls["terms_url"],
         privacy_url=urls["privacy_url"],
+        contact=" ".join(str(raw.get("contact") or "").split()),
     )
+
+
+def ogrn_ok(ogrn: str) -> bool:
+    """Контрольная цифра ОГРН (остаток от деления на 11) или ОГРНИП (на 13) — последняя цифра остатка."""
+    body, check = int(ogrn[:-1]), int(ogrn[-1])
+    return body % (11 if len(ogrn) == OGRN_DIGITS else 13) % 10 == check
+
+
+def inn_ok(inn: str) -> bool:
+    """Контрольные цифры ИНН: одна у организации, две у ИП; веса — из порядка присвоения ИНН ФНС."""
+    digits = [int(c) for c in inn]
+
+    def check(weights: tuple[int, ...]) -> int:
+        return sum(w * d for w, d in zip(weights, digits, strict=False)) % 11 % 10
+
+    if len(inn) == INN_DIGITS[OGRN_DIGITS]:
+        return check(INN10_WEIGHTS) == digits[9]
+    return check(INN12_WEIGHTS[1:]) == digits[10] and check(INN12_WEIGHTS) == digits[11]
 
 
 def _jargon(raw: object, catalog: Mapping[str, Product], problems: _Problems) -> Jargon:
