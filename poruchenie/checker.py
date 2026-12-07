@@ -95,15 +95,15 @@ def _check_promo(promo: Any, goods: Decimal, shop: Shop) -> Decimal:
     return (goods * rule.percent / 100).quantize(CENT, rounding=ROUND_HALF_UP)
 
 
-def _check_delivery(doc: Mapping[str, Any], after_discount: Decimal, shop: Shop) -> Decimal:
-    """Доставка по правилам магазина с порогом бесплатной; возвращает её цену в поручении."""
+def _check_delivery(doc: Mapping[str, Any], goods: Decimal, shop: Shop) -> Decimal:
+    """Доставка по правилам магазина: порог бесплатной — по сумме товаров до скидки. Её цена в поручении."""
     fulfillment = doc.get("fulfillment")
     if fulfillment not in ("delivery", "pickup"):
         raise _Reject("BAD_CART", "способ получения: delivery или pickup")
     delivery = doc.get("delivery")
     if fulfillment == "pickup" and delivery is not None:
         raise _Reject("PRICE_MISMATCH", "при самовывозе доставки в поручении быть не может")
-    free = shop.delivery.free_from is not None and after_discount >= shop.delivery.free_from
+    free = shop.delivery.free_from is not None and goods >= shop.delivery.free_from
     expected = Decimal(0) if free or fulfillment == "pickup" else shop.delivery.price
     price = Decimal(0)
     if delivery is not None:
@@ -123,7 +123,7 @@ def _check(doc: Mapping[str, Any], shop: Shop) -> None:
     if line_discounts != discount:
         raise _Reject("AMOUNT_MISMATCH", f"скидка по позициям {line_discounts} вместо {discount}")
     after_discount = goods - discount
-    delivery_price = _check_delivery(doc, after_discount, shop)
+    delivery_price = _check_delivery(doc, goods, shop)
     total = _money(doc.get("total"), "total")
     if total <= 0 or total > shop.policy.max_order_total:
         raise _Reject("BAD_TOTAL", f"итог {total} вне допустимого диапазона")

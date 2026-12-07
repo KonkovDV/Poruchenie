@@ -39,6 +39,14 @@ def test_promo_is_split_across_lines_to_the_kopeck() -> None:
     assert cart.total == Decimal("3842.00")
 
 
+def test_promo_never_raises_the_total_by_dropping_free_delivery() -> None:
+    # 5 490 ₽ — доставка бесплатная от 5 000 ₽; скидка 10% опускает товары до 4 941 ₽.
+    plain = price_cart(FLOWERS, [CartItem("peony-15", 1)])
+    promo = price_cart(FLOWERS, [CartItem("peony-15", 1)], "первый10")
+    assert plain.delivery is None and promo.delivery is None
+    assert promo.total == Decimal("4941.00") < plain.total
+
+
 def test_repeated_sku_is_one_line() -> None:
     cart = price_cart(FLOWERS, [CartItem("rose-11", 1), CartItem("rose-11", 2)])
     assert [(line.sku, line.qty) for line in cart.lines] == [("rose-11", 3)]

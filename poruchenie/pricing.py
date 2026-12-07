@@ -155,7 +155,9 @@ def price_cart(
     priced_delivery = None
     after_discount = goods_total - discount_total
     if delivery:
-        free = shop.delivery.free_from is not None and after_discount >= shop.delivery.free_from
+        # Порог бесплатной доставки — по сумме товаров до скидки: промокод не может поднять итог,
+        # опустив заказ ниже порога (скидка 5% с 5 000 ₽ не должна стоить покупателю 350 ₽ доставки).
+        free = shop.delivery.free_from is not None and goods_total >= shop.delivery.free_from
         price = ZERO if free else shop.delivery.price
         if price > 0:
             priced_delivery = PricedDelivery(shop.delivery.title, price, shop.delivery.vat_code)

@@ -7,7 +7,7 @@ import secrets
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from html import escape
 from pathlib import Path
@@ -890,3 +890,24 @@ def test_a_new_order_after_payment_is_told_apart_from_questions_about_the_paid_o
     ):
         assert not dialog.wants_new_order(text), text
     assert dialog.answers_status("пришлите чек") and not dialog.answers_status("хочу ещё 15 тюльпанов")
+
+
+def test_delivery_time_already_past_gets_no_card_and_a_late_press_moves_no_money() -> None:
+    stand = Stand(model=False)
+    stand.clock.moment = datetime(2026, 12, 5, 17, 0, tzinfo=UTC)  # 20:00 по часам магазина
+    reply = stand.dialog.hear(
+        "букет из 7 розовых пионов, доставка сегодня к 18, ул. Садовая, д. 5, почта buyer@example.com"
+    )
+    assert "время «сегодня к 18:00» уже прошло — сейчас 05.12 20:00 по времени магазина" in reply.text
+    assert stand.dialog.mandate is None and CONFIRM not in reply.buttons
+
+    early = Stand(model=False)
+    early.clock.moment = datetime(2026, 12, 5, 14, 55, tzinfo=UTC)  # 17:55: к 18 ещё успеть
+    early.dialog.hear(
+        "букет из 7 розовых пионов, доставка сегодня к 18, ул. Садовая, д. 5, почта buyer@example.com"
+    )
+    assert early.dialog.mandate is not None
+    early.clock.moment = datetime(2026, 12, 5, 15, 1, tzinfo=UTC)  # нажали в 18:01: кнопка жива, срок — нет
+    pressed = early.dialog.press(CONFIRM)
+    assert pressed.text.startswith("Не оплачиваю: время «сегодня к 18:00» уже прошло")
+    assert early.simulator.truth_payments() == [] and early.dialog.mandate is None

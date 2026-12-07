@@ -32,7 +32,7 @@ import re
 import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Final, Literal, Protocol
 
@@ -1538,8 +1538,8 @@ class Dialog:
             return self.mandate
         if self.mandate is not None:
             return "поручение по этому заказу уже подтверждено"
-        if conflicts := nlu.check(self.shop, [line.sku for line in self.cart.lines], self.intent.exclusions):
-            return nlu.excluded(self.shop, conflicts)
+        if (blocked := self._blocked(self.cart, now)) is not None:
+            return blocked
         mandate = issue(
             self.cart,
             buyer=self.buyer,
@@ -1559,10 +1559,38 @@ class Dialog:
         self._carded = True
         return mandate
 
+    def _blocked(self, cart: PricedCart, now: datetime) -> str | None:
+        """Почему карточку не выпустить: в корзине то, что покупатель исключил, или время уже прошло."""
+        if conflicts := nlu.check(self.shop, [line.sku for line in cart.lines], self.intent.exclusions):
+            return nlu.excluded(self.shop, conflicts)
+        when = self.intent.when
+        return None if when is None else self._late(when.day, when.start, when.end, now)
+
+    def _late(self, day: date | None, start: time | None, end: time | None, now: datetime) -> str | None:
+        """Время получения уже прошло по часам магазина: «сегодня к 18» в 20:00 не продаётся."""
+        local = now.astimezone(timezone(timedelta(hours=self.shop.utc_offset_hours)))
+        edge = end or start
+        if (
+            day is None
+            or day > local.date()
+            or (day == local.date() and (edge is None or edge > local.time()))
+        ):
+            return None
+        said = ("сегодня" if day == local.date() else f"{day:%d.%m}") + (f" к {edge:%H:%M}" if edge else "")
+        return (
+            f"время «{said}» уже прошло — сейчас {local:%d.%m %H:%M} по времени магазина; "
+            f"напишите другое, например {nlu.TIME_EXAMPLE}"
+        )
+
     def _pay(self, now: datetime) -> Reply:
         mandate, cart, contact = self.mandate, self.cart, self.contact
         if mandate is None or cart is None or contact is None or mandate.status != "issued":
             return Reply("Подтверждать пока нечего: корзина ещё не собрана или уже подтверждена.", "code")
+        terms = Receiving.from_document(mandate.doc.get("receiving"))
+        if terms is not None and (late := self._late(terms.day, terms.start, terms.end, now)) is not None:
+            # Карточку показали вовремя, а нажали, когда срок прошёл: ни платежа, ни старой кнопки.
+            self._drop_mandate()
+            return Reply(f"Не оплачиваю: {late}. Пришлю новую карточку с этим временем.", "code")
         if self.caller is None:
             return Reply(
                 "Касса магазина сейчас не подключена — ничего не списано, напишу, как только заработает.",
