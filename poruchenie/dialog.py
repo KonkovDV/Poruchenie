@@ -546,8 +546,13 @@ class Dialog:
         if coded is not None:
             self.conversation.add_user(guard.inbound(text).text)
             return self._finish(coded, now)
-        if self.declined is not None and (nlu.accepts(text) or _says_order(latest)):
-            self.declined = None  # «да», «давайте подешевле»: покупатель сам вернулся к заказу
+        if (
+            self.declined is not None
+            and not decline.acknowledges(text)
+            and (nlu.accepts(text) or _says_order(latest))
+        ):
+            # «Да», «давайте подешевле»: покупатель сам вернулся к заказу; «ок» — кивок на ответ, а не «да».
+            self.declined = None
         inbound = guard.inbound(text)
         if heard := self.shop.jargon.found(text):  # словарь покупателя: что услышано и во что превращено
             pairs: list[JsonValue] = [[self.conversation.vault.mask(said), to] for said, to in heard]

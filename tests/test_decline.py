@@ -33,7 +33,13 @@ from poruchenie.watch import EXPIRED_FACT
         ("купила в другом месте", "no"),
         ("нет, спасибо", "no"),
         ("в другой раз", "no"),
-        ("передумaл", "no"),  # латинская «a»: покупатель видит «передумал»
+        ("передумaл", "no"),
+        ("отказываюсь", "no"),
+        ("отказываюсь от покупки", "no"),
+        ("передумала брать", "no"),
+        ("отмените, пожалуйста", "no"),
+        ("не возьму", "no"),
+        ("закажу завтра", "later"),  # латинская «a»: покупатель видит «передумал»
     ],
 )
 def test_a_reply_that_is_all_pause_or_no_is_recognized(text: str, kind: Kind) -> None:
@@ -49,6 +55,10 @@ def test_a_reply_that_is_all_pause_or_no_is_recognized(text: str, kind: Kind) ->
         "больше ничего не нужно",  # «больше ничего» — заказ собран, а не отказ
         "я не передумал",
         "не отменяйте заказ",
+        "я не хочу отменять заказ",
+        "я не отказываюсь",
+        "хорошо, закажу",
+        "отмените доставку",
         "не забудьте про открытку",
         "напишу адрес",
         "отложите букет до вечера",
@@ -66,6 +76,8 @@ def test_a_short_no_answers_the_agents_question_and_a_firm_one_does_not() -> Non
     assert detect("нет, спасибо", asked=True) is None
     assert detect("позже", asked=True) is None
     assert detect("передумал", asked=True) == "no"
+    assert detect("не сегодня", asked=True) is None  # ответ на «доставить сегодня?»
+    assert detect("не сегодня", asked=False) == "later"
 
 
 def _carded() -> tuple[Stand, Dialog]:
@@ -90,12 +102,23 @@ def test_i_will_think_after_the_card_gets_no_cart_and_no_button() -> None:
     assert "Корзина" not in reply.text and "Нажмите" not in reply.text
     assert _declined(stand) == {"kind": "later", "stage": "card", "quote": "я подумаю"}
 
+    # «Ок» — кивок на ответ, а не возврат к заказу: кнопку агент не навязывает.
+    nod = dialog.hear("ок")
+    assert CONFIRM not in nod.buttons and dialog.declined == "later"
     # Реплика не о заказе: правила не повторяют корзину с кнопкой.
     again = dialog.hear("спасибо")
     assert CONFIRM not in again.buttons and again.text.endswith("Чтобы вернуться к нему, напишите «да».")
     # Покупатель вернулся сам — та же карточка и кнопка.
     back = dialog.hear("да")
     assert CONFIRM in back.buttons and "Нажмите «Подтверждаю»" in back.text and dialog.declined is None
+
+
+@pytest.mark.parametrize("text", ["не хочу платить за доставку", "не хочу платить картой, можно СБП?"])
+def test_an_objection_about_price_or_method_is_not_a_refusal(text: str) -> None:
+    """Возражение о доставке или способе оплаты — не отказ от заказа и не отзыв списаний."""
+    _, dialog = _carded()
+    reply = dialog.hear(text)
+    assert reply.by != "revoke" and dialog.declined is None and dialog.autopay.card_active
 
 
 def test_a_model_is_not_asked_and_later_hears_not_to_push() -> None:
