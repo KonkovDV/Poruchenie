@@ -936,3 +936,20 @@ def test_a_promo_discount_is_shown_once_on_the_card() -> None:
     assert reply.card is not None
     nb = "\u00a0"
     assert f"«Букет из 15 пионов» × 1 — 5{nb}490{nb}₽; скидка 549{nb}₽; итог 4{nb}941{nb}₽." in reply.card
+
+
+@pytest.mark.parametrize("typed", ["подтверждаю", "Подтверждаю!", "подтверждаю заказ"])
+def test_a_typed_confirm_points_to_the_button_and_moves_no_money(typed: str) -> None:
+    """«Подтверждаю» словами: ответ кода с кнопкой и номером поручения; платежа от слова нет."""
+    stand = Stand(model=False)
+    ordered(stand)
+    mandate = stand.dialog.mandate
+    assert mandate is not None
+    reply = stand.dialog.hear(typed)
+    assert (reply.by, reply.buttons) == ("code", (CONFIRM,))
+    assert (
+        reply.text
+        == f"Подтверждение — кнопкой: «{CONFIRM}» ниже подпишет поручение {mandate.id} на 3\u00a0340\u00a0₽."
+    )
+    assert stand.simulator.truth_payments() == []
+    assert stand.dialog.press(CONFIRM).text.startswith("Ссылка на оплату: https://")

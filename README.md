@@ -3,7 +3,7 @@
 [![CI](https://github.com/KonkovDV/Poruchenie/actions/workflows/ci.yml/badge.svg)](https://github.com/KonkovDV/Poruchenie/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB)
 ![mypy strict](https://img.shields.io/badge/mypy-strict-2A6DB2)
-![tests](https://img.shields.io/badge/tests-1653-brightgreen)
+![tests](https://img.shields.io/badge/tests-1656-brightgreen)
 [![MCP YooKassa](https://img.shields.io/badge/MCP%20YooKassa-live%20probe%2012%2F12-brightgreen)](docs/MCP_FACTS.md)
 [![live LLM](https://img.shields.io/badge/live%20LLM-16%20runs-brightgreen)](docs/LIVE_LLM.md)
 [![eval](https://img.shields.io/badge/blind%20eval-40%20replies-brightgreen)](docs/EVAL.md)
@@ -41,7 +41,7 @@
 | Сервер MCP ЮKassa | 12 проверок из 12. Набор инструментов совпал со снимком в репозитории по sha256 | `probe --live`, [MCP_FACTS.md](docs/MCP_FACTS.md) |
 | Проверка ответов модели | Набор из 36 черновиков живых прогонов и оценки: поймано 7 нарушений из 7, честные ответы прошли все 29 из 29; что нарушение, а что честный ответ, размечали мы сами — это регрессионный набор, а не независимая оценка | `tests/test_live_drafts.py` |
 | Расход модели | 0,12–0,22 ₽ на оплаченный заказ с Qwen3-235B по курсу 83 ₽ за доллар | журнал хода, [LIVE_LLM.md](docs/LIVE_LLM.md#сколько-стоит-модель) |
-| Код | 1653 теста, покрытие ветвей 93 %, ни одного пропуска, mypy в строгом режиме, поиск секретов; зависимости закреплены хешами | `make check`, `make cov` |
+| Код | 1656 тестов, покрытие ветвей 93 %, ни одного пропуска, mypy в строгом режиме, поиск секретов; зависимости закреплены хешами | `make check`, `make cov` |
 
 ## С чего начать
 
@@ -274,7 +274,7 @@ python scripts/eval_understanding.py --rules
 
 | Команда | Что покажет |
 |---|---|
-| `make check` | ruff, mypy в строгом режиме, 1653 теста pytest и поиск секретов |
+| `make check` | ruff, mypy в строгом режиме, 1656 тестов pytest и поиск секретов |
 | `stand` | Стенд «Попробуйте сломать» на http://127.0.0.1:8000: слева покупатель, посередине — что решила модель и что сделал код, справа — журнал владельца. Можно попробовать уговорить агента продать букет за рубль: на торг отвечает строка кода, корзина и итог не меняются. После оплаты тот же чат начинает новый заказ, как в Telegram. Касса — симулятор; без `--llm` разговор ведут правила |
 | `dialog` | Разговор от реплики «букет до 3000 к утру, жена любит пионы» до чека. Модель по сценарию дважды ошибается нарочно: пишет «ссылку отправил» до платежа и повторяет цену 1 ₽ из поддельной служебной строки. Код ловит обе ошибки. С `--html` команда сохраняет страницу-протокол, как на картинке выше |
 | `dialog --chat` | Тот же разговор, но реплики покупателя пишете вы. Чтобы нажать «Подтверждаю», ответьте «да» под карточкой |

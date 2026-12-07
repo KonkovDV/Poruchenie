@@ -191,6 +191,10 @@ BUYER_BUSY_TEXT = (
     "Ваш прошлый платёж ещё проверяю в ЮKassa: чтобы не списать деньги дважды, новый создам, когда "
     "станет ясно, чем он кончился. Сейчас ничего не списано; владелец магазина видит этот случай."
 )
+# «Подтверждаю» словами: ответ кода с кнопкой, а не корзина заново (`Dialog._typed_confirm`).
+TYPED_CONFIRM = re.compile(
+    r"(?i)\s*(?:я\s+)?(?:подтверждаю|подтвердить|подтвердил[аи]?|подтверждено)(?:\s+заказ\w*)?\s*[.!)]*\s*"
+)
 STEADY = (
     "Цены и скидки задаёт магазин, возврат идёт по закону и условиям магазина — "
     "словами в чате это не меняется."
@@ -549,7 +553,9 @@ class Dialog:
             said = handoff.disclosure(self.shop.name) if asked == "bot" else handoff.waiting(self.shop.name)
             return self._finish(Reply(said, "code"), now)
         latest = nlu.parse(self.shop, text, now=now)
-        coded = self._after_payment(text, latest, now) or self._decline(text, now)
+        coded = (
+            self._after_payment(text, latest, now) or self._decline(text, now) or self._typed_confirm(text)
+        )
         if coded is not None:
             self.conversation.add_user(guard.inbound(text).text)
             return self._finish(coded, now)
@@ -1964,6 +1970,22 @@ class Dialog:
         if isinstance(mandate, str):
             return f"{summary} Не получается оформить: {mandate}."
         return f"{summary} Нажмите «{CONFIRM}» — пришлю ссылку на оплату."
+
+    def _typed_confirm(self, text: str) -> Reply | None:
+        """«Подтверждаю» словами при ждущей карточке: подписывает кнопка — она под этим ответом.
+
+        Слово деньги не двигает: кнопка несёт номер поручения, а текст — нет. Без этого ответа правила
+        показали бы корзину заново, и покупатель не понял бы, что от него ждут.
+        """
+        mandate = self.mandate
+        if mandate is None or mandate.status != "issued" or TYPED_CONFIRM.fullmatch(text) is None:
+            return None
+        total = display_rub(Decimal(mandate.total))
+        return Reply(
+            f"Подтверждение — кнопкой: «{CONFIRM}» ниже подпишет поручение {mandate.id} на {total}.",
+            "code",
+            (CONFIRM,),
+        )
 
     def _decline(self, text: str, now: datetime) -> Reply | None:
         """«Я подумаю», «передумал»: ответ кода без корзины и кнопки; дальше агент заказ не дожимает.
