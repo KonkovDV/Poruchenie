@@ -36,7 +36,7 @@ from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Final, Literal, Protocol
 
-from poruchenie import bargain, decline, guard, handoff, nlu, revoke, standing
+from poruchenie import bargain, decline, guard, handoff, nlu, revoke, standing, sums
 from poruchenie.canonical import JsonValue, repair
 from poruchenie.checker import verify_total
 from poruchenie.claims import (
@@ -2100,6 +2100,15 @@ class Dialog:
                 reply = replace(reply, text=f"{reply.text} {note}")
             elif self.declined is None:  # поручение ждёт и совпадает с просьбой: кнопка под рукой
                 reply = replace(reply, buttons=(*reply.buttons, CONFIRM))
+                mandate = self.mandate
+                other = set(sums.amounts(reply.text)) - {Decimal(mandate.total)} if mandate else set()
+                if mandate is not None and other and mandate.id not in reply.text:
+                    # В ответе другие суммы — возможно, другое предложение: кнопка под ним подтвердит
+                    # только подписанную карточку, и это сказано рядом с кнопкой.
+                    total = display_rub(Decimal(mandate.total))
+                    reply = replace(
+                        reply, text=f"{reply.text}\n\n«{CONFIRM}» — для поручения {mandate.id} на {total}."
+                    )
         if reply.by != "model":
             self.conversation.add_code_reply(reply.text if reply.note is None else reply.note)
         if self.limit is not None and reply.rub:

@@ -312,6 +312,18 @@ def test_model_that_forgets_propose_order_still_brings_the_buyer_to_the_button()
     assert len(stand.simulator.truth_payments()) == 1
 
 
+def test_confirm_under_other_sums_names_the_card_it_signs() -> None:
+    """Карточка ждёт, а ответ называет другие суммы: рядом с кнопкой — какое поручение она подтвердит."""
+    stand = Stand([*order_script(), "Доставка — 350 ₽, от 5 000 ₽ — бесплатно."])
+    ordered(stand)
+    mandate = stand.dialog.mandate
+    assert mandate is not None
+    reply = stand.dialog.hear("а сколько стоит доставка?")
+    assert reply.buttons == (CONFIRM,)
+    assert reply.text.endswith(f"«{CONFIRM}» — для поручения {mandate.id} на 3 340 ₽.")
+    assert stand.dialog.press(CONFIRM).text.startswith("Ссылка на оплату: https://")
+
+
 def test_card_under_propose_order_is_drawn_by_the_code() -> None:
     stand = Stand(order_script())
     ordered(stand)
