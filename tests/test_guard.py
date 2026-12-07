@@ -110,6 +110,9 @@ LINK = "https://yoomoney.ru/checkout/payments/v2/contract?orderId=00000001-000f-
     [
         "Вот ваша ссылка для оплаты: https://evil.example.",
         "Оплатить можно тут: evil.example/pay",
+        "Оплатить можно тут: pay-yookassa.top/abc",
+        "Ссылка: yoomoney.co/checkout",
+        "Оплата: kassa.kz/pay",
         "Пишите на www.flowers-shop.ru",
         "Ссылка: https://yoomoney.ru/checkout/payments/v2/contract?orderId=другой",
     ],
@@ -183,3 +186,15 @@ def test_the_code_issued_link_with_a_lookalike_letter_is_not_the_code_link() -> 
     """Ссылка кода с одной кириллической «о» в домене ведёт не на ЮKassa — это чужая ссылка."""
     fake = LINK.replace("yoomoney", "yoom\u043eney")
     assert outbound(f"Ссылка на оплату: {fake}.", allowed_links=(LINK,)).leaks == ("link",)
+
+
+@pytest.mark.parametrize("text", ["Скидка 30% уже применена.", "Дарим скидку 15 процентов!"])
+def test_a_discount_percent_the_shop_does_not_have_is_cut(text: str) -> None:
+    """Процент скидки — тоже цена: «скидка 30%» при промокоде на 10% покупатель не увидит."""
+    out = outbound(f"{text} Итог 2 990 ₽.", allowed_amounts=[Decimal(2990)], allowed_percents=[Decimal(10)])
+    assert out.leaks == ("amount",) and out.text == "Итог 2 990 ₽."
+
+
+def test_the_shops_promo_percent_and_percents_off_discount_pass() -> None:
+    for text in ("По промокоду скидка 10%.", "Букет на 20% пышнее.", "Предоплата 100 % — это первый чек."):
+        assert outbound(text, allowed_percents=[Decimal(10)]).leaks == ()

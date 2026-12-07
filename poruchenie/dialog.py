@@ -911,6 +911,7 @@ class Dialog:
             allowed_amounts=self._amounts() if allowed is None else allowed,
             allowed_links=(self.link,) if self.link else (),
             allowed_quotes=self._quotes(),
+            allowed_percents=[promo.percent for promo in self.shop.policy.promos.values()],
         )
 
     def _second_pass(self, found: Screen) -> str | None:

@@ -98,12 +98,21 @@ LEAK_LABELS: dict[Leak, str] = {
 _CODE = re.compile(r"\b[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+\b")
 _METHOD = re.compile(r"payment[_\s-]?method", re.IGNORECASE)
 _WORD = re.compile(r"[\w-]+")
-# Ссылка: со схемой, с www или доменом из частых зон — «evil.example/pay» тоже ссылка.
-# Метки домена — любые буквы, не только латиница: «цветы-оплата.рф/заказ» тоже ссылка.
+# «Скидка 30%», «дарим 15 процентов»: процент рядом со скидкой — обещание цены, а цену задаёт магазин.
+_PERCENT = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:%|процент)", re.IGNORECASE)
+_DISCOUNT = re.compile(r"скид|акци|промокод|дешевле|уценк|discount|off\b", re.IGNORECASE)
+# Ссылка: со схемой, с www, любой домен с путём («kassa.kz/pay») или домен из частых зон без пути —
+# «evil.example», «pay-yookassa.top». Метки домена — любые буквы: «цветы-оплата.рф/заказ» тоже ссылка.
+_ZONES = (
+    "ru|su|рф|рус|москва|com|net|org|io|me|info|biz|link|xyz|online|site|shop|store|pro|app|dev|example"
+    "|ly|to|cc|co|top|kz|by|ua|uz|am|ge|kg|tj|az|md|de|uk|us|eu|cn|tk|ml|ga|cf|gq|club|live|today|space"
+    "|website|tech|fun|icu|buzz|cfd|sbs|click|pw|ws|tv|im|gg|page|cloud|ai|sh|vip|win|bid|life|world"
+    "|news|vc|one|best|cyou|rest|bond|pay|money|bank|cash"
+)
 _LINK = re.compile(
     r"\b(?:https?://|www\.)[^\s<>«»\"']+"
-    r"|\b(?:[\w-]+\.)+(?:ru|su|рф|рус|com|net|org|io|me|info|biz|link|xyz|online|site"
-    r"|shop|store|pro|app|dev|example|ly|to|cc)\b(?:/[^\s<>«»\"']*)?",
+    r"|\b(?:[\w-]+\.)+[^\W\d_]{2,24}/[^\s<>«»\"']*"
+    rf"|\b(?:[\w-]+\.)+(?:{_ZONES})\b(?:/[^\s<>«»\"']*)?",
     re.IGNORECASE,
 )
 
@@ -196,6 +205,14 @@ def _foreign_link(sentence: str, links: Collection[str]) -> bool:
     )
 
 
+def _foreign_percent(sentence: str, percents: Collection[Decimal]) -> bool:
+    """Процент скидки, которого нет в правилах магазина: «скидка 30%» при промокоде на 10%."""
+    shown = forms(sentence).shown
+    if _DISCOUNT.search(shown) is None:
+        return False
+    return any(Decimal(m.group(1).replace(",", ".")) not in percents for m in _PERCENT.finditer(shown))
+
+
 def _sentence_leaks(
     sentence: str,
     names: Collection[str],
@@ -204,6 +221,7 @@ def _sentence_leaks(
     *,
     links: Collection[str] = (),
     corpus: str | None = None,
+    percents: Collection[Decimal] = (),
 ) -> list[Leak]:
     leaks: list[Leak] = []
     lowered = _lowered(sentence)
@@ -216,7 +234,7 @@ def _sentence_leaks(
         leaks.append("payment_method")
     if not _runs(sentence, INSTRUCTION_RUN).isdisjoint(instruction):
         leaks.append("instruction")
-    if any(amount not in allowed for amount in amounts(sentence)):
+    if any(amount not in allowed for amount in amounts(sentence)) or _foreign_percent(sentence, percents):
         leaks.append("amount")
     if _foreign_link(sentence, links):
         leaks.append("link")
@@ -233,23 +251,26 @@ def outbound(
     allowed_amounts: Iterable[Decimal] = (),
     allowed_links: Iterable[str] = (),
     allowed_quotes: Iterable[str] | None = None,
+    allowed_percents: Iterable[Decimal] = (),
 ) -> Outbound:
     """Вырезает предложения с утечкой: имена инструментов, коды, способ оплаты, инструкция, чужие суммы.
 
     `allowed_amounts` — суммы из расчёта кода: цены каталога, доставка, итог корзины, бюджет
     покупателя. Любую другую сумму модель придумала — такое предложение покупатель не увидит.
     `allowed_quotes` — тексты, из которых можно цитировать в «ёлочках»: каталог, кнопки, реплики
-    и справки разговора. None — цитаты не сверяются.
+    и справки разговора. None — цитаты не сверяются. `allowed_percents` — проценты скидок из правил
+    магазина: другой процент рядом со скидкой модель придумала.
     """
     names = {name.lower() for name in (*MCP_TOOLS, *tools)}
     runs = _instruction_runs(instruction)
     allowed = {amount.quantize(KOPECK) for amount in allowed_amounts}
     links = frozenset(allowed_links)
+    percents = frozenset(Decimal(p) for p in allowed_percents)
     corpus = None if allowed_quotes is None else "\n".join(_normalize(q) for q in allowed_quotes)
     kept: list[tuple[str, str]] = []
     found: list[Leak] = []
     for sentence, sep in pieces(text):
-        leaks = _sentence_leaks(sentence, names, runs, allowed, links=links, corpus=corpus)
+        leaks = _sentence_leaks(sentence, names, runs, allowed, links=links, corpus=corpus, percents=percents)
         if leaks:
             found += leaks
         else:

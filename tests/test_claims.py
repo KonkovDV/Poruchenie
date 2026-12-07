@@ -11,6 +11,8 @@ from poruchenie.claims import Action, claimed, unbacked
     ("text", "action"),
     [
         ("Отправил вам ссылку на оплату.", "payment_link"),
+        ("Оплату получили, спасибо!", "paid"),
+        ("Мы получили ваш платёж.", "paid"),
         ("Вот ссылка на оплату: откройте её в браузере.", "payment_link"),
         ("Ссылку на оплату отправил.", "payment_link"),
         ("Ссылка на оплату уже отправлена в чат.", "payment_link"),

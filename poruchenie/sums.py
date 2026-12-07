@@ -27,8 +27,13 @@ from poruchenie.visible import forms
 # Разряды разделяют обычный, неразрывный, цифровой, тонкий и узкий пробелы: модели пишут «2 990 ₽» с U+202F.
 SPACE = "[ \u00a0\u2007\u2009\u200a\u202f]"
 # Число, но не часть даты, времени или номера: «06.12», «9:00», «1.2.3».
-_NUMBER = rf"(?<![\d.,:])(?P<int>\d{{1,3}}(?:{SPACE}\d{{3}})+|\d+)(?:[.,](?P<frac>\d{{1,2}}))?(?![.,:]?\d)"
 _CURRENCY = r"(?:₽|руб\w*|р\.|р\b|rub\b|rur\b)"
+# «1.990 ₽», «1,990 ₽» — разряды через точку или запятую: у рублей две цифры копеек, значит три цифры
+# после знака — разряд, но только прямо перед рублями: «1.990» без них — не сумма.
+_NUMBER = (
+    rf"(?<![\d.,:])(?P<int>\d{{1,3}}(?:{SPACE}\d{{3}})+|\d{{1,3}}(?:[.,]\d{{3}})+(?=\s*{_CURRENCY})|\d+)"
+    rf"(?:[.,](?P<frac>\d{{1,2}}))?(?![.,:]?\d)"
+)
 _MULTIPLIER = r"(?:тыс(?:яч\w*|\.)?|млн\.?|миллион\w*)"
 _DIGITS = re.compile(
     rf"{_NUMBER}(?:"
@@ -40,6 +45,8 @@ _DIGITS = re.compile(
     re.IGNORECASE,
 )
 _CURRENCY_AFTER = re.compile(rf"\.?\s*{_CURRENCY}", re.IGNORECASE)  # «три тыс. руб.»
+# «₽1990», «₽ 1 990», «RUB 1990» — рубли перед числом; «2 990 ₽ 15 тюльпанов» — рубли прошлого числа.
+_PREFIXED = re.compile(rf"(?<!\w)(?:₽|rub\b|rur\b)\.?\s?{_NUMBER}", re.IGNORECASE)
 _PRICE_GAP = re.compile(r"[\s—–:=-]*")  # «итог — 3 340», «итог: 3 340»
 _WORDS = re.compile(r"[^\W\d_]+")
 
@@ -128,11 +135,13 @@ def spelled(words: list[str]) -> tuple[Decimal, int] | None:
 
 
 def _digits(match: re.Match[str]) -> Decimal | None:
-    whole = re.sub(SPACE, "", match.group("int"))
+    whole = re.sub(rf"{SPACE}|[.,]", "", match.group("int"))
     try:
         value = Decimal(f"{whole}.{match.group('frac') or '0'}")
     except InvalidOperation:
         return None
+    if match.re is _PREFIXED:
+        return value
     word = (match.group("mult") or match.group("bare") or "").lower()
     if match.group("k") or match.group("tr") or word.startswith("тыс"):
         return value * 1000
@@ -164,6 +173,10 @@ def _find_in(text: str) -> list[Found]:
         value = _digits(match)
         sure = match.group("k") or match.group("tr") or match.group("cur")
         if value is not None and (sure or _priced(text, tokens, match.start(), match.end())):
+            found.append(Found(match.start(), match.end(), value))
+    for match in _PREFIXED.finditer(text):
+        after_number = re.search(rf"\d{SPACE}*$", text[: match.start()]) is not None
+        if not after_number and (value := _digits(match)) is not None:
             found.append(Found(match.start(), match.end(), value))
     words = [token.group().lower() for token in tokens]
     index = 0
