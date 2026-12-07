@@ -352,31 +352,36 @@ def test_refund_window_is_the_shops_rule_and_a_reason_opens_it() -> None:
     check_policy(POLICY, refunded=Decimal(0), amount=DELIVERY, paid=PAID, approval=reasoned, now=late)
 
 
-def test_late_refund_goes_with_the_reason_in_yookassa() -> None:
+def test_the_window_counts_from_the_handover_receipt_and_not_before_it() -> None:
+    """Срок кнопки — от второго чека «Полный расчёт»: доставка через три дня после оплаты его не съедает.
+    Товар не передан — срока нет: отказаться от заказа до передачи покупатель вправе в любой момент."""
+    owner = Approval(("владелец",))
+    handed = PAID + timedelta(days=3)
+    on_the_day = handed + timedelta(hours=5)
+    check_policy(
+        POLICY, refunded=Decimal(0), amount=DELIVERY, paid=PAID, approval=owner, now=on_the_day, handed=handed
+    )
+    with pytest.raises(RefundError, match=r"дн\. от передачи товара, он прошёл"):
+        check_policy(
+            POLICY,
+            refunded=Decimal(0),
+            amount=DELIVERY,
+            paid=PAID,
+            approval=owner,
+            now=handed + timedelta(days=1, minutes=1),
+            handed=handed,
+        )
+    month = PAID + timedelta(days=30)
+    check_policy(
+        POLICY, refunded=Decimal(0), amount=DELIVERY, paid=PAID, approval=owner, now=month, handover=None
+    )
+
+
+def test_before_the_handover_the_button_works_without_a_reason_days_after_payment() -> None:
     stand = Stand()
     stand.pay()
     stand.clock.advance(2 * 24 * 3600)
-    late = stand.press(Selection(delivery=True))
-    assert (late.status, late.code) == ("refused", "REFUND_WINDOW_PASSED")
-    result = refund(
-        stand.client,
-        stand.ledger,
-        order=stand.order,
-        payment_id=stand.payment_id,
-        cart=stand.cart,
-        selection=Selection(delivery=True),
-        customer=BUYER,
-        shop=SHOP,
-        reason="курьер опоздал",
-        approval=stand.approval(
-            Selection(delivery=True), late_reason="претензия пришла позже, курьер подтвердил опоздание"
-        ),
-        now=stand.clock.now(),
-    )
-    assert result.status == "done"
-    [row] = stand.refunds()
-    assert "после срока магазина: претензия пришла позже" in str(row["description"])
-    assert stand.ledger.of(stand.order)[-1].intent.approved_by == ("владелец",)
+    assert stand.press(Selection(delivery=True)).status == "done"
 
 
 def test_positions_refunded_by_another_process_are_seen_in_yookassa() -> None:

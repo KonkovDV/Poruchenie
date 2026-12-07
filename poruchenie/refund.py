@@ -18,9 +18,11 @@
 
 - `second_approver_from` — с этой суммы возвратов по заказу (считая уже сделанные) нужен второй
   человек: дробление большого возврата на мелкие порог не обходит;
-- `days` — срок кнопки «Вернуть» от оплаты. Это правило магазина, а не закон: права покупателя
-  по закону о защите прав потребителей срок кнопки не урезает. Поэтому после срока вернуть можно,
-  но только с причиной, которая уходит в описание возврата в ЮKassa и в журнал.
+- `days` — срок кнопки «Вернуть» от передачи товара: от второго чека «Полный расчёт», который
+  выбивают при передаче. До передачи срока нет: от заказа покупатель вправе отказаться в любой момент
+  (ЗоЗПП, ст. 26.1, п. 4). Срок — правило магазина, а не закон: права покупателя по закону о защите
+  прав потребителей он не урезает. Поэтому после срока вернуть можно, но только с причиной, которая
+  уходит в описание возврата в ЮKassa и в журнал.
 
 Кто подтвердил возврат, пишется в намерение операции в журнале. Позиции возврата пишутся и в его
 описание в ЮKassa: даже без нашего журнала по `get_refunds` видно, что уже возвращено.
@@ -401,8 +403,15 @@ def check_policy(
     paid: datetime | None,
     approval: Approval,
     now: datetime,
+    handover: Handover | None = "at_payment",
+    handed: datetime | None = None,
 ) -> None:
-    """Правила магазина до денег: человек подтвердил, с порога — двое, срок или причина."""
+    """Правила магазина до денег: человек подтвердил, с порога — двое, срок или причина.
+
+    Срок кнопки считается от передачи товара: `handed` — время второго чека «Полный расчёт». Товар не
+    передан (`handover` не "at_payment") — срока нет: отказ до передачи — право покупателя. Передан, а
+    время чека не прочитано — срок от оплаты, как раньше: раньше передачи он начаться не мог.
+    """
     people = approval.people
     if not people:
         raise RefundError("NO_APPROVER", "возврат подтверждает человек — кто нажал «Вернуть», не записано")
@@ -414,16 +423,19 @@ def check_policy(
         )
     if approval.late_reason.strip():
         return  # после срока — можно, причина уйдёт в описание возврата и в журнал
-    if paid is None:
+    if handover != "at_payment":
+        return  # товар не передан: отказаться от заказа покупатель вправе в любой момент (ЗоЗПП, ст. 26.1)
+    start = handed or paid
+    if start is None:
         raise RefundError(
             "PAYMENT_UNREAD", "в ответе get_payment нет времени оплаты — срок возврата не проверить"
         )
-    deadline = paid + timedelta(days=policy.days)
+    deadline = start + timedelta(days=policy.days)
     if now > deadline:
         raise RefundError(
             "REFUND_WINDOW_PASSED",
-            f"срок кнопки «Вернуть» по правилам магазина — {policy.days} дн. от оплаты, он прошёл; "
-            "вернуть можно с причиной — она попадёт в описание возврата и в журнал",
+            f"срок кнопки «Вернуть» по правилам магазина — {policy.days} дн. от передачи товара, он "
+            "прошёл; вернуть можно с причиной — она попадёт в описание возврата и в журнал",
         )
 
 
@@ -550,6 +562,7 @@ class _Press:
     buyer: str
     approval: Approval
     now: datetime
+    handed: datetime | None = None  # когда выбит второй чек «Полный расчёт»: от него срок кнопки
 
 
 def _ready(
@@ -627,6 +640,8 @@ def _check(caller: Caller, ledger: Ledger, press: _Press, shop: Shop) -> Effect:
         paid=paid_at(payment.result),
         approval=press.approval,
         now=press.now,
+        handover=press.handover,
+        handed=press.handed,
     )
     return effect
 
@@ -668,6 +683,8 @@ class OrderCard:
     paid_at: datetime | None = None
     utc_offset_hours: int = 0  # время в карточке — по часам магазина
     pending: Decimal = ZERO  # возвраты, которые ЮKassa ещё проводит
+    handed_at: datetime | None = None  # когда зарегистрирован второй чек «Полный расчёт»: от него срок кнопки
+    handed: bool = False  # второй чек выбит: товар передан (время может быть ещё неизвестно)
 
     def buttons(self) -> tuple[tuple[str, Selection], ...]:
         """Весь заказ — пока из него ничего не возвращали; дальше — каждая невозвращённая позиция."""
@@ -703,11 +720,14 @@ class OrderCard:
             )
         if self.policy is not None and self.left > ZERO:
             zone = timezone(timedelta(hours=self.utc_offset_hours))
-            when = (
-                f"до {(self.paid_at + timedelta(days=self.policy.days)).astimezone(zone):%d.%m %H:%M}"
-                if self.paid_at is not None
-                else f"{self.policy.days} дн. от оплаты"
-            )
+            if self.handed_at is not None:
+                when = (
+                    f"до {(self.handed_at + timedelta(days=self.policy.days)).astimezone(zone):%d.%m %H:%M}"
+                )
+            elif self.handed:
+                when = f"{self.policy.days} дн. от второго чека «Полный расчёт» — он ещё регистрируется"
+            else:
+                when = f"без срока, пока товар не передан, затем {self.policy.days} дн. от второго чека"
             lines.append(
                 f"Правила магазина: кнопка «Вернуть» — {when}, позже — с причиной; "
                 f"с {display_rub(self.policy.second_approver_from)} возвратов по заказу — второй человек."
@@ -734,6 +754,7 @@ def order_card(
         raise RefundError("REFUNDS_UNREAD", "список возвратов прочитан не целиком — остаток не посчитать")
     operations = ledger.of(order)
     void_canceled(ledger, operations, listing.items)
+    closing = closing_receipt(caller, payment_id)
     paid = _value(payment.result) or ZERO
     left = refundable(payment.result, listing.items, operations)
     returned = refunded_positions(operations, payment_id, listing.items)
@@ -756,7 +777,39 @@ def order_card(
         paid_at(payment.result),
         utc_offset_hours,
         pending,
+        handed_at(closing),
+        closing is not None,
     )
+
+
+def closing_receipt(caller: Caller, payment_id: str) -> Row | None:
+    """Второй чек «Полный расчёт» по платежу: товар передан. None — чека нет, товар ещё не передан."""
+    listing = fetch_all(caller, "get_receipts", {"payment_id": payment_id})
+    if not listing.complete:
+        raise RefundError(
+            "RECEIPTS_UNREAD",
+            "чеки платежа прочитаны не целиком — признак расчёта для чека возврата не выбрать",
+        )
+    for row in listing.items:
+        if row.get("type") == "payment" and row.get("status") != "canceled" and closes_prepayment(row):
+            return row
+    return None
+
+
+def handed_at(receipt: Row | None) -> datetime | None:
+    """Когда выбит второй чек — время передачи товара для срока кнопки; без пояса — неизвестно."""
+    if receipt is None:
+        return None
+    for name in ("registered_at", "created_at"):
+        raw = receipt.get(name)
+        if not isinstance(raw, str):
+            continue
+        try:
+            moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return moment if moment.tzinfo is not None else None
+    return None
 
 
 def handed_over_already(caller: Caller, payment_id: str) -> Handover | None:
@@ -764,17 +817,7 @@ def handed_over_already(caller: Caller, payment_id: str) -> Handover | None:
 
     До второго чека признак берётся из способа получения (`handover_of`): предоплата.
     """
-    listing = fetch_all(caller, "get_receipts", {"payment_id": payment_id})
-    if not listing.complete:
-        raise RefundError(
-            "RECEIPTS_UNREAD",
-            "чеки платежа прочитаны не целиком — признак расчёта для чека возврата не выбрать",
-        )
-    closed = any(
-        r.get("type") == "payment" and r.get("status") != "canceled" and closes_prepayment(r)
-        for r in listing.items
-    )
-    return "at_payment" if closed else None
+    return "at_payment" if closing_receipt(caller, payment_id) is not None else None
 
 
 def approve(
@@ -860,8 +903,10 @@ def refund(
             now=now,
             shop=shop,
         )
-        if handover is None:
-            handover = handed_over_already(caller, payment_id)
+        handed: datetime | None = None
+        if handover is None and (closing := closing_receipt(caller, payment_id)) is not None:
+            # Второй чек ещё регистрируется — времени у него нет: товар передан только что.
+            handover, handed = "at_payment", handed_at(closing) or now
         args = refund_arguments(
             order,
             payment_id,
@@ -874,7 +919,7 @@ def refund(
             handover=handover,
         )
         buyer = buyer_key(ledger, customer)
-        press = _Press(order, payment_id, cart, selection, amount, handover, buyer, approval, now)
+        press = _Press(order, payment_id, cart, selection, amount, handover, buyer, approval, now, handed)
         effect = _check(caller, ledger, press, shop)
         intent = Intent(
             "refund",

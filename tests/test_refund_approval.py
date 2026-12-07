@@ -344,3 +344,17 @@ def test_daily_caps_survive_a_restart_through_the_journal(tmp_path: Path) -> Non
     assert day.press(first, PEONY).status == "done"
     day.restart()  # потолок считается по журналу, а не по памяти процесса
     assert day.press(second, DELIVERY).code == "REFUND_DAILY_COUNT"
+
+
+def test_after_the_handover_the_window_runs_from_the_second_receipt_then_a_reason_opens_it() -> None:
+    """Доставили через три дня после оплаты: в день передачи кнопка работает без причины, через двое
+    суток — только с причиной, и причина уходит в описание возврата в ЮKassa."""
+    day = Day()
+    sale = day.sale("peony-7", "mono-chrys")
+    day.clock.advance(3 * 24 * 3600)
+    hand_over(day, sale)
+    assert day.press(sale, DELIVERY).status == "done"
+    day.clock.advance(2 * 24 * 3600)
+    late = day.press(sale, PEONY)
+    assert (late.status, late.code) == ("refused", "REFUND_WINDOW_PASSED")
+    assert "дн. от передачи товара" in late.text

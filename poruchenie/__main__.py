@@ -159,7 +159,8 @@ def check_shop(directory: Path) -> int:
     _say(f"  тихие часы: {policy.quiet_start:%H:%M}–{policy.quiet_end:%H:%M}")
     refund = policy.refund
     _say(
-        f"  возврат: кнопка «Вернуть» — {refund.days} дн. от оплаты; "
+        f"  возврат: кнопка «Вернуть» — {refund.days} дн. от передачи товара (второй чек), до передачи — "
+        "без срока; "
         f"с {display_rub(refund.second_approver_from)} по заказу — двое; "
         f"одобрение — {refund.approval_minutes} мин и на один возврат"
     )
