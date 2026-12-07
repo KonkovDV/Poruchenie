@@ -33,7 +33,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from poruchenie.money import format_amount
+from poruchenie.money import display_rub
 from poruchenie.pricing import CartItem, PricingError, price_cart
 from poruchenie.receipt import Customer, ReceiptError, payment_arguments, receipt_total
 from poruchenie.shop import PLATFORM, Shop, ShopConfigError, load_shop
@@ -76,8 +76,8 @@ def _trial_order(shop: Shop) -> list[str]:
         return ["пробный заказ: чек не собрался"]
     total = receipt_total(receipt)
     return [
-        f"пробный заказ: «{product.title}», итог {format_amount(cart.total)} ₽, "
-        f"в чеке {len(items)} поз. на {format_amount(total)} ₽ — сходится",
+        f"пробный заказ: «{product.title}», итог {display_rub(cart.total)}, "
+        f"в чеке {len(items)} поз. на {display_rub(total)} — сходится",
     ]
 
 
@@ -95,10 +95,10 @@ def _model_line(shop: Shop) -> str | None:
         return None
     provider, budget = config.provider, config.budget
     key = "задан" if provider.key_env and os.environ.get(provider.key_env) else "не задан"
-    daily = f"{format_amount(config.daily_rub)} ₽" if config.daily_rub else "нет"
+    daily = f"{display_rub(config.daily_rub)}" if config.daily_rub else "нет"
     return (
         f"модель: {provider.name}, {provider.model}; ключ в переменной {provider.key_env} — {key}; "
-        f"на разговор {budget.tokens} токенов и {format_amount(budget.rub)} ₽, дневной лимит {daily}"
+        f"на разговор {budget.tokens} токенов и {display_rub(budget.rub)}, дневной лимит {daily}"
     )
 
 
@@ -147,12 +147,12 @@ def check_shop(directory: Path) -> int:
     policy = shop.policy
     token = "задана" if os.environ.get(shop.mcp.token_env) else "не задана"
     _say(f"«{shop.name}» ({shop.id}): настройка в порядке")
-    _say(f"  каталог: {len(shop.catalog)} поз.; доставка {format_amount(shop.delivery.price)} ₽")
+    _say(f"  каталог: {len(shop.catalog)} поз.; доставка {display_rub(shop.delivery.price)}")
     _say(f"  {_composition_line(shop)}")
     _say(
         f"  потолки: до {policy.max_qty_per_item} шт. позиции (платформа {PLATFORM.max_qty_per_item}), "
-        f"заказ до {format_amount(policy.max_order_total)} ₽ "
-        f"(платформа {format_amount(PLATFORM.max_order_total)} ₽)"
+        f"заказ до {display_rub(policy.max_order_total)} "
+        f"(платформа {display_rub(PLATFORM.max_order_total)})"
     )
     promos = [f"{p.code}{' (один раз на покупателя)' if p.once else ''}" for p in policy.promos.values()]
     _say(f"  промокоды: {', '.join(sorted(promos)) or 'нет'}")
@@ -160,13 +160,13 @@ def check_shop(directory: Path) -> int:
     refund = policy.refund
     _say(
         f"  возврат: кнопка «Вернуть» — {refund.days} дн. от оплаты; "
-        f"с {format_amount(refund.second_approver_from)} ₽ по заказу — двое; "
+        f"с {display_rub(refund.second_approver_from)} по заказу — двое; "
         f"одобрение — {refund.approval_minutes} мин и на один возврат"
     )
     _say(
         f"  потолки возвратов агента за день: {refund.daily_count} шт. "
-        f"и {format_amount(refund.daily_total)} ₽ на магазин, {refund.daily_per_buyer} шт. на покупателя "
-        f"(платформа {PLATFORM.max_daily_refunds} шт., {format_amount(PLATFORM.max_daily_refund_total)} ₽, "
+        f"и {display_rub(refund.daily_total)} на магазин, {refund.daily_per_buyer} шт. на покупателя "
+        f"(платформа {PLATFORM.max_daily_refunds} шт., {display_rub(PLATFORM.max_daily_refund_total)}, "
         f"{PLATFORM.max_daily_refunds_per_buyer} шт.); сверх — только в кабинете ЮKassa"
     )
     _say(f"  MCP ЮKassa: {shop.mcp.url}; токен в переменной {shop.mcp.token_env} — {token}")

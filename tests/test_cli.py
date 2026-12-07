@@ -16,7 +16,7 @@ def test_check_shop_reports_trial_order(
     assert "настройка в порядке" in out
     assert "токен в переменной POR_MCP_TOKEN_FLOWERS — не задана" in out
     assert "модель: cloud.ru" in out
-    assert "дневной лимит 300.00 ₽" in out
+    assert "дневной лимит 300\u00a0₽" in out
     assert "сходится" in out
     assert "промокоды: ПЕРВЫЙ10 (один раз на покупателя)" in out
     assert "субаккаунт (gateway_id): не задан" in out and "приветствие: «Здравствуйте! Я бот-продавец" in out
@@ -66,9 +66,11 @@ def test_check_shop_shows_refund_approval_and_daily_caps(
 ) -> None:
     assert main(["check-shop", str(SHOPS / "flowers")]) == 0
     out = capsys.readouterr().out
-    assert "с 10000.00 ₽ по заказу — двое; одобрение — 15 мин и на один возврат" in out
-    assert "потолки возвратов агента за день: 10 шт. и 30000.00 ₽ на магазин, 3 шт. на покупателя" in out
-    assert "(платформа 100 шт., 300000.00 ₽, 10 шт.); сверх — только в кабинете ЮKassa" in out
+    assert "с 10\u00a0000\u00a0₽ по заказу — двое; одобрение — 15 мин и на один возврат" in out
+    assert (
+        "потолки возвратов агента за день: 10 шт. и 30\u00a0000\u00a0₽ на магазин, 3 шт. на покупателя" in out
+    )
+    assert "(платформа 100 шт., 300\u00a0000\u00a0₽, 10 шт.); сверх — только в кабинете ЮKassa" in out
     shop = tmp_path / "loose-refunds"
     shop.mkdir()
     source = (SHOPS / "flowers" / "shop.yaml").read_text(encoding="utf-8")

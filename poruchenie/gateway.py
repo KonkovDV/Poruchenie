@@ -492,6 +492,13 @@ class Ledger:
         """Операции точно нет: сервер отказал или запрос не ушёл. Заказ снова свободен."""
         self._move(operation, "sent", "failed", note={"reason": reason} if reason else None)
 
+    def void(self, operation: Operation, reason: str) -> None:
+        """Объект в кассе создан, но касса его отменила (возврат `canceled`): денег не ушло — как отказ.
+
+        Идентификатор остаётся в записи `ok`, а запись `failed` говорит, почему объект не в счёт.
+        """
+        self._move(operation, "ok", "failed", note={"reason": reason, "voided": True})
+
     def decide(self, operation: Operation, object_id: str | None) -> None:
         """Решение владельца по операции, которую поиск не разрешил: это она — или её не было."""
         if operation.state != "escalated":

@@ -47,7 +47,7 @@ from poruchenie.mandate import (
 )
 from poruchenie.mcp import McpClient, Outcome
 from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport, WallClock
-from poruchenie.money import format_amount
+from poruchenie.money import display_rub, format_amount
 from poruchenie.nlu import clarify, parse
 from poruchenie.owner import alarms, build_report, funnel, funnel_lines, lapses, model_cost, render, renewals
 from poruchenie.pricing import CartItem, PricedCart, price_cart
@@ -161,17 +161,17 @@ def _cart(stand: Stand) -> tuple[PricedCart, Receiving]:
     stand.say(f"\n1. Покупатель: «{PHRASE}»")
     intent = parse(stand.shop, PHRASE, now=stand.clock.now())
     found = ", ".join(f"{line.sku} × {line.qty}" for line in intent.lines)
-    budget = f"до {format_amount(intent.budget)} ₽" if intent.budget else "не назван"
+    budget = f"до {display_rub(intent.budget)}" if intent.budget else "не назван"
     stand.say(f"   Разбор по каталогу: {found}; бюджет {budget}; цен из реплики в расчёте нет")
     for question in clarify(stand.shop, intent):
         stand.say(f"   Агент: «{question}»")
     stand.say(f"   Покупатель: «{ANSWER}»")
     cart = price_cart(stand.shop, [CartItem(line.sku, line.qty) for line in intent.lines])
     for line in cart.lines:
-        stand.say(f"   {line.title} × {line.qty} — {format_amount(line.net)} ₽")
+        stand.say(f"   {line.title} × {line.qty} — {display_rub(line.net)}")
     if cart.delivery is not None:
-        stand.say(f"   {cart.delivery.title} — {format_amount(cart.delivery.price)} ₽")
-    stand.say(f"   Итог {format_amount(cart.total)} ₽. Сумму считает код по каталогу, а не модель.")
+        stand.say(f"   {cart.delivery.title} — {display_rub(cart.delivery.price)}")
+    stand.say(f"   Итог {display_rub(cart.total)}. Сумму считает код по каталогу, а не модель.")
     when = intent.when
     receiving = Receiving(
         "delivery",
@@ -252,7 +252,7 @@ def _payment(stand: Stand, mandate: Mandate, cart: PricedCart) -> Expected:
         stand.log("payment.link_rejected", mandate, {"payment_id": payment_id, "why": why})
         raise DemoError(f"ссылку покупателю не отправляем: {why}. Владельцу — тревога, денег не списано")
     stand.say(f"  MCP ← {payment['status']}, ссылка на оплату: {link} — домен ЮKassa проверен")
-    stand.say(f"   Сумма платежа = итог поручения = сумма чека = {format_amount(cart.total)} ₽")
+    stand.say(f"   Сумма платежа = итог поручения = сумма чека = {display_rub(cart.total)}")
     return expected
 
 
@@ -417,9 +417,7 @@ class _Day:
         if paid_after is not None:
             self.buyers.append((self.clock.now() + timedelta(minutes=paid_after), sale))
         title = cart.lines[0].title
-        self.say(
-            f"{self.time()} Заказ {marker}: «{title}», {format_amount(cart.total)} ₽ — ссылка у покупателя."
-        )
+        self.say(f"{self.time()} Заказ {marker}: «{title}», {display_rub(cart.total)} — ссылка у покупателя.")
         return sale
 
     def talk(self, *, at: int, paid_after: int | None = None) -> _Sale:
@@ -560,7 +558,11 @@ class _Day:
             approval=approval,
             now=self.clock.now(),
         )
-        self.say(f"{label}: {result.text}" if result.status == "done" else f"{label} — отказ: {result.text}")
+        self.say(
+            f"{label}: {result.text}"
+            if result.status in ("done", "pending")
+            else f"{label} — отказ: {result.text}"
+        )
 
 
 def run_owner_day(say: Say) -> int:

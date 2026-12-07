@@ -50,9 +50,19 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from poruchenie.canonical import JsonValue, canonical_json
-from poruchenie.gateway import GatewayError, Intent, Ledger, Operation, Resolution, refusal, send, settle
+from poruchenie.gateway import (
+    GatewayError,
+    Intent,
+    Ledger,
+    Operation,
+    Resolution,
+    Sent,
+    refusal,
+    send,
+    settle,
+)
 from poruchenie.mcp import Caller, Outcome, fetch_all
-from poruchenie.money import CURRENCY, KOPECK, ZERO, format_amount
+from poruchenie.money import CURRENCY, KOPECK, ZERO, display_rub, format_amount
 from poruchenie.pricing import PricedCart
 from poruchenie.receipt import (
     PAYMENT_MODE,
@@ -90,7 +100,7 @@ MODES = {
 }
 CABINET = "агент такой возврат не отправит — вернуть деньги можно в личном кабинете ЮKassa"
 
-Status = Literal["done", "searching", "owner", "refused"]
+Status = Literal["done", "pending", "searching", "owner", "refused"]
 Row = Mapping[str, Any]
 
 
@@ -175,15 +185,15 @@ class Effect:
             )
         if (self.amount, self.positions) != (now.amount, now.positions):
             found.append(
-                f"одобряли возврат {_quoted(self.positions)} на {format_amount(self.amount)} ₽, "
-                f"а нажат {_quoted(now.positions)} на {format_amount(now.amount)} ₽"
+                f"одобряли возврат {_quoted(self.positions)} на {display_rub(self.amount)}, "
+                f"а нажат {_quoted(now.positions)} на {display_rub(now.amount)}"
             )
         if self.payment_mode != now.payment_mode:
             was, became = MODES.get(self.payment_mode, "?"), MODES.get(now.payment_mode, "?")
             found.append(f"признак расчёта в чеке возврата был «{was}», стал «{became}»")
         if _rub(self.refunded) != _rub(now.refunded):
-            was, became = _rub(self.refunded), _rub(now.refunded)
-            found.append(f"по платежу уже вернули {became} ₽, а при одобрении — {was} ₽")
+            was, became = display_rub(self.refunded), display_rub(now.refunded)
+            found.append(f"по платежу уже вернули {became}, а при одобрении — {was}")
         if self.returned != now.returned:
             was, became = _quoted(self.returned), _quoted(now.returned)
             found.append(f"уже возвращённые позиции: при одобрении {was}, сейчас {became}")
@@ -327,19 +337,46 @@ def refunded_positions(
     Источников два: свои операции из журнала и описания возвратов из `get_refunds` — второе
     работает и для возвратов, о которых журнал этого процесса не знает.
     """
+    rows = tuple(refunds)
+    canceled = {str(row.get("id")) for row in rows if row.get("status") == "canceled"}
     own = {
         position
         for op in operations
-        if op.intent.kind == "refund" and op.intent.payment_id == payment_id and op.state != "failed"
+        if op.intent.kind == "refund"
+        and op.intent.payment_id == payment_id
+        and op.state != "failed"
+        and op.object_id not in canceled
         for position in op.intent.positions
     }
-    for row in refunds:
+    for row in rows:
         if str(row.get("payment_id")) != payment_id or row.get("status") == "canceled":
             continue
         match = POSITIONS.search(str(row.get("description") or ""))
         if match is not None:
             own.update(position for position in match.group(2).split(",") if position)
     return frozenset(own)
+
+
+# Почему ЮKassa отменила возврат (`cancellation_details.reason`) — словами владельца; прочие — кодом.
+CANCELED_WHY = {
+    "insufficient_funds": "на балансе магазина в ЮKassa не хватило денег на возврат — пополните баланс",
+    "general_decline": "ЮKassa не назвала причину — уточните в поддержке",
+    "rejected_by_timeout": "банк покупателя не ответил вовремя",
+}
+
+
+def canceled_why(row: Row) -> str:
+    details = row.get("cancellation_details")
+    reason = str(details.get("reason") or "") if isinstance(details, Mapping) else ""
+    return CANCELED_WHY.get(reason, f"причина {reason}" if reason else "причину ЮKassa не прислала")
+
+
+def void_canceled(ledger: Ledger, operations: Iterable[Operation], refunds: Iterable[Row]) -> None:
+    """Свои возвраты, которые касса отменила после ответа: в журнал — «денег не ушло», позиции свободны."""
+    canceled = {str(row.get("id")): row for row in refunds if row.get("status") == "canceled"}
+    for op in operations:
+        if op.intent.kind == "refund" and op.state == "ok" and op.object_id in canceled:
+            ledger.void(op, f"ЮKassa отменила возврат {op.object_id}: {canceled_why(canceled[op.object_id])}")
 
 
 def paid_at(payment: Row) -> datetime | None:
@@ -372,8 +409,8 @@ def check_policy(
     if refunded + amount >= policy.second_approver_from and len(people) < 2:  # noqa: PLR2004 — двое
         raise RefundError(
             "SECOND_APPROVER",
-            f"возвраты по заказу от {format_amount(policy.second_approver_from)} ₽ подтверждают двое: "
-            f"с этим возвратом выйдет {format_amount(refunded + amount)} ₽ — нужен второй человек",
+            f"возвраты по заказу от {display_rub(policy.second_approver_from)} подтверждают двое: "
+            f"с этим возвратом выйдет {display_rub(refunded + amount)} — нужен второй человек",
         )
     if approval.late_reason.strip():
         return  # после срока — можно, причина уйдёт в описание возврата и в журнал
@@ -448,8 +485,8 @@ def check_caps(policy: RefundPolicy, today: Sequence[Intent], *, amount: Decimal
     if spent + amount > policy.daily_total:
         raise RefundError(
             "REFUND_DAILY_TOTAL",
-            f"возвраты агента за сегодня — {format_amount(spent)} ₽, с этим выйдет "
-            f"{format_amount(spent + amount)} ₽, а потолок дня — {format_amount(policy.daily_total)} ₽ "
+            f"возвраты агента за сегодня — {display_rub(spent)}, с этим выйдет "
+            f"{display_rub(spent + amount)}, а потолок дня — {display_rub(policy.daily_total)} "
             f"(policy.refund.daily_total): {CABINET}",
         )
     same = sum(1 for intent in today if buyer and intent.buyer == buyer)
@@ -554,12 +591,13 @@ def _check(caller: Caller, ledger: Ledger, press: _Press, shop: Shop) -> Effect:
     listing = fetch_all(caller, "get_refunds", {"payment_id": press.payment_id})
     if not listing.complete:
         raise RefundError("REFUNDS_UNREAD", "список возвратов прочитан не целиком — остаток не посчитать")
+    void_canceled(ledger, operations, listing.items)
     _already(refunded_positions(operations, press.payment_id, listing.items), press.selection)
     left = refundable(payment.result, listing.items, operations)
     if press.amount > left:
         raise RefundError(
             "OVER_REFUND",
-            f"к возврату осталось {format_amount(left)} ₽, а выбрано на {format_amount(press.amount)} ₽",
+            f"к возврату осталось {display_rub(left)}, а выбрано на {display_rub(press.amount)}",
         )
     effect = _effect(
         press.order,
@@ -603,7 +641,7 @@ def resolution_result(resolution: Resolution, operation: Operation) -> RefundRes
     """Итог поиска после потерянного ответа — словами владельца."""
     amount = operation.intent.amount
     if resolution.verdict == "accept":
-        text = f"Возврат {format_amount(amount)} ₽ найден в списке после потерянного ответа; второго нет."
+        text = f"Возврат {display_rub(amount)} найден в списке после потерянного ответа; второго нет."
         return RefundResult("done", amount, text, refund_id=resolution.found, operation=operation)
     if resolution.verdict == "wait":
         text = (
@@ -629,6 +667,7 @@ class OrderCard:
     policy: RefundPolicy | None = None
     paid_at: datetime | None = None
     utc_offset_hours: int = 0  # время в карточке — по часам магазина
+    pending: Decimal = ZERO  # возвраты, которые ЮKassa ещё проводит
 
     def buttons(self) -> tuple[tuple[str, Selection], ...]:
         """Весь заказ — пока из него ничего не возвращали; дальше — каждая невозвращённая позиция."""
@@ -648,14 +687,20 @@ class OrderCard:
         """Карточка словами владельца: оплачено, возвращено и кнопки с суммами."""
         refunded = self.paid - self.left
         buttons = " ".join(
-            f"[Вернуть: {title} — {format_amount(refund_amount(self.cart, selection))} ₽]"
+            f"[Вернуть: {title} — {display_rub(refund_amount(self.cart, selection))}]"
             for title, selection in self.buttons()
         )
         lines = [
-            f"Заказ {self.order}: оплачено {format_amount(self.paid)} ₽, "
-            f"возвращено {format_amount(refunded)} ₽, можно вернуть {format_amount(self.left)} ₽.",
+            f"Заказ {self.order}: оплачено {display_rub(self.paid)}, "
+            f"возвращено {display_rub(refunded)}, можно вернуть {display_rub(self.left)}.",
             buttons or "Возвращать больше нечего.",
         ]
+        if self.pending > ZERO:
+            lines.insert(
+                1,
+                f"Из возвращённого {display_rub(self.pending)} ЮKassa ещё проводит: "
+                "у покупателя деньги будут, когда возврат пройдёт.",
+            )
         if self.policy is not None and self.left > ZERO:
             zone = timezone(timedelta(hours=self.utc_offset_hours))
             when = (
@@ -665,7 +710,7 @@ class OrderCard:
             )
             lines.append(
                 f"Правила магазина: кнопка «Вернуть» — {when}, позже — с причиной; "
-                f"с {format_amount(self.policy.second_approver_from)} ₽ возвратов по заказу — второй человек."
+                f"с {display_rub(self.policy.second_approver_from)} возвратов по заказу — второй человек."
             )
         return lines
 
@@ -688,11 +733,29 @@ def order_card(
     if not listing.complete:
         raise RefundError("REFUNDS_UNREAD", "список возвратов прочитан не целиком — остаток не посчитать")
     operations = ledger.of(order)
+    void_canceled(ledger, operations, listing.items)
     paid = _value(payment.result) or ZERO
     left = refundable(payment.result, listing.items, operations)
     returned = refunded_positions(operations, payment_id, listing.items)
+    pending = sum(
+        (
+            _value(row) or ZERO
+            for row in listing.items
+            if str(row.get("payment_id")) == payment_id and row.get("status") == "pending"
+        ),
+        ZERO,
+    )
     return OrderCard(
-        order, payment_id, cart, paid, left, returned, policy, paid_at(payment.result), utc_offset_hours
+        order,
+        payment_id,
+        cart,
+        paid,
+        left,
+        returned,
+        policy,
+        paid_at(payment.result),
+        utc_offset_hours,
+        pending,
     )
 
 
@@ -743,6 +806,7 @@ def approve(
     listing = fetch_all(caller, "get_refunds", {"payment_id": payment_id})
     if not listing.complete:
         raise RefundError("REFUNDS_UNREAD", "список возвратов прочитан не целиком — остаток не посчитать")
+    void_canceled(ledger, ledger.of(order), listing.items)
     effect = _effect(
         order,
         payment_id,
@@ -785,8 +849,7 @@ def refund(
         if proposed is not None and proposed != amount:
             raise RefundError(
                 "AMOUNT_MISMATCH",
-                f"по позициям заказа возврат {format_amount(amount)} ₽, "
-                f"а предложено {format_amount(proposed)} ₽",
+                f"по позициям заказа возврат {display_rub(amount)}, а предложено {display_rub(proposed)}",
             )
         _ready(
             ledger,
@@ -842,12 +905,34 @@ def refund(
         return RefundResult("refused", proposed if proposed is not None else ZERO, exc.detail, exc.code)
     sent = send(caller, ledger, operation, args, now=now)
     if sent.status == "created":
-        text = f"Возврат {format_amount(amount)} ₽ оформлен с чеком возврата."
-        return RefundResult("done", amount, text, refund_id=sent.object_id, operation=operation)
+        return _created(ledger, sent, amount)
     if sent.resolution is None:  # сервер отказал: возврата точно нет
         text = _server_refusal(sent.outcome)
         return RefundResult("refused", amount, text, "SERVER_REFUSED", operation=operation)
     return resolution_result(sent.resolution, operation)
+
+
+def _created(ledger: Ledger, sent: Sent, amount: Decimal) -> RefundResult:
+    """Касса создала возврат, но деньги ушли, только если он `succeeded`: `canceled` — денег нет."""
+    operation, row = sent.operation, sent.outcome.result or {}
+    refund_id = operation.object_id
+    status = row.get("status")
+    if status == "canceled":
+        why = canceled_why(row)
+        ledger.void(operation, f"ЮKassa отменила возврат {refund_id}: {why}")
+        text = (
+            f"ЮKassa отменила возврат {display_rub(amount)}: {why}. "
+            "Денег покупателю не ушло — эти позиции можно вернуть снова."
+        )
+        return RefundResult("refused", amount, text, "REFUND_CANCELED", refund_id, operation)
+    if status != "succeeded":
+        text = (
+            f"Возврат {display_rub(amount)} оформлен, ЮKassa его ещё проводит: "
+            "чем кончится — видно в карточке заказа."
+        )
+        return RefundResult("pending", amount, text, refund_id=refund_id, operation=operation)
+    text = f"Возврат {display_rub(amount)} оформлен с чеком возврата."
+    return RefundResult("done", amount, text, refund_id=refund_id, operation=operation)
 
 
 def follow_up(caller: Caller, ledger: Ledger, operation: Operation, *, now: datetime) -> RefundResult:

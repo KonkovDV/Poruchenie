@@ -222,6 +222,8 @@ class _Refund:
     created: datetime
     description: str | None = None
     status: str = "succeeded"
+    reason: str | None = None  # cancellation_details.reason отменённого возврата
+    receipt: Mapping[str, Any] | None = None  # чек возврата ждёт, пока возврат не пройдёт
 
 
 @dataclass
@@ -368,6 +370,7 @@ class McpSimulator:
         self._receipts: dict[str, _Receipt] = {}
         self._invoices: dict[str, _Invoice] = {}
         self._methods: dict[str, bool] = {}  # сохранённый способ оплаты → банк отклоняет автоплатёж
+        self._refund_ending: tuple[str, str | None] = ("succeeded", None)  # чем касса кончает возвраты
         self._keys: dict[str, tuple[str, Any, tuple[int, View]]] = {}  # ключ идемпотентности → ответ API
         self._api_tools = {str(tool["name"]): tool for tool in load_snapshot()}
         self.account: View = copy.deepcopy(dict(ACCOUNT))
@@ -552,6 +555,21 @@ class McpSimulator:
             raise SimulatorError(f"способ оплаты {payment_method_id} не сохранён")
         self._methods[payment_method_id] = True
 
+    def refunds_end_as(self, status: str, reason: str | None = None) -> None:
+        """Чем кончатся следующие возвраты: `pending` — касса ещё проводит, `canceled` — отменила."""
+        if status not in ("succeeded", "pending", "canceled"):
+            raise SimulatorError(f"у возврата нет статуса {status}")
+        self._refund_ending = (status, reason)
+
+    def finish_refund(self, refund_id: str, status: str, reason: str | None = None) -> None:
+        """Возврат в `pending` доходит до конца: `succeeded` — с чеком возврата, `canceled` — без денег."""
+        refund = self._refunds.get(refund_id)
+        if refund is None or refund.status != "pending" or status not in ("succeeded", "canceled"):
+            raise SimulatorError(f"возврат {refund_id} не ждёт исхода {status}")
+        refund.status, refund.reason = status, reason
+        if status == "succeeded" and refund.receipt is not None:
+            self._add_receipt("refund", refund.payment_id, refund.id, refund.receipt)
+
     def open_invoice(self, invoice_id: str) -> str:
         """«К оплате» на странице счёта: каждое нажатие создаёт новый платёж без description."""
         self._settle()
@@ -692,6 +710,11 @@ class McpSimulator:
         }
         if refund.description is not None:
             view["description"] = refund.description
+        if refund.status == "canceled":
+            view["cancellation_details"] = {
+                "party": "yoo_money",
+                "reason": refund.reason or "general_decline",
+            }
         return view
 
     def _receipt_view(self, receipt: _Receipt) -> View:
@@ -801,8 +824,12 @@ class McpSimulator:
         # Через MCP ключа идемпотентности нет: каждый вызов — новый возврат, как 05.12 вживую.
         refund = _Refund(self._new_id("", "0015-5001-9000"), payment.id, amount, self.clock.now())
         refund.description = args.get("description")
+        refund.status, refund.reason = self._refund_ending
         self._refunds[refund.id] = refund
-        self._add_receipt("refund", payment.id, refund.id, receipt)
+        if refund.status == "succeeded":  # чек возврата — только по прошедшему возврату
+            self._add_receipt("refund", payment.id, refund.id, receipt)
+        elif refund.status == "pending":
+            refund.receipt = receipt
         return self._refund_view(refund)
 
     def _get_refund(self, args: Args) -> View:

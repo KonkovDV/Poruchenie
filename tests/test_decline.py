@@ -165,9 +165,8 @@ def test_owner_does_not_chase_a_buyer_who_said_no_and_sees_who_will_think() -> N
     gone, _ = _carded()
     gone.dialog.hear("передумал")
     lines = funnel_lines(funnel(gone.journal, since=since), zone=UTC)
-    assert any(
-        line.startswith("Отказались в разговоре: 1 на 3340.00 ₽ — агент не уговаривал") for line in lines
-    )
+    gone_line = "Отказались в разговоре: 1 на 3\u00a0340\u00a0₽ — агент не уговаривал"
+    assert any(line.startswith(gone_line) for line in lines)
     assert "Кому написать сегодня:" not in lines
 
     later, _ = _carded()

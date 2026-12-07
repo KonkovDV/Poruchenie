@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import secrets
+import sqlite3
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -11,6 +13,7 @@ from typing import Any
 import pytest
 
 from poruchenie.gateway import GatewayError, Intent, Ledger, resolve
+from poruchenie.journal import Journal
 from poruchenie.mandate import new_mandate_id
 from poruchenie.mcp import McpClient, Outcome
 from poruchenie.mcp_sim import FakeClock, McpSimulator, SimulatorTransport
@@ -188,7 +191,7 @@ def test_refund_made_in_the_cabinet_lowers_what_is_left() -> None:
     stand.clock.advance(5)
     result = stand.press(Selection.whole(stand.cart))
     assert (result.status, result.code) == ("refused", "OVER_REFUND")
-    assert "4480.00" in result.text
+    assert "4\u00a0480\u00a0₽" in result.text
     goods = stand.press(Selection(frozenset({"peony-7", "mono-chrys"})))
     assert (goods.status, goods.amount) == ("done", Decimal("4480.00"))
 
@@ -385,3 +388,60 @@ def test_positions_refunded_by_another_process_are_seen_in_yookassa() -> None:
     stand.clock.advance(5)
     again = stand.press(Selection(delivery=True))
     assert (again.status, again.code) == ("refused", "ALREADY_REFUNDED")
+
+
+def _card(stand: Stand) -> list[str]:
+    current = order_card(
+        stand.client, stand.ledger, order=stand.order, payment_id=stand.payment_id, cart=stand.cart
+    )
+    return current.lines()
+
+
+def test_refund_canceled_by_yookassa_is_not_done_and_frees_the_positions() -> None:
+    stand = Stand()
+    stand.pay()
+    stand.simulator.refunds_end_as("canceled", "insufficient_funds")
+    first = stand.press(Selection.whole(stand.cart))
+    assert (first.status, first.code) == ("refused", "REFUND_CANCELED")
+    assert "не хватило денег" in first.text and "не ушло" in first.text
+    assert first.operation is not None and first.operation.state == "failed"
+    assert first.refund_id is not None  # объект в кассе есть, но он не в счёт
+    stand.simulator.refunds_end_as("succeeded")
+    stand.clock.advance(60)
+    again = stand.press(Selection.whole(stand.cart))
+    assert (again.status, again.amount) == ("done", stand.cart.total)
+    assert sorted(row["status"] for row in stand.refunds()) == ["canceled", "succeeded"]
+
+
+def test_refund_still_in_progress_is_not_done_and_a_later_cancel_frees_it() -> None:
+    stand = Stand()
+    stand.pay()
+    stand.simulator.refunds_end_as("pending")
+    first = stand.press(Selection(frozenset({"mono-chrys"})))
+    assert first.status == "pending" and "ещё проводит" in first.text
+    stand.clock.advance(5)
+    assert any("1\u00a0490\u00a0₽ ЮKassa ещё проводит" in line for line in _card(stand))
+    stand.clock.advance(60)
+    twice = stand.press(Selection(frozenset({"mono-chrys"})))
+    assert twice.code == "ALREADY_REFUNDED"  # деньги в пути — второй раз не вернуть
+    assert first.refund_id is not None and first.operation is not None
+    stand.simulator.finish_refund(first.refund_id, "canceled", "rejected_by_timeout")
+    stand.clock.advance(60)
+    assert not any("ещё проводит" in line for line in _card(stand))
+    assert first.operation.state == "failed"  # карточка прочитала отмену и записала её в журнал
+    stand.simulator.refunds_end_as("succeeded")
+    third = stand.press(Selection(frozenset({"mono-chrys"})))
+    assert (third.status, third.amount) == ("done", Decimal("1490.00"))
+
+
+def test_canceled_refund_survives_a_restart_as_not_counted() -> None:
+    stand = Stand()
+    journal = Journal(sqlite3.connect(":memory:"), secrets.token_bytes(32))
+    stand.ledger = Ledger(journal=journal, clock=stand.clock.now)
+    stand.pay()
+    stand.simulator.refunds_end_as("canceled", "general_decline")
+    assert stand.press(Selection.whole(stand.cart)).code == "REFUND_CANCELED"
+    restored = Ledger.restore(journal, stand.clock.now)
+    [operation] = restored.of(stand.order)
+    assert (operation.state, operation.object_id) == ("failed", stand.refunds()[0]["id"])
+    assert not restored.busy(stand.order)

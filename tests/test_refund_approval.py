@@ -185,7 +185,7 @@ def test_approval_for_another_amount_or_positions_is_stale() -> None:
     delivery = day.approve(sale, DELIVERY)
     result = day.press(sale, Selection.whole(sale.cart), delivery)
     assert (result.status, result.code) == ("refused", "APPROVAL_STALE")
-    assert "одобряли возврат «доставка» на 350.00 ₽, а нажат «mono-chrys, peony-7, доставка»" in result.text
+    assert "одобряли возврат «доставка» на 350\u00a0₽, а нажат «mono-chrys, peony-7, доставка»" in result.text
     other = day.sale("peony-7")
     assert day.press(other, DELIVERY, delivery).code == "APPROVAL_STALE"  # одобрение чужого заказа
     assert day.ledger.of(sale.order) == () and day.ledger.of(other.order) == ()
@@ -204,7 +204,7 @@ def test_approval_goes_stale_when_refunds_change_after_it() -> None:
     day.clock.advance(5)  # список возвратов догнал
     result = day.press(sale, PEONY, approval)
     assert (result.status, result.code) == ("refused", "APPROVAL_STALE")
-    assert "по платежу уже вернули 350.00 ₽, а при одобрении — 0.00 ₽" in result.text
+    assert "по платежу уже вернули 350\u00a0₽, а при одобрении — 0\u00a0₽" in result.text
     [entry] = [e for e in day.journal.entries(sale.order) if e.kind == "refund.refused"]
     assert entry.payload["nonce"] == approval.nonce and entry.payload["digest"] == approval.digest
     assert day.ledger.of(sale.order) == ()  # денег агент не двигал
@@ -298,7 +298,7 @@ def test_daily_total_cap_counts_rubles_of_the_shop_day() -> None:
     assert day.press(big, Selection.whole(big.cart)).status == "done"  # 4 830 ₽
     result = day.press(small, Selection(frozenset({"tulip-15"})))  # ещё 1 890 ₽
     assert (result.status, result.code) == ("refused", "REFUND_DAILY_TOTAL")
-    assert "с этим выйдет 6720.00 ₽, а потолок дня — 5200.00 ₽" in result.text
+    assert "с этим выйдет 6\u00a0720\u00a0₽, а потолок дня — 5\u00a0200\u00a0₽" in result.text
     assert "личном кабинете ЮKassa" in result.text
     assert day.press(small, DELIVERY).status == "done"  # 4 830 + 350 — в потолке
 

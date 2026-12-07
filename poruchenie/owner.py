@@ -30,7 +30,7 @@ from typing import Any, Literal
 
 from poruchenie.journal import Journal
 from poruchenie.mcp import Caller, Outcome, fetch_all
-from poruchenie.money import KOPECK, ZERO, format_amount
+from poruchenie.money import KOPECK, ZERO, display_rub
 
 RECEIPT_GRACE = timedelta(minutes=10)  # чек регистрируется за 20–25 с; через 10 минут это уже сбой
 LINK_WARN = timedelta(minutes=45)  # неоплаченную ссылку сервер отменяет примерно через 62 минуты
@@ -275,16 +275,16 @@ def funnel_lines(found: Funnel, *, zone: timezone) -> list[str]:
     ]
     gone = [s for s in found.stuck if s.declined == "no"]
     if gone:
-        lost = format_amount(sum((s.total for s in gone), start=ZERO))
+        lost = display_rub(sum((s.total for s in gone), start=ZERO))
         lines.append(
-            f"Отказались в разговоре: {len(gone)} на {lost} ₽ — агент не уговаривал и не напоминал, "
+            f"Отказались в разговоре: {len(gone)} на {lost} — агент не уговаривал и не напоминал, "
             "писать им не нужно."
         )
     stuck = [s for s in found.stuck if s.declined != "no"]
     cards = [s for s in stuck if s.stage == "card"]
     unpaid = [s for s in stuck if s.stage == "confirmed"]
     parts = [
-        f"{label} — {len(group)} на {format_amount(sum((s.total for s in group), start=ZERO))} ₽"
+        f"{label} — {len(group)} на {display_rub(sum((s.total for s in group), start=ZERO))}"
         for label, group in (("карточка без «Подтверждаю»", cards), ("подтверждено, оплаты нет", unpaid))
         if group
     ]
@@ -303,14 +303,14 @@ def funnel_lines(found: Funnel, *, zone: timezone) -> list[str]:
             where = "карточка не подтверждена" if s.stage == "card" else "ссылка не оплачена"
             state = f"покупатель сказал, что подумает; агент не напоминает — {where}"
         lines.append(
-            f"  — {s.buyer or 'покупатель'}, {when:%d.%m %H:%M}: {s.what}, {format_amount(s.total)} ₽ — "
+            f"  — {s.buyer or 'покупатель'}, {when:%d.%m %H:%M}: {s.what}, {display_rub(s.total)} — "
             f"{state} (разговор {s.ref})"
         )
     return lines
 
 
 def _kopecks(rub: Decimal) -> str:
-    return format_amount(rub.quantize(KOPECK, rounding=ROUND_CEILING))
+    return display_rub(rub.quantize(KOPECK, rounding=ROUND_CEILING))
 
 
 def _at(row: Row) -> datetime | None:
@@ -383,7 +383,7 @@ def build_report(caller: Caller, *, since: datetime, now: datetime) -> OwnerRepo
 
 
 def _no_receipt(p: Row) -> str:
-    return f"чек не зарегистрирован: платёж {p.get('id')} на {format_amount(_sum([p]))} ₽ — проверьте кассу"
+    return f"чек не зарегистрирован: платёж {p.get('id')} на {display_rub(_sum([p]))} — проверьте кассу"
 
 
 def by_agent(p: Row) -> bool:
@@ -425,8 +425,8 @@ def render(
     quiet = [p for p in report.links_expired if str(p.get("id")) in lapsed]
     again = [p for p in report.links_expired if str(p.get("id")) in renewed]
     lines = [
-        f"Оплачено заказов: {len(report.paid)} на {format_amount(report.paid_total)} ₽; "
-        f"возвращено {format_amount(report.refunded_total)} ₽.",
+        f"Оплачено заказов: {len(report.paid)} на {display_rub(report.paid_total)}; "
+        f"возвращено {display_rub(report.refunded_total)}.",
     ]
     if report.modes == {True}:  # показ на тестовой кассе не выдаётся за живые деньги
         lines.append("Касса в тестовом режиме: деньги в этой сводке не настоящие.")
@@ -436,16 +436,14 @@ def render(
     others = [p for p in report.paid if not by_agent(p)]
     if others:  # списки отдают весь магазин: оборот агента не смешивается с чужим
         lines.append(
-            f"Из них не по поручениям агента: {len(others)} на {format_amount(_sum(others))} ₽ — "
+            f"Из них не по поручениям агента: {len(others)} на {display_rub(_sum(others))} — "
             "платежи из кабинета, проб и других программ."
         )
     if model is not None:
         paid = len(mine)
-        per_order = (
-            f"{_kopecks(model.rub / paid)} ₽ на оплаченный заказ" if paid else "оплаченных заказов нет"
-        )
+        per_order = f"{_kopecks(model.rub / paid)} на оплаченный заказ" if paid else "оплаченных заказов нет"
         lines.append(
-            f"Модель стоила {_kopecks(model.rub)} ₽ — {per_order} "
+            f"Модель стоила {_kopecks(model.rub)} — {per_order} "
             f"(разговоров: {model.dialogs}, ответов модели: {model.answers})."
         )
     lines += path
@@ -464,7 +462,7 @@ def render(
         *(_no_receipt(p) for p in report.without_receipt),
         *(_expiring(p, report.now) for p in report.links_expiring),
         *(_expired(p) for p in report.links_expired if str(p.get("id")) not in renewed | lapsed.keys()),
-        *(f"возврат {r.get('id')} на {format_amount(_sum([r]))} ₽ ещё в работе" for r in report.refunds_open),
+        *(f"возврат {r.get('id')} на {display_rub(_sum([r]))} ещё в работе" for r in report.refunds_open),
         *(f"список {tool} прочитан не целиком — сверка неполная" for tool in report.incomplete),
         *(
             f"запись {row} без суммы или времени — в сверку не вошла, проверьте кабинет"

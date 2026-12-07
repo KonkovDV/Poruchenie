@@ -26,18 +26,21 @@ def test_owner_day_finds_every_case() -> None:
     lines: list[str] = []
     assert run_owner_day(lines.append) == 0
     text = "\n".join(lines)
-    assert "Оплачено заказов: 2 на 6980.00 ₽; возвращено 350.00 ₽." in text
+    assert "Оплачено заказов: 2 на 6\u00a0980\u00a0₽; возвращено 350\u00a0₽." in text
     assert "Разговор D-" in text and "модель собрала корзину и поручение" in text
     assert "на оплаченный заказ (разговоров: 2, ответов модели: 2)." in text
-    assert "«Вернуть» доставку по первому заказу: Возврат 350.00 ₽ оформлен с чеком возврата." in text
+    assert "«Вернуть» доставку по первому заказу: Возврат 350\u00a0₽ оформлен с чеком возврата." in text
     assert "«Вернуть» ещё раз — отказ: эти позиции уже возвращены: доставка" in text
     assert "чек не зарегистрирован" in text
     assert "ссылка не оплачена 50 мин" in text
     assert "ссылка истекла без оплаты" in text
     assert "Путь заказов: разговоров 2 → карточка 2 → «Подтверждаю» 1 → «Оплачено» 1" in text
     assert "Касса в тестовом режиме: деньги в этой сводке не настоящие." in text  # симулятор — тестовая касса
-    assert "Где застряли деньги: карточка без «Подтверждаю» — 1 на 3340.00 ₽." in text
-    assert "  — tg:100200301, 05.12 16:40: Букет из 7 розовых пионов × 1, 3340.00 ₽ — карточка не" in text
+    assert "Где застряли деньги: карточка без «Подтверждаю» — 1 на 3\u00a0340\u00a0₽." in text
+    assert (
+        "  — tg:100200301, 05.12 16:40: Букет из 7 розовых пионов × 1, 3\u00a0340\u00a0₽ — карточка не"
+        in text
+    )
 
 
 def test_agent_watches_every_payment_and_owner_refunds_from_the_card() -> None:
@@ -48,9 +51,9 @@ def test_agent_watches_every_payment_and_owner_refunds_from_the_card() -> None:
     assert "Агент → покупателю" in text and "«Оплачено в тестовой кассе ЮKassa" in text
     assert "Агент → владельцу" in text and "чек ЮKassa через 5 мин всё ещё не зарегистрирован" in text
     assert "«Напоминаю об оплате" in text
-    assert "оплачено 3340.00 ₽, возвращено 0.00 ₽, можно вернуть 3340.00 ₽." in text
-    assert "оплачено 3340.00 ₽, возвращено 350.00 ₽, можно вернуть 2990.00 ₽." in text
-    assert "[Вернуть: Букет из 7 розовых пионов — 2990.00 ₽]" in text
+    assert "оплачено 3\u00a0340\u00a0₽, возвращено 0\u00a0₽, можно вернуть 3\u00a0340\u00a0₽." in text
+    assert "оплачено 3\u00a0340\u00a0₽, возвращено 350\u00a0₽, можно вернуть 2\u00a0990\u00a0₽." in text
+    assert "[Вернуть: Букет из 7 розовых пионов — 2\u00a0990\u00a0₽]" in text
     assert (
         "Агент за день сам: «оплата получена» — 2, «Оплачено» — 1, напоминаний — 2, новых ссылок — 1, "
         "тревог владельцу — 2" in text
@@ -130,9 +133,9 @@ def test_turnover_not_from_the_agent_is_named_apart() -> None:
     }
     report = build_report(_Lists(rows), since=now - timedelta(days=1), now=now)
     lines = render(report, ModelCost(Decimal("0.17"), answers=4, dialogs=1))
-    assert lines[0] == "Оплачено заказов: 2 на 3357.00 ₽; возвращено 0.00 ₽."
-    assert lines[1].startswith("Из них не по поручениям агента: 1 на 17.00 ₽")
-    assert "0.17 ₽ на оплаченный заказ" in lines[2]  # расход модели делится только на заказы агента
+    assert lines[0] == "Оплачено заказов: 2 на 3\u00a0357\u00a0₽; возвращено 0\u00a0₽."
+    assert lines[1].startswith("Из них не по поручениям агента: 1 на 17\u00a0₽")
+    assert "0,17\u00a0₽ на оплаченный заказ" in lines[2]  # расход модели делится только на заказы агента
 
 
 def test_a_broken_row_is_named_and_does_not_break_the_report() -> None:
@@ -255,12 +258,12 @@ def test_path_of_orders_and_stuck_money_come_from_the_journal() -> None:
     assert lines[:3] == [
         "Путь заказов: разговоров 5 → карточка 4 → «Подтверждаю» 3 → «Оплачено» 2; без сотрудника "
         "оплачено 1 из 2.",
-        "Где застряли деньги: карточка без «Подтверждаю» — 1 на 3340.00 ₽; подтверждено, оплаты нет — "
-        "1 на 3340.00 ₽.",
+        "Где застряли деньги: карточка без «Подтверждаю» — 1 на 3\u00a0340\u00a0₽; "
+        "подтверждено, оплаты нет — 1 на 3\u00a0340\u00a0₽.",
         "Кому написать сегодня:",
     ]
     assert lines[3].startswith("  — tg:2, 05.12 ") and lines[3].endswith(f"(разговор {abandoned.ref})")
-    assert "Букет из 7 розовых пионов × 1, 3340.00 ₽ — карточка не подтверждена" in lines[3]
+    assert "Букет из 7 розовых пионов × 1, 3\u00a0340\u00a0₽ — карточка не подтверждена" in lines[3]
     assert "подтверждено, оплаты нет — ссылка не оплачена или платёж проверяется" in lines[4]
     assert funnel(shop.journal, since=shop.clock.now() + timedelta(minutes=1)).dialogs == 0
     assert funnel_lines(funnel(shop.journal, since=shop.clock.now() + timedelta(minutes=1)), zone=MSK) == []
@@ -330,7 +333,7 @@ def test_who_to_write_today_is_five_largest_first() -> None:
         "tg:3",
         "tg:5",
     ]
-    assert "карточка без «Подтверждаю» — 7 на 34340.00 ₽" in lines[1]
+    assert "карточка без «Подтверждаю» — 7 на 34\u00a0340\u00a0₽" in lines[1]
 
 
 def test_live_report_reads_the_bot_journal_without_taking_it(
@@ -358,7 +361,7 @@ def test_live_report_reads_the_bot_journal_without_taking_it(
     assert main(["owner-report", "--live", "--since", "6", "--journal", str(path)]) == 0
     out = capsys.readouterr().out
     assert "Путь заказов: разговоров 1 → карточка 1 → «Подтверждаю» 0 → «Оплачено» 0" in out
-    assert "  — tg:7, " in out and "Модель стоила 0.00 ₽ — оплаченных заказов нет" in out
+    assert "  — tg:7, " in out and "Модель стоила 0\u00a0₽ — оплаченных заказов нет" in out
 
     db = sqlite3.connect(path)  # правка в обход журнала: цепочка и HMAC больше не сходятся
     db.execute("UPDATE journal SET payload = replace(payload, '3340.00', '1.00')")

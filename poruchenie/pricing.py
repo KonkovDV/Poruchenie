@@ -13,7 +13,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, cast, get_args
 
 from poruchenie.canonical import JsonValue
-from poruchenie.money import CURRENCY, ZERO, allocate, format_amount, percent_of
+from poruchenie.money import CURRENCY, ZERO, allocate, display_rub, format_amount, percent_of
 from poruchenie.shop import Kind, Promo, Shop
 
 
@@ -164,7 +164,7 @@ def price_cart(
         raise PricingError("BAD_TOTAL", "итог должен быть больше нуля")
     if total > policy.max_order_total:
         raise PricingError(
-            "ORDER_TOO_LARGE", f"заказ больше {format_amount(policy.max_order_total)} ₽ оформит менеджер"
+            "ORDER_TOO_LARGE", f"заказ больше {display_rub(policy.max_order_total)} оформит менеджер"
         )
     fulfillment: Fulfillment = "delivery" if delivery else "pickup"
     return PricedCart(shop.id, fulfillment, lines, promo, priced_delivery, goods_total, discount_total, total)
