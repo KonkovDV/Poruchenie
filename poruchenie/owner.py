@@ -31,9 +31,13 @@ from typing import Any, Literal
 from poruchenie.journal import Journal
 from poruchenie.mcp import Caller, Outcome, fetch_all
 from poruchenie.money import KOPECK, ZERO, display_rub
+from poruchenie.receipt import closes_prepayment
 
 RECEIPT_GRACE = timedelta(minutes=10)  # чек регистрируется за 20–25 с; через 10 минут это уже сбой
 LINK_WARN = timedelta(minutes=45)  # неоплаченную ссылку сервер отменяет примерно через 62 минуты
+# Букет везут в тот же или на следующий день: через двое суток после оплаты без чека «Полный расчёт»
+# заказ скорее передан, а второй чек (54-ФЗ) не выбит. Срок нарочно с запасом — это напоминание, не тревога.
+SETTLE_WARN = timedelta(hours=48)
 LIST_TOOLS = ("get_payments", "get_receipts", "get_refunds")
 # Платёж агента начинается с кода поручения (`mandate.new_mandate_id`). Списки отдают весь магазин: там и
 # платежи из кабинета, пробы и других программ — их покупателей агент не знает и ссылку им не предложит.
@@ -55,6 +59,7 @@ class OwnerReport:
     refunded_total: Decimal
     incomplete: tuple[str, ...]
     unreadable: tuple[str, ...] = ()  # записи списков без суммы или времени: в сверку не входят
+    unsettled: tuple[Row, ...] = ()  # первый чек — «Предоплата 100 %», а второго за двое суток нет
     modes: frozenset[bool] = frozenset()  # признак `test` платежей: тестовая касса или боевая
 
 
@@ -362,6 +367,11 @@ def build_report(caller: Caller, *, since: datetime, now: datetime) -> OwnerRepo
         if r.get("status") == "succeeded" and not r.get("refund_id")
     }
     paid = tuple(p for p in payments if p.get("status") in {"succeeded", "waiting_for_capture"})
+    good = [
+        r for r in listings["get_receipts"].items if r.get("status") == "succeeded" and not r.get("refund_id")
+    ]
+    settled = {str(r.get("payment_id")) for r in good if closes_prepayment(r)}
+    prepaid = {str(r.get("payment_id")) for r in good if _prepayment(r)} - settled
     pending = [p for p in payments if p.get("status") == "pending"]
     refunds = [r for r in listings["get_refunds"].items if _readable(r)]
     return OwnerReport(
@@ -379,6 +389,24 @@ def build_report(caller: Caller, *, since: datetime, now: datetime) -> OwnerRepo
         incomplete=tuple(tool for tool, listing in listings.items() if not listing.complete),
         unreadable=tuple(broken),
         modes=frozenset(test for p in payments if isinstance(test := p.get("test"), bool)),
+        unsettled=tuple(p for p in paid if str(p.get("id")) in prepaid and _age(p, now) > SETTLE_WARN),
+    )
+
+
+def _prepayment(receipt: Row) -> bool:
+    """Первый чек — «Предоплата 100 %»: после передачи заказа нужен второй, «Полный расчёт»."""
+    items = receipt.get("items")
+    return isinstance(items, list) and any(
+        isinstance(item, Mapping) and item.get("payment_mode") == "full_prepayment" for item in items
+    )
+
+
+def _unsettled(p: Row, now: datetime) -> str:
+    hours = int(_age(p, now).total_seconds() // 3600)
+    return (
+        f"второй чек «Полный расчёт» не выбит: платёж {p.get('id')} на {display_rub(_sum([p]))} оплачен "
+        f"{hours} ч назад — после передачи заказа: python -m poruchenie handed-over --payment-id "
+        f"{p.get('id')} --email <почта покупателя>"
     )
 
 
@@ -460,6 +488,7 @@ def render(
     actions = [
         *warnings,
         *(_no_receipt(p) for p in report.without_receipt),
+        *(_unsettled(p, report.now) for p in report.unsettled),
         *(_expiring(p, report.now) for p in report.links_expiring),
         *(_expired(p) for p in report.links_expired if str(p.get("id")) not in renewed | lapsed.keys()),
         *(f"возврат {r.get('id')} на {display_rub(_sum([r]))} ещё в работе" for r in report.refunds_open),

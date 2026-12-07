@@ -387,3 +387,37 @@ class _Empty:
 
     def call(self, tool: str, arguments: Mapping[str, Any]) -> Outcome:
         return Outcome("ok", tool, {"items": []})
+
+
+def test_a_prepaid_order_without_the_second_receipt_is_a_reminder_after_two_days() -> None:
+    """Первый чек — «Предоплата 100 %», второго за двое суток нет: владелец видит команду handed-over."""
+    now = datetime(2026, 12, 7, 21, 0, tzinfo=UTC)
+
+    def paid(number: int, created: str) -> dict[str, object]:
+        return {
+            "id": f"pay-{number}",
+            "status": "succeeded",
+            "amount": {"value": "3340.00", "currency": "RUB"},
+            "created_at": created,
+            "description": f"Поручение M-00000000{number}0: Букет из 7 розовых пионов",
+        }
+
+    prepaid = {"items": [{"payment_mode": "full_prepayment"}], "status": "succeeded", "type": "payment"}
+    settled = {"settlements": [{"type": "prepayment"}], "status": "succeeded", "type": "payment"}
+    rows: dict[str, list[dict[str, object]]] = {
+        "get_payments": [
+            paid(1, "2026-12-05T08:00:00Z"),
+            paid(2, "2026-12-05T09:00:00Z"),
+            paid(3, "2026-12-07T08:00:00Z"),
+        ],
+        "get_receipts": [
+            {**prepaid, "payment_id": "pay-1"},  # двое суток без второго чека — напоминание
+            {**prepaid, "payment_id": "pay-2"},
+            {**settled, "payment_id": "pay-2"},  # второй чек выбит — тишина
+            {**prepaid, "payment_id": "pay-3"},  # оплачен сегодня — рано
+        ],
+    }
+    report = build_report(_Lists(rows), since=now - timedelta(days=3), now=now)
+    assert [p["id"] for p in report.unsettled] == ["pay-1"]
+    line = next(line for line in render(report) if "Полный расчёт" in line)
+    assert "pay-1 на 3 340 ₽ оплачен 61 ч назад" in line and "handed-over --payment-id pay-1" in line
