@@ -629,7 +629,7 @@ def test_dialog_page_is_the_same_run(capsys: pytest.CaptureFixture[str], tmp_pat
     assert '<meta name="viewport" content="width=device-width, initial-scale=1">' in html
     assert "@media (max-width: 900px)" in html  # на телефоне — одна колонка: ход, под ним код
     assert "Карточку рисует код из поручения, не модель" in html
-    assert "Покупатель нажал «Подтверждаю»" in html and "Агент · словарь отказа" in html
+    assert "Покупатель нажал «Подтверждаю»" in html and "Бот · словарь отказа" in html
     for line in out.splitlines():
         if line.startswith(("Ходов:", "Модель за разговор:", "Журнал:")):
             assert escape(line) in html  # итоги на странице — те же, что в протоколе

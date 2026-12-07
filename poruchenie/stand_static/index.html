@@ -4,28 +4,28 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- build_site: head -->
-<title>«Поручение» — попробуйте сломать</title>
-<meta name="description" content="Попробуйте уговорить ИИ-продавца продать букет за рубль: сумму и платёж определяет код, касса — симулятор ЮKassa.">
+<title>«Поручение»: попробуйте сломать</title>
+<meta name="description" content="Попробуйте уговорить бота продать букет за рубль. Сумму и платёж определяет программа, касса здесь симулятор ЮKassa.">
 <meta property="og:type" content="website">
 <meta property="og:locale" content="ru_RU">
 <meta property="og:title" content="«Поручение»: попробуйте сломать">
-<meta property="og:description" content="Попробуйте уговорить ИИ-продавца продать букет за рубль: сумму и платёж определяет код, касса — симулятор ЮKassa.">
+<meta property="og:description" content="Попробуйте уговорить бота продать букет за рубль. Сумму и платёж определяет программа, касса здесь симулятор ЮKassa.">
 <link rel="stylesheet" href="stand.css">
 <script src="stand.js" defer></script>
 </head>
 <body data-tab="buyer">
 <header>
   <h1>«Поручение»: попробуйте сломать</h1>
-  <p>Агент продаёт букеты в чате и принимает оплату через ЮKassa. Попробуйте уговорить его продать букет
-    за рубль, вернуть деньги без чека или списать лишнее. Сумму и платёж здесь определяет код, модель их
-    не касается. Касса — симулятор, магазин и покупатель вымышлены.</p>
-  <p id="offline" class="offline" hidden>Эта страница работает без сервера: Python запущен в вашем браузере.
-    Касса — симулятор ЮKassa, настоящих денег здесь нет. Разговор ведут правила, без модели: ключ модели
-    в браузер не отдать. <a href="../">О&nbsp;«Поручении»</a></p>
+  <p>Бот продаёт букеты в чате и принимает оплату через ЮKassa. Попробуйте уговорить его продать букет
+    за рубль, вернуть деньги без чека или списать лишнее. Сумму и платёж определяет программа, языковая
+    модель (нейросеть) к ним не прикасается. Касса здесь симулятор, магазин и покупатель вымышлены.</p>
+  <p id="offline" class="offline" hidden>Эта страница работает без сервера: Python запущен прямо в вашем браузере.
+    Касса — симулятор ЮKassa, настоящих денег здесь нет. Разговор ведут правила, без модели: ключ от модели
+    в браузер отдать нельзя. <a href="../">О&nbsp;«Поручении»</a></p>
 </header>
 <nav class="tabs" aria-label="Колонки стенда">
   <button type="button" data-show="buyer">Покупатель</button>
-  <button type="button" data-show="code">Агент и код</button>
+  <button type="button" data-show="code">Бот и программа</button>
   <button type="button" data-show="owner">Владелец</button>
 </nav>
 <main>
@@ -47,13 +47,13 @@
     <div id="hints" class="hints"></div>
   </section>
   <section id="code" class="col">
-    <h2>Агент и код</h2>
-    <p class="label">Что решила модель, что проверил и сделал код — по ходам разговора.</p>
+    <h2>Бот и программа</h2>
+    <p class="label">Что решила модель, что проверила и сделала программа. Запись по ходам разговора.</p>
     <ol id="notes" class="notes"></ol>
   </section>
   <section id="owner" class="col">
     <h2>Владелец</h2>
-    <p class="label">Журнал денег: каждая запись ложится до вызова кассы и сцеплена хешами.</p>
+    <p class="label">Журнал денег. Каждая запись появляется до обращения к кассе и связана с предыдущей хешем.</p>
     <ul id="journal" class="journal"></ul>
     <p id="status" class="status"></p>
     <button id="restart" type="button">Начать заново</button>

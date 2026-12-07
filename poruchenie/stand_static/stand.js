@@ -9,11 +9,11 @@
 const $ = (id) => document.getElementById(id);
 const WHO = {
   buyer: "Покупатель",
-  model: "Агент · модель",
-  rules: "Агент · правила",
-  code: "Агент · код",
-  revoke: "Агент · словарь отказа",
-  watch: "Агент · наблюдение за оплатой",
+  model: "Бот · модель",
+  rules: "Бот · правила",
+  code: "Бот · программа",
+  revoke: "Бот · словарь отказа",
+  watch: "Бот · проверка оплаты",
 };
 // Куда распаковать архив: пакет poruchenie и папка data/ рядом с ним, как в репозитории.
 const APP = "/home/pyodide/app";
@@ -71,7 +71,7 @@ function viaPyodide(indexURL) {
       reply = JSON.parse(answer(path, JSON.stringify(body)));
     } catch (error) {
       console.error(error);
-      throw new Error("Python в браузере упал на этом действии, подробности — в консоли");
+      throw new Error("Python в браузере сломался на этом действии. Подробности в консоли.");
     }
     if (reply.status !== 200) throw new Error(reply.data.error || String(reply.status));
     return reply.data;
@@ -143,7 +143,7 @@ async function boot(indexURL, packages, bundle) {
     });
     step(2, "Загружаем Python для браузера…");
     await loadScript(`${indexURL}pyodide.js`);
-    step(5, "Загружаем Python и пакеты: около 9 МБ, один раз — дальше из кэша браузера…");
+    step(5, "Загружаем Python и пакеты, около 9 МБ. Это один раз, потом возьмём из кэша браузера…");
     let loaded = 0;
     const stop = watchFiles(indexURL, (share) => {
       loaded = Math.min(loaded + share, 100);
@@ -151,7 +151,7 @@ async function boot(indexURL, packages, bundle) {
     });
     const pyodide = await loadPyodide({ indexURL, packages });
     stop();
-    step(85, "Распаковываем код «Поручения» и данные магазина…");
+    step(85, "Распаковываем программу «Поручения» и данные магазина…");
     pyodide.unpackArchive(await archive, "zip", { extractDir: APP });
     step(92, "Открываем разговор…");
     await nextFrame();
@@ -239,7 +239,7 @@ async function act(path, body) {
     render(await call(path, { id: visit, ...body }));
     problem("");
   } catch (error) {
-    problem(`Не вышло: ${error.message}`);
+    problem(`Не получилось: ${error.message}`);
   } finally {
     busy = false;
     document.body.classList.remove("busy");
@@ -266,7 +266,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const text = $("text").value.trim();
     if (!text) return;
     if (!visit) {
-      problem("Стенд ещё запускается: отправьте реплику, когда появится приветствие.");
+      problem("Стенд ещё запускается. Напишите, когда появится приветствие.");
       return;
     }
     $("text").value = "";
