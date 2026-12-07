@@ -44,6 +44,7 @@ button.hint { font-size: 13px; padding: 4px 8px; color: var(--muted); }
 .offline { margin: 8px 0 0; padding: 8px 12px; max-width: 900px; border-radius: 8px; color: #4a3500;
   background: #fff6e0; border: 1px solid #ecd08d; }
 .offline a { color: inherit; }
+.offline, .boot, .problem { overflow-wrap: anywhere; }
 .boot { margin: 8px 0; padding: 12px; border: 1px dashed var(--line); border-radius: 12px; }
 .boot p { margin: 0 0 8px; }
 .boot progress { display: block; width: 100%; height: 10px; accent-color: var(--accent); }
@@ -62,5 +63,7 @@ body.busy button, body.busy input { opacity: 0.6; }
   body[data-tab="buyer"] [data-show="buyer"], body[data-tab="code"] [data-show="code"],
   body[data-tab="owner"] [data-show="owner"] { background: var(--accent); color: #fff; }
   .chat { max-height: 55vh; }
-  input { font-size: 16px; }
+  input { font-size: 16px; min-height: 44px; }
+  button { min-height: 44px; }  /* палец, а не мышь: цель не меньше 44 px */
+  button.hint { padding: 8px 12px; }
 }

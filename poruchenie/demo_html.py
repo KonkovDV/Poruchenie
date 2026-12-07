@@ -50,10 +50,11 @@ CSS = """
 * { box-sizing: border-box; }
 body { margin:0; background:var(--bg); color:var(--ink);
   font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "DejaVu Sans", sans-serif; }
-.page { width:1180px; margin:0 auto; padding:28px 32px 32px; }
+.page { max-width:1180px; margin:0 auto; padding:28px 32px 32px; }
 header h1 { font-size:22px; margin:0 0 6px; }
 header p { margin:0; color:var(--muted); font-size:13.5px; }
-.grid { display:grid; grid-template-columns:660px 1fr; column-gap:28px; margin-top:18px; }
+.grid { display:grid; grid-template-columns:minmax(0,660px) minmax(0,1fr); column-gap:28px;
+  margin-top:18px; }
 .head { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted);
   padding-bottom:6px; border-bottom:1px solid var(--line); }
 .chat, .notes { padding:10px 0 12px; border-bottom:1px dashed var(--line); }
@@ -76,6 +77,17 @@ header p { margin:0; color:var(--muted); font-size:13.5px; }
 .event span { background:#e7eaf0; padding:3px 10px; border-radius:10px; }
 footer { margin-top:16px; font-size:13px; color:var(--muted); }
 footer li { margin-bottom:3px; }
+@media (max-width: 900px) {
+  .page { padding:16px 12px 24px; }
+  .grid { grid-template-columns:minmax(0,1fr); }
+  .head { display:none; }
+  .chat { border-bottom:none; padding-bottom:4px; }
+  .notes { border-left:3px solid var(--line); padding:2px 0 8px 10px; margin-bottom:10px; }
+  .notes::before { content:"Что сделал код"; font-size:11px; text-transform:uppercase;
+    letter-spacing:.06em; color:var(--muted); }
+  .notes:has(> ul:empty) { display:none; }
+  .bubble, .card { max-width:92%; }
+}
 """
 
 
@@ -110,6 +122,7 @@ def render(title: str, subtitle: str, steps: Iterable[Step], totals: Iterable[st
     summary = "".join(f"<li>{escape(line)}</li>" for line in totals)
     return (
         '<!DOCTYPE html>\n<html lang="ru"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f'<title>{escape(title)}</title><style>{CSS}</style></head><body><div class="page">'
         f"<header><h1>{escape(title)}</h1><p>{escape(subtitle)}</p></header>"
         '<div class="grid"><div class="head">Разговор в канале</div>'
