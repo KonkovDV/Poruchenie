@@ -36,7 +36,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Final, Literal, Protocol
 
-from poruchenie import bargain, decline, guard, handoff, nlu, revoke
+from poruchenie import bargain, decline, guard, handoff, nlu, revoke, standing
 from poruchenie.canonical import JsonValue, repair
 from poruchenie.checker import verify_total
 from poruchenie.claims import (
@@ -474,6 +474,8 @@ class Dialog:
         # Покупатель отложил заказ или отказался (`decline`): агент не напоминает, не выдаёт карточку и
         # истёкшую ссылку заново, пока покупатель сам не вернётся к заказу.
         self.declined: decline.Kind | None = None
+        # «Каждую пятницу», «по субботам на месяц»: рамки повторов подписываются в карточке поручения.
+        self.repeat: standing.Repeat | None = None
         self._arguments: dict[str, JsonValue] | None = None  # аргументы create_payment, ушедшие через шлюз
         self._pending: Operation | None = None  # платёж с потерянным ответом: ищем, не повторяем
         self._kassa_read: OrderState | None = None  # последнее чтение кассы по вопросу покупателя
@@ -543,6 +545,7 @@ class Dialog:
         if heard := self.shop.jargon.found(text):  # словарь покупателя: что услышано и во что превращено
             pairs: list[JsonValue] = [[self.conversation.vault.mask(said), to] for said, to in heard]
             self._log("nlu.jargon", {"pairs": pairs}, now)
+        self._hear_repeat(text)
         offer = nlu.offered(self.shop, self.intent)
         if offer is not None and not (latest.lines or latest.choices) and nlu.accepts(text):
             latest = replace(latest, lines=(offer,))  # «подойдёт» на единственный или ближайший вариант
@@ -1067,9 +1070,11 @@ class Dialog:
             if signed
             else ""
         )
+        repeat = standing.of(mandate)
+        repeats = standing.card_text(repeat, cart.total) if repeat is not None else ""
         return (
-            f"Поручение {mandate.id}: {_cart_text(cart)}.{self._receiving_text(mandate)}{without}{receipt} "
-            f"Кнопка «{CONFIRM}» действует до {self._local(str(mandate.doc['expires_at']))}. "
+            f"Поручение {mandate.id}: {_cart_text(cart)}.{self._receiving_text(mandate)}{without}{receipt}"
+            f"{repeats} Кнопка «{CONFIRM}» действует до {self._local(str(mandate.doc['expires_at']))}. "
             f"Продавец: {seller.requisites()}.{terms}"
         )
 
@@ -1109,6 +1114,32 @@ class Dialog:
             else None,
         )
 
+    def _hear_repeat(self, text: str) -> None:
+        """«Каждую пятницу» — рамки повторов для карточки; «только один раз» — без них. После оплаты — нет."""
+        if self.locked or self.paid:
+            return
+        heard = standing.heard(text)
+        if heard is None and self.repeat is not None and standing.ONCE.search(text.lower()):
+            self.repeat = None
+            return
+        if heard is None or heard == self.repeat:
+            return
+        self.repeat = heard
+        self.conversation.add_note(
+            f"Покупатель просит повторять доставку: {heard.count} раз, раз в неделю. Даты, сумму каждой "
+            "доставки и общий предел код покажет в карточке поручения. Сам о списаниях ничего не обещай."
+        )
+
+    def _standing(self) -> dict[str, JsonValue] | None:
+        """Рамки повторов для поручения: даты по часам магазина, первая — день из разговора."""
+        if self.repeat is None or self.cart is None:
+            return None
+        receiving = self._receiving()
+        offset = self.shop.utc_offset_hours
+        today = self.clock().astimezone(timezone(timedelta(hours=offset))).date()
+        days = standing.plan_days(self.repeat, receiving.day if receiving is not None else None, today)
+        return standing.Terms(days, utc_offset_hours=offset).to_document(self.cart.total)
+
     def _terms_changed(self) -> None:
         """После карточки названы другое время, адрес или «без …» — старая кнопка их не подтвердит."""
         mandate, terms = self.mandate, self._receiving()
@@ -1117,6 +1148,7 @@ class Dialog:
         if (
             mandate.doc.get("receiving") != terms.to_document()
             or exclusions(mandate) != self.intent.exclusions
+            or mandate.doc.get("standing") != self._standing()
         ):
             self._drop_mandate()
 
@@ -1472,6 +1504,7 @@ class Dialog:
             now=now,
             receiving=self._receiving(),
             exclude=self.intent.exclusions,
+            standing=self._standing(),
         )
         verdict = verify_total(mandate.doc, self.shop)
         if not verdict.ok:
@@ -1497,8 +1530,16 @@ class Dialog:
         mandate, operation = started
         self.mandate = mandate
         self._log("mandate.confirmed", {"mandate": mandate.id, "by": self.buyer}, now)
+        repeats = standing.of(mandate) is not None
+        if repeats:  # новое постоянное поручение — новое согласие на списания, прежний отказ его не гасит
+            self.autopay = revoke.Autopay()
         self._arguments = payment_arguments(
-            mandate.id, cart, contact, self.shop, description=str(mandate.doc["description"])
+            mandate.id,
+            cart,
+            contact,
+            self.shop,
+            save_payment_method=repeats,
+            description=str(mandate.doc["description"]),
         )
         sent = send(self.caller, self.ledger, operation, self._arguments, now=now)
         return self._after_send(sent, now)
@@ -1921,7 +1962,9 @@ class Dialog:
         if not self.autopay.subscription_active:
             self.facts.add("subscription_canceled")
         quote = replace(refusal, quote=self.conversation.vault.mask(refusal.quote))
-        self._log("autopay.revoked", revoke.evidence(quote, channel=self.channel, now=now), now)
+        evidence = revoke.evidence(quote, channel=self.channel, now=now)
+        # Отпечаток покупателя: по нему постоянные поручения остановятся и после перезапуска.
+        self._log("autopay.revoked", {**evidence, "buyer": self._buyer_print()}, now)
         stage = self._stage(now) if refusal.general else None
         if stage is not None and stage != "money":
             # «Стоп», «отмена» посреди неоплаченного заказа — это ещё и отказ от заказа: ответ о нём,

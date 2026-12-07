@@ -119,6 +119,8 @@ def test_refusal_is_handled_before_and_without_the_model(model: bool) -> None:
             "quote": "больше не списывайте с моей карты",
             "channel": "telegram",
             "at": evidence[0]["at"],
+            # Отпечаток, а не номер покупателя: по нему остановятся его постоянные поручения.
+            "buyer": stand.journal.fingerprint("buyer", stand.dialog.buyer),
         }
     ]
 
@@ -431,7 +433,7 @@ def test_card_signs_what_the_buyer_excluded_and_the_button_checks_it_again() -> 
     assert first.text.startswith("Исключено: лилии. Что подобрать?") and "лилий»" not in first.text
     reply = stand.dialog.hear("7 пионов, заберу сам завтра в 12, чек на anna@example.ru")
     mandate = stand.dialog.mandate
-    assert mandate is not None and mandate.doc["exclude"] == ["лилии"] and mandate.doc["v"] == 3
+    assert mandate is not None and mandate.doc["exclude"] == ["лилии"] and mandate.doc["v"] == 4
     assert (
         reply.card is not None
         and "Исключено по вашей просьбе: лилии — сверено с составом в каталоге." in reply.card

@@ -44,7 +44,7 @@ from typing import Any, Literal
 
 import yaml
 
-from poruchenie import __version__
+from poruchenie import __version__, standing
 from poruchenie.demo_dialog import llm_section
 from poruchenie.dialog import (
     CANCEL_SUBSCRIPTION,
@@ -64,7 +64,7 @@ from poruchenie.mcp import Caller, McpClient, NoRedirect
 from poruchenie.mcp_sim import McpSimulator, SimulatorTransport, WallClock
 from poruchenie.money import display_rub
 from poruchenie.receipt import email_only
-from poruchenie.reconcile import read_payment, read_receipts
+from poruchenie.reconcile import Expected, read_payment, read_receipts
 from poruchenie.shop import (
     ENV_NAME_RE,
     TELEGRAM_HOST,
@@ -74,7 +74,7 @@ from poruchenie.shop import (
     load_shop,
     telegram_token_env_for,
 )
-from poruchenie.watch import PaymentWatch, Watchlist, offer_fact
+from poruchenie.watch import Message, PaymentWatch, Watchlist, offer_fact
 
 API_URL = f"https://{TELEGRAM_HOST}"
 TOKEN_RE = re.compile(r"[0-9]{1,20}:[A-Za-z0-9_-]{20,100}")  # вид токена от @BotFather: «число:строка»
@@ -476,6 +476,7 @@ class TelegramBot:
         pay: Callable[[str], object] | None = None,
         log: Callable[[str], None] = _quiet,
         sleep: Callable[[float], None] = time.sleep,
+        book: standing.Book | None = None,
     ) -> None:
         self.shop, self.api, self.caller, self.journal, self.clock = shop, api, caller, journal, clock
         self.model, self.budget, self.limit = model, budget, limit
@@ -488,6 +489,9 @@ class TelegramBot:
         self.chats: OrderedDict[int, Chat] = OrderedDict()
         self.watchlist = Watchlist()
         self.watched: dict[str, int] = {}  # платёж → чат покупателя
+        # Постоянные поручения — из журнала: подписка живёт неделями, а разговоры — в памяти процесса.
+        self.book = book if book is not None else standing.Book.restore(journal)
+        self.autopaid: set[str] = set()  # автосписания под наблюдением до чека: разговор они не трогают
         self.offset: int | None = None
         self.username: str | None = None
         self._ignored: set[int] = set()
@@ -571,6 +575,7 @@ class TelegramBot:
         for chat in [c for c in self.chats.values() if c.search_at is not None and c.search_at <= now]:
             self._safely(f"чат {chat.id}: поиск платежа", functools.partial(self._search, chat, now))
         self._safely("наблюдение за оплатой", functools.partial(self._watch, now))
+        self._safely("постоянные поручения", functools.partial(self._standing, now))
 
     def handle(self, update: Mapping[str, Any]) -> None:
         """Одно обновление: сообщение или нажатие кнопки."""
@@ -711,10 +716,15 @@ class TelegramBot:
             self._send(chat.id, previous.hear(text).text)
             return
         dialog = chat.dialog
+        if standing.RESUME.match(text) and (resumed := self.book.resume(dialog.buyer, self.clock())):
+            chat.recent.append(text)
+            self._send(chat.id, resumed)  # «продолжить» после паузы — постоянному поручению, не разговору
+            return
         paused = dialog.human_since is not None
         before = tuple(chat.recent)
         chat.recent.append(text)
         self._deliver(chat, dialog.hear(text))
+        self._revoked(chat)
         if paused:  # разговор у сотрудника: он видит каждую реплику покупателя
             self._to_staff(f"Чат {chat.id}, покупатель: {text}")
         elif dialog.human_since is not None:
@@ -757,6 +767,7 @@ class TelegramBot:
             self._send(chat.id, STALE)
             return
         self._deliver(chat, reply)
+        self._revoked(chat)
         self._track(chat)
 
     def _simulate(self, chat: Chat, payment_id: str) -> None:
@@ -918,8 +929,8 @@ class TelegramBot:
         reads = functools.partial(read_payment, self.caller), functools.partial(read_receipts, self.caller)
         for watch, message in self.watchlist.run(now, *reads):
             chat_id = self.watched[watch.payment_id]
-            if message.to == "owner":
-                self._alarm(chat_id, message.text)
+            if message.to == "owner" or watch.payment_id in self.autopaid:
+                self._aside(chat_id, message, autopay=watch.payment_id in self.autopaid)
                 continue
             chat = self.chats.get(chat_id)
             if chat is not None and message.kind == "reminder" and chat.dialog.declined is not None:
@@ -928,8 +939,12 @@ class TelegramBot:
                 continue
             if chat is not None and message.kind in ("money_received", "paid", "mismatch", "offer_new_link"):
                 self._drop_keyboard(chat)  # кнопка оплаты на симуляторе больше не нужна
-            if chat is not None and message.kind == "paid":
-                chat.dialog.mark_paid()
+            if (
+                chat is not None
+                and message.kind == "paid"
+                and self._paid(chat, watch.payment_id, message, now)
+            ):
+                continue
             if chat is not None and message.kind == "money_received":
                 # Деньги пришли — резерв становится продажей; товара уже нет — покупателю и владельцу.
                 shortfall = chat.dialog.money_received()
@@ -948,6 +963,77 @@ class TelegramBot:
             self._send(chat_id, message.text)
             if message.kind == "offer_new_link":  # нового поручения нет: нужен человек
                 self._alarm(chat_id, NO_NEW_LINK)
+
+    def _aside(self, chat_id: int, message: Message, *, autopay: bool) -> None:
+        """Сообщение мимо разговора: владельцу — тревогой; по автосписанию покупателю — только чек и сбой."""
+        if message.to == "owner":
+            self._alarm(chat_id, message.text)
+        elif autopay and message.kind in ("paid", "mismatch"):  # «Списано» постоянное поручение уже сказало
+            self._send(chat_id, message.text)
+
+    def _paid(self, chat: Chat, payment_id: str, message: Message, now: datetime) -> bool:
+        """«Оплачено» в разговоре. Первая доставка постоянного поручения — ещё и запуск поручения (True)."""
+        chat.dialog.mark_paid()
+        if standing.of(chat.dialog.mandate) is None:
+            return False
+        self._send(chat.id, message.text)
+        self._start_standing(chat, payment_id, now)
+        return True
+
+    # --- постоянные поручения ---------------------------------------------------------------
+
+    def _start_standing(self, chat: Chat, payment_id: str, now: datetime) -> None:
+        """Первая доставка оплачена и чек сверен: поручение начинает действовать, если карта сохранилась."""
+        dialog = chat.dialog
+        if dialog.mandate is None:  # pragma: no cover — «Оплачено» бывает только у разговора с поручением
+            return
+        payment = read_payment(self.caller, payment_id)
+        text, alarm = self.book.start(dialog.mandate, payment, dialog.contact, now)
+        if text:
+            self._send(chat.id, text)
+        if alarm:
+            self._alarm(chat.id, alarm)
+
+    def _standing(self, now: datetime) -> None:
+        tools = standing.Tools(
+            self.caller, self.ledger, self.shop, self._tell, self._alarm_buyer, self._watch_autopay
+        )
+        self.book.tick(now, tools)
+
+    def _chat_of(self, buyer: str) -> int | None:
+        """Чат покупателя по его номеру из поручения: «tg:123» — личный чат 123."""
+        for chat in self.chats.values():
+            if chat.dialog.buyer == buyer:
+                return chat.id
+        number = buyer.removeprefix("tg:")
+        return int(number) if buyer.startswith("tg:") and number.isdigit() else None
+
+    def _tell(self, buyer: str, text: str) -> bool:
+        chat_id = self._chat_of(buyer)
+        return chat_id is not None and self._send(chat_id, text) is not None
+
+    def _alarm_buyer(self, buyer: str, text: str) -> None:
+        chat_id = self._chat_of(buyer)
+        self._alarm(chat_id if chat_id is not None else 0, text)
+
+    def _watch_autopay(self, payment_id: str, expected: Expected, buyer: str) -> None:
+        """Автосписание — под то же наблюдение до чека, что и оплата по ссылке."""
+        chat_id = self._chat_of(buyer)
+        if chat_id is None or payment_id in self.watched:
+            return
+        self.watchlist.add(PaymentWatch(expected, self.clock(), self.shop.policy, self.shop.utc_offset_hours))
+        self.watched[payment_id] = chat_id
+        self.autopaid.add(payment_id)
+
+    def _revoked(self, chat: Chat) -> None:
+        """«Стоп», «отвяжите карту»: разговор записал отказ — постоянные поручения покупателя остановлены."""
+        if chat.dialog.autopay.charge_allowed:
+            return
+        buyer = self.journal.fingerprint("buyer", chat.dialog.buyer)
+        for mandate in self.book.revoked(buyer, self.clock()):
+            self._send(
+                chat.id, f"Постоянное поручение {mandate} остановлено: списаний по нему больше не будет."
+            )
 
     # --- сотрудники -----------------------------------------------------------------------
 
@@ -1114,6 +1200,11 @@ def _ledger(journal_path: Path | None, env: Mapping[str, str], clock: WallClock)
         raise _StopError(1, exc.detail) from None
 
 
+def _contacts_file(journal_path: Path | None) -> Path | None:
+    """Контакты для чеков постоянных поручений — рядом с журналом, своим файлом: их можно стереть."""
+    return None if journal_path is None else journal_path.with_name(journal_path.name + ".contacts.json")
+
+
 def run_telegram_command(
     say: Callable[[str], None],
     directory: Path,
@@ -1164,6 +1255,7 @@ def run_telegram_command(
         pay=simulator.pay if simulator is not None else None,
         log=say,
         sleep=sleep,
+        book=standing.Book.restore(journal, standing.Contacts(_contacts_file(journal_path))),
     )
     try:
         client.connect()

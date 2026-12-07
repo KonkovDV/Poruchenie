@@ -26,7 +26,7 @@ from typing import Any
 
 import pytest
 
-from poruchenie import handoff, telegram
+from poruchenie import handoff, standing, telegram
 from poruchenie.__main__ import main
 from poruchenie.demo_dialog import PICKED, PROPOSED, showcase_script
 from poruchenie.dialog import CONFIRM, TOOLS, Dialog
@@ -263,8 +263,10 @@ class Stand:
         model: ScriptedModel | None = None,
         test: bool = False,
         shop: Shop = SHOP,
+        contacts: Path | None = None,
     ) -> None:
         self.shop = shop
+        self.contacts = contacts  # файл контактов постоянных поручений; без него — память процесса
         self.clock = FakeClock()
         self.simulator = McpSimulator(self.clock)
         self.simulator.account["test"] = test
@@ -297,6 +299,7 @@ class Stand:
             pay=self.simulator.pay,
             log=self.logs.append,
             sleep=self.sleeps.append,
+            book=standing.Book.restore(self.journal, standing.Contacts(self.contacts)),
         )
         assert self.bot.start() == BOT_NAME
         return self.bot

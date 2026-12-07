@@ -27,7 +27,7 @@ from poruchenie.journal import Journal
 from poruchenie.pricing import PricedCart
 from poruchenie.signing import SigningKey, secure_equal, verify
 
-MANDATE_VERSION = 3  # 2: получение заказа (`receiving`); 3: исключённое покупателем (`exclude`)
+MANDATE_VERSION = 4  # 2: получение (`receiving`); 3: исключённое (`exclude`); 4: рамки повторов (`standing`)
 CONFIRM_WINDOW = timedelta(minutes=15)
 DESCRIPTION_LIMIT = 128  # длина description платежа ЮKassa
 
@@ -142,8 +142,13 @@ def issue(
     now: datetime | None = None,
     receiving: Receiving | None = None,
     exclude: tuple[str, ...] = (),
+    standing: dict[str, JsonValue] | None = None,
 ) -> Mandate:
-    """Выпускает поручение на корзину. До подтверждения покупателем оно ничего не разрешает."""
+    """Выпускает поручение на корзину. До подтверждения покупателем оно ничего не разрешает.
+
+    `standing` — рамки повторных доставок (`standing.Terms.to_document`): даты, час списания, общий предел.
+    Они подписаны вместе с корзиной, и покупатель подтверждает их той же кнопкой.
+    """
     issued = (now or datetime.now(UTC)).astimezone(UTC)
     mandate_id = new_mandate_id()
     when = receiving.label() if receiving is not None and receiving.day is not None else None
@@ -163,6 +168,8 @@ def issue(
         doc["receiving"] = receiving.to_document()
     if exclude:
         doc["exclude"] = list(exclude)
+    if standing is not None:
+        doc["standing"] = standing
     return Mandate(doc=doc, signature=key.sign(doc))
 
 

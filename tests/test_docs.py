@@ -35,7 +35,6 @@ PLANNED = frozenset(
         "docs/PILOT_REPORT.md",
         "docs/TEST_DAY.md",
         "docs/THREAT_MODEL.md",
-        "poruchenie/standing.py",
         "scripts/test_day.py",
         "tests/live",
     }
