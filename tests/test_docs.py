@@ -119,6 +119,38 @@ def test_documents_named_in_code_and_configs_exist() -> None:
     assert not missing, "\n".join(missing)
 
 
+ANCHOR_LINK = re.compile(r"\]\(([^)\s#]*)#([^)\s]+)\)")
+HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$", re.MULTILINE)
+FENCE = re.compile(r"^```.*?^```", re.MULTILINE | re.DOTALL)
+
+
+def _slug(heading: str) -> str:
+    """Якорь заголовка, как его строит GitHub: строчные буквы, без знаков препинания, пробел — дефис."""
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading).replace("`", "").lower()
+    return re.sub(r"[^\w\- ]", "", text).replace(" ", "-")
+
+
+def _anchors(path: Path) -> set[str]:
+    seen: Counter[str] = Counter()
+    found = set()
+    for heading in HEADING.findall(FENCE.sub("", _text(path))):
+        slug = _slug(heading)
+        found.add(f"{slug}-{seen[slug]}" if seen[slug] else slug)
+        seen[slug] += 1
+    return found
+
+
+def test_every_anchor_in_the_docs_leads_to_a_heading() -> None:
+    """Ссылка на раздел ведёт на заголовок, который есть: переименовали раздел — поправьте ссылки."""
+    broken = []
+    for doc in DOCS:
+        for target, anchor in ANCHOR_LINK.findall(FENCE.sub("", _text(doc))):
+            page = (doc.parent / target).resolve() if target else doc
+            if page.suffix == ".md" and page.is_file() and anchor not in _anchors(page):
+                broken.append(f"{_where(doc)} → {target}#{anchor}")
+    assert not broken, "\n".join(broken)
+
+
 def test_planned_files_are_still_only_planned() -> None:
     built = sorted(path for path in PLANNED if (ROOT / path).exists())
     assert not built, f"уже есть, уберите из PLANNED и из плана в документах: {built}"
