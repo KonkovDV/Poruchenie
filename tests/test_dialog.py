@@ -925,3 +925,14 @@ def test_delivery_time_already_past_gets_no_card_and_a_late_press_moves_no_money
     pressed = early.dialog.press(CONFIRM)
     assert pressed.text.startswith("Не оплачиваю: время «сегодня к 18:00» уже прошло")
     assert early.simulator.truth_payments() == [] and early.dialog.mandate is None
+
+
+def test_a_promo_discount_is_shown_once_on_the_card() -> None:
+    """Позиция — по цене до скидки, скидка — отдельной строкой: 5 490 − 549 = 4 941, а не скидка дважды."""
+    stand = Stand(model=False)
+    reply = stand.dialog.hear(
+        "15 пионов, доставка завтра к 10 на ул. Садовая, д. 5, почта anna@example.ru, промокод ПЕРВЫЙ10"
+    )
+    assert reply.card is not None
+    nb = "\u00a0"
+    assert f"«Букет из 15 пионов» × 1 — 5{nb}490{nb}₽; скидка 549{nb}₽; итог 4{nb}941{nb}₽." in reply.card

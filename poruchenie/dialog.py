@@ -402,7 +402,11 @@ def _when(when: nlu.When | None) -> str:
 
 
 def _cart_text(cart: PricedCart) -> str:
-    parts = [f"«{line.title}» × {line.qty} — {display_rub(line.net)}" for line in cart.lines]
+    """Позиции по цене до скидки, скидка одной строкой, доставка и итог: каждая сумма — один раз.
+
+    Строка позиции со скидкой внутри и та же скидка отдельно читались бы как скидка дважды.
+    """
+    parts = [f"«{line.title}» × {line.qty} — {display_rub(line.amount)}" for line in cart.lines]
     if cart.discount_total:
         parts.append(f"скидка {display_rub(cart.discount_total)}")
     if cart.delivery is not None:
