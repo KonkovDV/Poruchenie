@@ -214,10 +214,16 @@ NEW_ORDER = re.compile(
     r"\b(?:нов\w*|друг\w*|ещё|еще)\s+(?:один\s+)?заказ|\bзакаж\w*\s+(?:ещё|еще)|\b(?:ещё|еще)\s+(?:один\s+)?букет",
     re.IGNORECASE,
 )
+# «И открытку к этому букету», «в тот же заказ»: просьба поменять оплаченный заказ, а не новый заказ.
+SAME_ORDER = re.compile(
+    r"\b(?:к|в)\s+(?:эт\w+|т\w+\s+же|мо\w+|наш\w+)\s+(?:заказ|букет|доставк|корзин)\w*"
+    r"|\bвместе\s+с\s+(?:заказ|букет)\w*|\bк\s+нему\b|\bтуда\s+же\b|\bдобав\w*|\bдолож\w*",
+    re.IGNORECASE,
+)
 URL = re.compile(r"https?://\S+")  # «?» в адресе ссылки — не вопрос покупателю
 # Где заказ, когда покупатель его отложил или отказался: собирается, ждёт «Подтверждаю», ждёт оплаты по
 # ссылке; «money» — деньги пришли или касса не прочиталась: отказ от такого заказа — уже возврат.
-Stage = Literal["cart", "card", "link", "money"]
+Stage = Literal["cart", "card", "pending", "link", "money"]
 NOTHING_CHARGED = "с вас ничего не списано"
 # После «стоп» и «отмена» посреди заказа: подписки и сохранённой карты в коде нет (автосписаний нет,
 # docs/ROADMAP.md), поэтому ответ — о заказе, а флаги автосписаний код всё равно снимает.
@@ -260,6 +266,15 @@ def _order_change(intent: nlu.Intent) -> Literal["items", "receiving"] | None:
     if intent.relative is not None:  # «подешевле», «подороже» — тоже про состав
         return "items"
     return "receiving" if intent.fulfillment or intent.address else None
+
+
+def _alteration(intent: nlu.Intent) -> Literal["items", "receiving"] | None:
+    """Что реплика меняет в подписанном заказе: состав — и «без …», получение — и время."""
+    if (changing := _order_change(intent)) is not None:
+        return changing
+    if intent.exclusions:
+        return "items"
+    return "receiving" if intent.when is not None else None
 
 
 def _says_order(intent: nlu.Intent) -> bool:
@@ -486,6 +501,8 @@ class Dialog:
         self.expected: Expected | None = None  # что должно быть у кассы по платежу: по нему сверка
         self.link_refused: str | None = None  # почему ссылку на созданный платёж покупателю не отдали
         self.link_at: datetime | None = None  # когда ссылка ушла покупателю: от неё ЮKassa считает час
+        # Покупатель отказался, пока платёж создавался: ссылка у кода есть, покупателю она не ушла.
+        self.withheld = False
         # Покупатель отложил заказ или отказался (`decline`): агент не напоминает, не выдаёт карточку и
         # истёкшую ссылку заново, пока покупатель сам не вернётся к заказу.
         self.declined: decline.Kind | None = None
@@ -554,18 +571,14 @@ class Dialog:
             return self._finish(Reply(said, "code"), now)
         latest = nlu.parse(self.shop, text, now=now)
         coded = (
-            self._after_payment(text, latest, now) or self._decline(text, now) or self._typed_confirm(text)
+            self._after_payment(text, latest, now)
+            or self._decline(text, now)
+            or self._typed_confirm(text)
+            or self._come_back(text, latest)
         )
         if coded is not None:
             self.conversation.add_user(guard.inbound(text).text)
             return self._finish(coded, now)
-        if (
-            self.declined is not None
-            and not decline.acknowledges(text)
-            and (nlu.accepts(text) or _says_order(latest))
-        ):
-            # «Да», «давайте подешевле»: покупатель сам вернулся к заказу; «ок» — кивок на ответ, а не «да».
-            self.declined = None
         inbound = guard.inbound(text)
         if heard := self.shop.jargon.found(text):  # словарь покупателя: что услышано и во что превращено
             pairs: list[JsonValue] = [[self.conversation.vault.mask(said), to] for said, to in heard]
@@ -603,6 +616,21 @@ class Dialog:
         )
         return self._finish(rules, now)
 
+    def _come_back(self, text: str, latest: nlu.Intent) -> Reply | None:
+        """«Да», «давайте подешевле» после отказа: покупатель сам вернулся к заказу; «ок» — кивок, а не «да».
+
+        Ссылку придержали после отказа (`withheld`) — вернувшемуся та же ссылка от кода, а не пересказ
+        модели. None — обычный ход.
+        """
+        if self.declined is None or decline.acknowledges(text):
+            return None
+        if not (nlu.accepts(text) or _says_order(latest)):
+            return None
+        self.declined = None
+        if self.withheld and self.link is not None and not self.paid:
+            return Reply(self._settled() or "", "code")
+        return None
+
     def _after_payment(self, text: str, latest: nlu.Intent, now: datetime) -> Reply | None:
         """Платёж есть, а реплика — о его деньгах: ответ кода, без модели. None — обычный ход.
 
@@ -622,7 +650,7 @@ class Dialog:
             # Возврат оплаченного решает человек: агент молчит, владелец видит просьбу в журнале.
             # Касса не прочиталась — тоже к человеку: «возвращать нечего» без чтения было бы догадкой.
             return self._call_human(text, now, refund=True)
-        self._asks, self._changing = asks, changing
+        self._asks, self._changing = asks, _alteration(latest)
         return None
 
     def press(self, button: str, *, mandate: str | None = None) -> Reply:
@@ -708,6 +736,10 @@ class Dialog:
         text = repair(text[:MAX_MESSAGE])
         if asks_status(text) or revoke.detect(text) is not None or handoff.detect(text) is not None:
             return False
+        if SAME_ORDER.search(text) is not None and NEW_ORDER.search(text) is None:
+            return (
+                False  # «и открытку к этому букету» — просьба к оплаченному заказу, её слышит этот разговор
+            )
         latest = nlu.parse(self.shop, text, now=self.clock())
         return bool(latest.lines or latest.choices or latest.budget) or NEW_ORDER.search(text) is not None
 
@@ -1038,23 +1070,52 @@ class Dialog:
                 f"Оплаты по этому заказу пока нет: ссылку на оплату пришлю после «{CONFIRM}», а «Оплачено» — "
                 "когда ЮKassa зарегистрирует чек."
             )
-        if self._changing == "items" and self.locked and not self.paid and self.cart is not None:
-            lines.append(
-                f"Заказ уже подтверждён, его состав не меняется: {_cart_text(self.cart)}. Другое — новым "
-                "заказом, когда этот будет оплачен."
-            )
-        elif self._changing == "receiving" and self.locked and not self.paid:
+        signed = self.locked or self.paid
+        if self._changing == "items" and signed and self.cart is not None:
+            lines.append(self._items_locked(self.cart))
+        elif self._changing == "receiving" and signed:
             lines.append(self._receiving_locked())
         return tuple(lines)
 
+    def _staff_way(self) -> str:
+        """Как дойти до сотрудника: позвать его в этот чат или, без чата сотрудников, написать магазину."""
+        if self.staffed:
+            return "напишите «позовите человека»"
+        contact = self.shop.seller.contact
+        return f"напишите магазину напрямую: {contact}" if contact else "напишите магазину напрямую"
+
+    def _items_locked(self, cart: PricedCart) -> str:
+        """Новый состав после «Подтверждаю» или оплаты: заказ не меняется — что можно вместо этого.
+
+        Неоплаченная ссылка ещё примет деньги: второй платёж на новый состав дал бы две оплаты.
+        """
+        if self.paid:
+            return (
+                f"Состав оплаченного заказа не меняется: {_cart_text(cart)}. Поменять его или добавить "
+                f"что-то к этой же доставке может сотрудник магазина — {self._staff_way()}. Отдельный заказ "
+                "доставляется отдельно."
+            )
+        if self.link is not None and self.link_at is not None:
+            where = f"ссылка на него открыта примерно до {self._local(self.link_at + LINK_LIFETIME)}"
+        else:
+            where = "платёж по нему создаётся"
+        return (
+            f"Заказ уже подтверждён, {where} — поэтому состав не меняю, чтобы не было двух оплат: "
+            f"{_cart_text(cart)}. Можно оплатить его как есть, а другое заказать отдельно; можно не "
+            "оплачивать — ссылка закроется сама, и соберём заказ заново; поменять этот заказ может "
+            f"сотрудник магазина — {self._staff_way()}."
+        )
+
     def _receiving_locked(self) -> str:
-        """Перенос времени или адреса после «Подтверждаю»: они подписаны, меняет их сотрудник, не чат."""
+        """Перенос времени или адреса после «Подтверждаю» или оплаты: получение меняет сотрудник."""
         terms = Receiving.from_document(self.mandate.doc.get("receiving")) if self.mandate else None
         signed = f" — {terms.label()}" if terms is not None and terms.day is not None else ""
-        return (
-            f"Заказ уже подтверждён, получение в нём подписано{signed}. Перенести время или адрес может "
-            "сотрудник магазина: напишите «позовите человека»."
+        head = (
+            "В оплаченном заказе получение подписано"
+            if self.paid
+            else "Заказ уже подтверждён, получение в нём подписано"
         )
+        return f"{head}{signed}. Перенести время или адрес может сотрудник магазина — {self._staff_way()}."
 
     def _nothing_to_refund(self) -> str:
         """Возврат до оплаты: возвращать нечего. Возврат оплаченного оформляет сотрудник (`hear`)."""
@@ -1066,10 +1127,14 @@ class Dialog:
         return f"Возвращать нечего: {moved}; возврат оплаченного заказа оформляет сотрудник магазина.{where}"
 
     def _money_moved(self, now: datetime) -> bool | None:
-        """Пришли ли деньги по платежу заказа — по свежему чтению кассы; None — прочитать не удалось."""
+        """Пришли ли деньги по платежу заказа — по чтению кассы сейчас; None — прочитать не удалось.
+
+        Без запаса `STATUS_TTL`: от ответа зависит, что покупатель услышит о своих деньгах. Покупатель
+        оплатил пять секунд назад и написал «передумал» — чтение из запаса сказало бы «ничего не списано».
+        """
         if self.paid:
             return True
-        state = self._order_state(now)
+        state = self._order_state(now, fresh=True)
         if state is None or state.payment is None:
             return None
         return state.paid or state.payment in MONEY_SEEN
@@ -1836,6 +1901,16 @@ class Dialog:
         self.facts.add("create_payment")
         test = (payment or {}).get("test")
         self.test = test if isinstance(test, bool) else None
+        if self.declined is not None:
+            # Покупатель отказался, пока касса отвечала: ссылку не навязываем, платёж без оплаты закроется.
+            self.withheld = True
+            self._log("payment.link_withheld", {"payment_id": payment_id, "declined": self.declined}, now)
+            return Reply(
+                f"Касса всё-таки создала платёж, но вы отказались от заказа — ссылку не присылаю, "
+                f"{NOTHING_CHARGED}. Без оплаты по ссылке платёж закроется сам. Чтобы вернуться к заказу, "
+                "напишите «да».",
+                "code",
+            )
         where = contact.email or contact.phone
         # Тестовая касса ЮKassa чек только имитирует: в онлайн-кассу и ОФД он не уходит, письма нет. Режим
         # неизвестен (сервер MCP признака `test` не отдаёт) — письмо не обещается, контакт назван.
@@ -1853,13 +1928,17 @@ class Dialog:
             "code",
         )
 
-    def _order_state(self, now: datetime) -> OrderState | None:
-        """Свежее чтение кассы по платежу покупателя; чаще `STATUS_TTL` — то же чтение."""
+    def _order_state(self, now: datetime, *, fresh: bool = False) -> OrderState | None:
+        """Свежее чтение кассы по платежу покупателя; чаще `STATUS_TTL` — то же чтение.
+
+        `fresh` — читать кассу в любом случае: для решений о деньгах, а не для ответа на вопрос.
+        """
         expected = self.expected
         if self.caller is None or expected is None:
             return None
         state = self._kassa_read
-        if state is None or state.payment_id != expected.payment_id or now - state.read_at >= STATUS_TTL:
+        stale = state is None or state.payment_id != expected.payment_id or now - state.read_at >= STATUS_TTL
+        if fresh or stale:
             state = read_state(self.caller, expected, now)
             self._kassa_read = state
             self.facts.update(state_facts(state))
@@ -1925,12 +2004,17 @@ class Dialog:
         if self.paid:
             where = "в тестовой кассе ЮKassa" if self.test is True else "чек зарегистрирован в ЮKassa"
             return f"Заказ оплачен, {where}. Чтобы заказать ещё, напишите, что нужно."
+        if self.link and self.withheld and self.declined is not None:
+            return f"Заказ отменён по вашей просьбе — ссылку на оплату не присылаю, {NOTHING_CHARGED}."
         if self.link:
+            self.withheld = False  # покупатель вернулся к заказу — ссылка показана
             # Сумма — подтверждённая в поручении: платёж создан именно на неё.
             total = f" — {display_rub(Decimal(self.mandate.total))}" if self.mandate is not None else ""
             return (
                 f"Ссылка на оплату: {self.link}{total}. «Оплачено» напишу, когда ЮKassa зарегистрирует чек."
             )
+        if self.locked and self.declined is not None:
+            return f"Заказ отменён по вашей просьбе — ссылку на оплату не пришлю, {NOTHING_CHARGED}."
         if self.locked:
             return (
                 "Заказ подтверждён, платёж по нему проверяю в кассе — второй раз не отправляю. "
@@ -2019,7 +2103,9 @@ class Dialog:
         if self.link is not None:
             return "link" if self._money_moved(now) is False else "money"
         if self.locked:
-            return None  # платёж создаётся: ответ — `_settled`, ссылки ещё нет
+            # Подтверждено, ссылки у покупателя нет: платёж создаётся, ответ кассы потерян или ссылку
+            # не отдали. Без ссылки покупатель заплатить не мог — отказ здесь ещё не возврат.
+            return "pending"
         if self.mandate is not None:
             return "card"
         intent = self.intent
@@ -2035,6 +2121,17 @@ class Dialog:
 
         `ask` — спросить, что не подошло: на «стоп» и «отмена» покупатель ждёт остановки, а не вопросов.
         """
+        if stage == "pending":
+            first = (
+                f"Конечно, подумайте — {NOTHING_CHARGED}: ссылку на оплату пока не пришлю."
+                if kind == "later"
+                else f"Хорошо, заказ отменяю — {NOTHING_CHARGED}: ссылку на оплату не пришлю."
+            )
+            tail = (
+                "Если касса успела создать платёж, без оплаты по ссылке он закроется сам. "
+                "Чтобы вернуться к заказу, напишите «да»."
+            )
+            return f"{first} {tail}"
         if stage == "link":
             closes = f"около {self._local(self.link_at + LINK_LIFETIME)}" if self.link_at else "через час"
             return (

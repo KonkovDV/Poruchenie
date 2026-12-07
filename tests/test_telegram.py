@@ -1141,3 +1141,31 @@ def test_link_paid_after_a_restart_is_still_paid_sheeted_and_not_repeated() -> N
     stand.wait(120)
     assert stand.texts().count(_paid(stand.texts())[-1]) == paid_said
     assert len(_sheets(stand)) == 1
+
+
+def test_a_no_during_a_lost_payment_answer_gets_no_link_and_no_pay_button_later() -> None:
+    stand = Stand()
+    card = stand.order()
+    stand.transport.lose_answer("create_payment")
+    stand.click(card)
+    [answer] = stand.write("передумал, не надо")
+    assert answer["text"].startswith("Хорошо, заказ отменяю — с вас ничего не списано")
+    stand.wait(60, until=lambda: stand.dialog().payment_id is not None)
+    last = stand.telegram.chats[BUYER][-1]
+    assert "ссылку не присылаю" in last["text"] and "https://" not in last["text"]
+    assert _buttons(last) == []  # ни ссылки, ни кнопки оплаты на симуляторе
+    assert not any("ссылку на него бот покупателю не отправил" in text for text in stand.texts(STAFF))
+    assert len(stand.simulator.truth_payments()) == 1
+
+
+def test_a_card_to_this_bouquet_after_payment_is_not_a_new_order_with_its_own_delivery() -> None:
+    stand = Stand()
+    [link] = stand.click(stand.order())
+    stand.click(link)
+    stand.wait(120, until=lambda: bool(_paid(stand.texts())))
+    first = stand.dialog()
+    [answer] = stand.write("и ещё открытку к этому букету")
+    assert stand.dialog() is first
+    assert "Поменять его или добавить что-то к этой же доставке может сотрудник магазина" in answer["text"]
+    stand.write("хочу ещё 15 тюльпанов")
+    assert stand.dialog() is not first  # новый заказ — словами нового заказа

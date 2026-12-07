@@ -215,5 +215,5 @@ def test_after_confirm_cheaper_does_not_touch_the_signed_order() -> None:
     assert dialog.mandate is not None
     dialog.press(CONFIRM, mandate=dialog.mandate.id)
     reply = dialog.hear("а подешевле есть?")
-    assert reply.text.startswith("Заказ уже подтверждён, его состав не меняется")
+    assert reply.text.startswith("Заказ уже подтверждён, ссылка на него открыта")
     assert dialog.intent.below is None

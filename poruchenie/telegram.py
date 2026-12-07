@@ -431,7 +431,11 @@ def _order_state(dialog: Dialog) -> str:
     if dialog.paid:
         return "Заказ оплачен, чек зарегистрирован."
     if dialog.link is not None:
-        return "Ссылка на оплату отправлена, оплаты пока нет."
+        return (
+            "Покупатель отказался, пока создавался платёж: ссылку бот не отправил, оплаты нет."
+            if dialog.withheld
+            else "Ссылка на оплату отправлена, оплаты пока нет."
+        )
     if cart is None:
         return "Корзины пока нет."
     total = display_rub(cart.total)
@@ -821,7 +825,8 @@ class TelegramBot:
         """Ответ разговора в чат: текст, затем карточка поручения; кнопки — под последним сообщением."""
         dialog = chat.dialog
         labels = list(reply.buttons)
-        if self._pay is not None and dialog.link is not None and not dialog.paid and not chat.sim_offered:
+        offer = dialog.link is not None and not dialog.paid and not dialog.withheld
+        if self._pay is not None and offer and not chat.sim_offered:
             labels.append(SIM_PAY)
             chat.sim_offered = True
         inline = self._inline(chat, labels)

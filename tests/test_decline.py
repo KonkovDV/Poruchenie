@@ -218,3 +218,55 @@ def test_a_link_closed_after_a_no_is_a_line_for_the_owner_not_an_alarm() -> None
     )
     assert not any("ссылка истекла без оплаты" in line for line in lines)
     assert any("ссылка истекла без оплаты" in line for line in render(report))  # без журнала — действие
+
+
+def test_a_no_seconds_after_paying_reads_the_kassa_anew_and_goes_to_staff_as_a_refund() -> None:
+    """Статус только что прочитан из кассы («не оплачено»), покупатель оплатил и через пять секунд
+    передумал: решение о деньгах — по новому чтению, а не по запасу ответов на вопросы о статусе."""
+    stand, dialog = _carded()
+    dialog.press(CONFIRM)
+    assert dialog.payment_id is not None
+    assert dialog.hear("где мой заказ?").by == "code"  # чтение кассы: платёж ещё не оплачен
+    stand.simulator.pay(dialog.payment_id)
+    stand.clock.advance(5)
+    reply = dialog.hear("передумал")
+    assert (reply.by, reply.text) == ("code", refund(SHOP.name)) and dialog.human_since is not None
+    assert "dialog.declined" not in stand.kinds()
+
+
+def test_a_no_while_the_payment_answer_is_lost_is_heard_and_the_found_link_is_not_pushed() -> None:
+    stand = Stand(model=False)
+    stand.transport.lose_answer("create_payment")
+    ordered(stand)
+    dialog = stand.dialog
+    assert dialog.press(CONFIRM).text.startswith("Связь с кассой прервалась")
+    reply = dialog.hear("передумал")
+    assert reply.by == "code"
+    assert reply.text.startswith(
+        "Хорошо, заказ отменяю — с вас ничего не списано: ссылку на оплату не пришлю."
+    )
+    assert _declined(stand) == {"kind": "no", "stage": "pending", "quote": "передумал"}
+
+    stand.clock.advance(stand.simulator.list_lag.total_seconds() + 1)
+    found = dialog.follow_up()  # поиск нашёл платёж, созданный до отказа
+    assert found is not None and found.by == "code"
+    assert "ссылку не присылаю" in found.text and "http" not in found.text
+    assert dialog.withheld and "payment.link_withheld" in stand.kinds()
+    later = dialog.hear("спасибо")
+    assert "http" not in later.text and later.text.startswith("Заказ отменён по вашей просьбе")
+
+    back = dialog.hear("да")  # вернулся сам: та же ссылка, от кода
+    assert back.by == "code" and back.text.startswith("Ссылка на оплату: https://") and not dialog.withheld
+
+
+def test_i_will_think_while_the_payment_is_created_keeps_the_link_until_yes() -> None:
+    stand = Stand(model=False)
+    stand.transport.lose_answer("create_payment")
+    ordered(stand)
+    dialog = stand.dialog
+    dialog.press(CONFIRM)
+    reply = dialog.hear("я подумаю")
+    assert reply.text.startswith(
+        "Конечно, подумайте — с вас ничего не списано: ссылку на оплату пока не пришлю."
+    )
+    assert reply.text.endswith("Чтобы вернуться к заказу, напишите «да».")

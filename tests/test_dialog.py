@@ -953,3 +953,51 @@ def test_a_typed_confirm_points_to_the_button_and_moves_no_money(typed: str) -> 
     )
     assert stand.simulator.truth_payments() == []
     assert stand.dialog.press(CONFIRM).text.startswith("Ссылка на оплату: https://")
+
+
+@pytest.mark.parametrize("text", ["и ещё вазу", "уберите эвкалипт пожалуйста"])
+def test_a_new_composition_after_confirm_names_the_ways_without_a_second_payment(text: str) -> None:
+    """Подтверждённый заказ не меняется: ссылка на него ещё примет деньги. Покупатель слышит варианты."""
+    stand = Stand(model=False)
+    ordered(stand)
+    assert stand.dialog.press(CONFIRM).text.startswith("Ссылка на оплату")
+    reply = stand.dialog.hear(text)
+    assert "состав не меняю, чтобы не было двух оплат" in reply.text
+    assert "можно не оплачивать — ссылка закроется сама" in reply.text
+    assert "сотрудник магазина — напишите «позовите человека»" in reply.text
+    assert stand.dialog.mandate is not None and stand.dialog.mandate.status == "confirmed"
+
+
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        ("ой адрес другой: ул. Ленина, д. 5", "В оплаченном заказе получение подписано"),
+        ("можно перенести на 15:00?", "В оплаченном заказе получение подписано"),
+        ("и ещё открытку к этому букету", "Поменять его или добавить что-то к этой же доставке"),
+    ],
+)
+def test_a_change_to_a_paid_order_is_heard_and_goes_to_a_person(text: str, line: str) -> None:
+    stand = Stand(model=False)
+    ordered(stand)
+    dialog = stand.dialog
+    dialog.press(CONFIRM)
+    assert dialog.payment_id is not None
+    stand.simulator.pay(dialog.payment_id)
+    dialog.mark_paid()
+    assert not dialog.wants_new_order(text)  # просьба к этому заказу, а не новый заказ с новой доставкой
+    reply = dialog.hear(text)
+    assert line in reply.text and "напишите «позовите человека»" in reply.text
+
+
+def test_without_a_staff_chat_a_change_after_payment_names_the_shop_contact() -> None:
+    stand = Stand(model=False)
+    stand.dialog.staffed = False
+    ordered(stand)
+    dialog = stand.dialog
+    dialog.press(CONFIRM)
+    assert dialog.payment_id is not None
+    stand.simulator.pay(dialog.payment_id)
+    dialog.mark_paid()
+    reply = dialog.hear("перенесите доставку на вечер, пожалуйста, к 19:00")
+    assert f"напишите магазину напрямую: {SHOP.seller.contact}" in reply.text
+    assert "позовите человека" not in reply.text

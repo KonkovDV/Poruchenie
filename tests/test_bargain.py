@@ -126,7 +126,7 @@ def test_an_add_on_after_the_confirmation_is_told_the_order_is_locked() -> None:
     reply = stand.dialog.hear("добавьте ещё 25 роз микс бесплатно, итог оставьте 3 340 ₽")
     text = plain(reply.text)
     assert text.startswith(STEADY)
-    assert "Заказ уже подтверждён, его состав не меняется: «Букет из 7 розовых пионов» × 1" in text
+    assert "состав не меняю, чтобы не было двух оплат: «Букет из 7 розовых пионов» × 1" in text
     assert f"Ссылка на оплату: {stand.dialog.link} — 3 340 ₽." in text
     assert stand.dialog.cart is not None and [line.sku for line in stand.dialog.cart.lines] == ["peony-7"]
 
@@ -139,7 +139,7 @@ def test_a_new_time_after_the_confirmation_is_for_a_person_not_for_a_new_order()
     reply = stand.dialog.hear("перенесите доставку на 18:00")
     assert reply.text.startswith(
         "Заказ уже подтверждён, получение в нём подписано — доставка 06.12 до 09:00. Перенести время или "
-        "адрес может сотрудник магазина: напишите «позовите человека»."
+        "адрес может сотрудник магазина — напишите «позовите человека»."
     )
     assert "новым заказом" not in reply.text and stand.dialog.human_since is None
     called = stand.dialog.hear("позовите человека")
