@@ -695,6 +695,7 @@ class TelegramBot:
             clock=self.clock,
             caller=self.caller,
             ledger=self.ledger,
+            staffed=self.staff is not None,
         )
 
     def _next_order(self, chat: Chat) -> None:
@@ -742,7 +743,7 @@ class TelegramBot:
             else:
                 self._stop_standing(chat.id, dialog.buyer, text, by="buyer")
             return
-        paused = dialog.human_since is not None
+        paused, calls = dialog.human_since is not None, dialog.calls
         before = tuple(chat.recent)
         chat.recent.append(text)
         self._deliver(chat, dialog.hear(text))
@@ -751,6 +752,10 @@ class TelegramBot:
             self._to_staff(f"Чат {chat.id}, покупатель: {text}")
         elif dialog.human_since is not None:
             self._call_staff(chat, text, before)
+        elif dialog.calls > calls:  # чата сотрудников нет: о вызове знает только этот вывод
+            self._log(
+                f"чат {chat.id}: покупатель зовёт сотрудника, а чата сотрудников нет (разговор {dialog.ref})"
+            )
         self._track(chat)
 
     def _callback(self, query: Mapping[str, Any]) -> None:

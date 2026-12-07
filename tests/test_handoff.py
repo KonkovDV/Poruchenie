@@ -143,3 +143,15 @@ def test_resume_without_a_call_changes_nothing() -> None:
 
 def test_a_call_for_a_person_typed_with_a_latin_letter_is_still_a_call() -> None:
     assert handoff.detect("позовите чел\u006fвека") == "human"
+
+
+def test_without_a_staff_chat_the_bot_does_not_promise_a_person() -> None:
+    """Чата сотрудников нет: бот не обещает ответ человека, называет контакт магазина и не замолкает."""
+    stand = Stand(model=False)
+    stand.dialog.staffed = False
+    reply = stand.dialog.hear("позовите человека")
+    assert reply.by == "code" and "в этот чат не могу" in reply.text
+    assert SHOP.seller.contact in reply.text and stand.dialog.human_since is None
+    entry = [e.payload for e in stand.journal.entries() if e.kind == "handoff.requested"][-1]
+    assert entry["staffed"] is False
+    assert "уже видит" not in stand.dialog.hear("букет до 3000 к утру").text

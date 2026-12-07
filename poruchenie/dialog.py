@@ -453,8 +453,11 @@ class Dialog:
         key: SigningKey | None = None,
         caller: Caller | None = None,
         ledger: Ledger | None = None,
+        staffed: bool = True,
     ) -> None:
         self.shop, self.buyer, self.channel = shop, buyer, channel
+        self.staffed = staffed  # есть ли кому ответить на «позовите человека» (чат сотрудников)
+        self.calls = 0  # сколько раз покупатель звал человека: канал видит и вызов без чата сотрудников
         self.model, self.limit, self.journal, self.clock = model, limit, journal, clock
         self.key = key or SigningKey.generate()
         self.caller = caller
@@ -2056,12 +2059,21 @@ class Dialog:
         return Reply(revoke.REPLIES[refusal.scope], "revoke")
 
     def _call_human(self, text: str, now: datetime, *, refund: bool = False) -> Reply:
-        """Покупатель позвал человека или просит вернуть оплаченное: пауза агента и запись для владельца."""
-        self.human_since = now
+        """Покупатель позвал человека или просит вернуть оплаченное: пауза агента и запись для владельца.
+
+        Чата сотрудников нет — паузы нет: снять её было бы некому. Бот говорит, куда писать магазину.
+        """
+        self.calls += 1
         quote = self.conversation.vault.mask(text)
         evidence = handoff.evidence(quote, channel=self.channel, now=now)
         if refund:
             evidence["why"] = "refund"
+        if not self.staffed:
+            evidence["staffed"] = False
+            self._log("handoff.requested", evidence, now)
+            said = handoff.unstaffed(self.shop.name, self.shop.seller.contact, CONFIRM, refund=refund)
+            return Reply(said, "code")
+        self.human_since = now
         self._log("handoff.requested", evidence, now)
         said = handoff.refund(self.shop.name) if refund else handoff.called(self.shop.name, CONFIRM)
         return Reply(said, "code")
