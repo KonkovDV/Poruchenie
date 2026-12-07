@@ -477,6 +477,9 @@ class Dialog:
         self.declined: decline.Kind | None = None
         # «Каждую пятницу», «по субботам на месяц»: рамки повторов подписываются в карточке поручения.
         self.repeat: standing.Repeat | None = None
+        # Повтор, о котором покупатель написал, но на который ещё не согласился, и номер хода с вопросом.
+        self.repeat_offer: standing.Repeat | None = None
+        self._repeat_asked_at: int | None = None
         self._arguments: dict[str, JsonValue] | None = None  # аргументы create_payment, ушедшие через шлюз
         self._pending: Operation | None = None  # платёж с потерянным ответом: ищем, не повторяем
         self._kassa_read: OrderState | None = None  # последнее чтение кассы по вопросу покупателя
@@ -1134,20 +1137,42 @@ class Dialog:
         )
 
     def _hear_repeat(self, text: str) -> None:
-        """«Каждую пятницу» — рамки повторов для карточки; «только один раз» — без них. После оплаты — нет."""
+        """«Каждую пятницу» — вопрос о повторах; в карточку они попадают только после ответа «повторять».
+
+        Описание недели («она каждую пятницу ходит в театр») — ещё не согласие на автосписания: согласие
+        на дополнительные платные услуги не предполагается (ЗоЗПП, ст. 16, п. 3.1). «Только один раз» —
+        повтора нет. После подтверждения и оплаты повторы не меняются.
+        """
         if self.locked or self.paid:
             return
+        low = text.lower().strip()
+        if self.repeat_offer is not None and self._consents(low):
+            self.repeat, self.repeat_offer = self.repeat_offer, None
+            self.conversation.add_note(
+                f"Покупатель согласился повторять доставку: {self.repeat.count} раз, раз в неделю. "
+                "Даты, сумму каждой доставки и общий предел код покажет в карточке. "
+                "Сам о списаниях ничего не обещай."
+            )
+            return
         heard = standing.heard(text)
-        if heard is None and self.repeat is not None and standing.ONCE.search(text.lower()):
-            self.repeat = None
+        if heard is None:
+            if standing.ONCE.search(low):
+                self.repeat = self.repeat_offer = None
             return
-        if heard is None or heard == self.repeat:
+        if heard in (self.repeat, self.repeat_offer):
             return
-        self.repeat = heard
+        self.repeat_offer, self._repeat_asked_at = heard, None
         self.conversation.add_note(
-            f"Покупатель просит повторять доставку: {heard.count} раз, раз в неделю. Даты, сумму каждой "
-            "доставки и общий предел код покажет в карточке поручения. Сам о списаниях ничего не обещай."
+            "Покупатель упомянул повтор. Повторять ли доставку, код спросит его сам; ты о повторах, "
+            "подписке и списаниях ничего не обещай."
         )
+
+    def _consents(self, low: str) -> bool:
+        """«Повторять» — согласие в любой момент; голое «да» — только ответом на вопрос о повторах."""
+        if not any(ch.isalpha() for ch in low) or standing.CONSENT.match(low) is None:
+            return False
+        bare = low.strip(" .,!") in ("да", "да да", "ага")
+        return not bare or self._repeat_asked_at == len(self.turns) - 1
 
     def _standing(self) -> dict[str, JsonValue] | None:
         """Рамки повторов для поручения: даты по часам магазина, первая — день из разговора."""
@@ -2030,6 +2055,10 @@ class Dialog:
             self.journal.append(kind, self.ref, payload, now=now)
 
     def _finish(self, reply: Reply, now: datetime) -> Reply:
+        if self.repeat_offer is not None and self._repeat_asked_at is None and not self.locked:
+            # Покупатель написал про повтор: вопрос — один раз, отдельной строкой, ответ — его словами.
+            reply = replace(reply, text=f"{reply.text}\n\n{standing.offer_text(self.repeat_offer)}")
+            self._repeat_asked_at = len(self.turns)
         pending = self.mandate is not None and self.mandate.status == "issued"
         if pending and reply.by in ("model", "rules") and CONFIRM not in reply.buttons:
             if self._asked_other() and self.cart is not None:

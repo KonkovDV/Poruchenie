@@ -13,7 +13,7 @@ import pytest
 
 from poruchenie import standing
 from poruchenie.standing import Plan, Repeat, Standing, Terms, heard, plan, plan_days
-from tests.test_telegram import DELIVERY, STAFF, Stand
+from tests.test_telegram import BUYER, DELIVERY, STAFF, Stand
 
 WEEKLY = "букет до 3000 к утру, жена любит пионы, и потом каждую пятницу на месяц"
 
@@ -92,8 +92,11 @@ def test_terms_round_trip_and_the_card_names_the_limit() -> None:
 def _subscribed(stand: Stand) -> str:
     """Заказ «каждую пятницу», подтверждение, оплата первой доставки и чек — поручение действует."""
     stand.write("/start")
-    stand.write(WEEKLY)
-    card = stand.write(DELIVERY)[-1]
+    [asked] = stand.write(WEEKLY)
+    assert "Повторять эту доставку каждую пятницу, 4 доставки" in asked["text"]
+    single = stand.write(DELIVERY)[-1]
+    assert "Постоянное поручение" not in single["text"]  # описание недели — ещё не согласие на списания
+    card = stand.write("повторять")[-1]
     assert "Постоянное поручение: 4 доставки" in card["text"]
     assert "всего не больше 13\xa0360\xa0₽" in card["text"]
     [link] = stand.click(card)
@@ -185,7 +188,7 @@ def test_stop_ends_the_standing_mandate_and_nothing_is_charged_later() -> None:
     _at(stand, due + timedelta(minutes=1))
     assert len(stand.simulator.truth_payments()) == 1
     stopped = [e.payload for e in stand.journal.entries() if e.kind == "standing.stopped"]
-    assert stopped == [{"mandate": mandate, "reason": "revoked"}]
+    assert stopped == [{"mandate": mandate, "reason": "revoked", "by": "buyer", "quote": "стоп"}]
 
 
 def test_after_a_restart_the_book_comes_from_the_journal_and_the_contact_from_its_file(
@@ -236,6 +239,7 @@ def test_a_card_that_was_not_saved_means_no_autopay_and_the_owner_hears_of_it() 
     stand.write("/start")
     stand.write(WEEKLY)
     stand.write(DELIVERY)
+    stand.write("повторять")
     dialog = stand.dialog()
     assert dialog.mandate is not None
     unsaved = {"status": "succeeded", "payment_method": {"id": "pm-1", "saved": False}}
@@ -249,6 +253,69 @@ def test_only_once_removes_the_repeat_from_the_card() -> None:
     stand = Stand()
     stand.write("/start")
     stand.write(WEEKLY)
-    assert "Постоянное поручение" in stand.write(DELIVERY)[-1]["text"]
+    stand.write(DELIVERY)
+    assert "Постоянное поручение" in stand.write("повторять")[-1]["text"]
     card = stand.write("нет, только один раз")[-1]
     assert "Постоянное поручение" not in card["text"] and card["text"].startswith("Поручение M-")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "букет из 7 розовых пионов к утру, она каждую пятницу ходит в театр",
+        "букет из 7 розовых пионов к утру, по пятницам у нас корпоратив",
+    ],
+)
+def test_a_week_described_in_passing_adds_no_repeats_until_the_buyer_says_so(text: str) -> None:
+    stand = Stand()
+    stand.write("/start")
+    stand.write(text)
+    stand.write(DELIVERY)
+    card = stand.write("да")[-1]  # «да» не на вопрос о повторах — это не согласие
+    assert "Постоянное поручение" not in card["text"]
+    dialog = stand.dialog()
+    assert dialog.repeat is None and dialog.mandate is not None
+    assert "standing" not in dialog.mandate.doc
+
+
+@pytest.mark.parametrize(
+    "words",
+    ["отмените постоянное поручение", "прекратите доставку", "стоп пожалуйста", "больше не привозите"],
+)
+def test_refusal_in_the_buyers_own_words_stops_charges_and_staff_hear_of_it(words: str) -> None:
+    stand = Stand()
+    mandate = _subscribed(stand)
+    replies = [m["text"] for m in stand.write(words)]
+    assert replies[0] == f"Постоянное поручение {mandate} остановлено: списаний по нему больше не будет."
+    assert any(f"остановил постоянное поручение {mandate}: «{words}»" in t for t in stand.texts(STAFF))
+    _at(stand, _due(stand) - timedelta(hours=23))  # время напоминания
+    _at(stand, _due(stand) + timedelta(minutes=1))  # и время списания
+    assert len(stand.simulator.truth_payments()) == 1  # ни напоминания, ни списания следующей доставки
+    assert not any(t.startswith("Напоминание") for t in stand.texts())
+    stopped = [e for e in stand.journal.entries() if e.kind == "standing.stopped"]
+    assert stopped[-1].payload["quote"] == words  # слова отказа — в журнале, довод в споре
+
+
+def test_question_how_to_stop_is_answered_and_stops_nothing() -> None:
+    stand = Stand()
+    _subscribed(stand)
+    [answer] = stand.write("как отменить постоянное поручение?")
+    assert answer["text"].startswith("Остановить постоянное поручение просто: напишите «стоп»")
+    assert [s.state for s in stand.bot.book.items.values()] == ["active"]
+
+
+def test_stop_after_a_charge_names_the_paid_delivery_and_staff_can_stop_by_command() -> None:
+    stand = Stand()
+    mandate = _subscribed(stand)
+    _at(stand, _due(stand) - timedelta(hours=23))
+    _at(stand, _due(stand) + timedelta(minutes=1))  # доставка 2 списана, до неё ещё сутки
+    replies = [m["text"] for m in stand.write("стоп")]
+    assert replies[1].startswith(f"Доставка 2 из 4 (18.12) по поручению {mandate} уже оплачена")
+    assert any("Уже оплачено: доставка 2 из 4 (18.12)" in t for t in stand.texts(STAFF))
+    other = Stand()
+    second = _subscribed(other)
+    other.staff_says(f"/stop {BUYER}")  # покупатель отказался по телефону
+    assert (
+        other.texts()[-1] == f"Постоянное поручение {second} остановлено: списаний по нему больше не будет."
+    )
+    assert [s.state for s in other.bot.book.items.values()] == ["stopped"]

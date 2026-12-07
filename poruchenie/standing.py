@@ -77,6 +77,15 @@ _DAY = "(" + "|".join(_STEMS) + r")\w*"
 _EVERY_DAY = re.compile(rf"\bкажд\w*\s+{_DAY}")  # «каждую пятницу», «каждый понедельник»
 _ON_DAYS = re.compile(r"\bпо\s+(" + "|".join(_STEMS) + r")\w*ам\b")  # «по пятницам», не «по пятницу»
 _WEEKLY = re.compile(r"\b(кажд\w*\s+недел\w*|раз\s+в\s+недел\w*|еженедельн\w*)")
+_EVERY = (
+    "каждый понедельник",
+    "каждый вторник",
+    "каждую среду",
+    "каждый четверг",
+    "каждую пятницу",
+    "каждую субботу",
+    "каждое воскресенье",
+)
 _WORDS = {"один": 1, "одну": 1, "два": 2, "две": 2, "три": 3, "четыре": 4, "пять": 5, "шесть": 6}
 _NUMBER = r"(\d{1,2}|" + "|".join(_WORDS) + ")"
 _COUNTS: tuple[tuple[re.Pattern[str], int], ...] = (
@@ -91,6 +100,41 @@ ONCE = re.compile(r"\b(только\s+(один\s+раз|сейчас|в\s+эт�
 RESUME = re.compile(
     r"^\s*(продолж\w*|возобнов\w*)(\s+(подписк\w*|поручени\w*|доставк\w*))?\s*[.!]*\s*$", re.I
 )
+# Согласие на повторы — отдельными словами покупателя после вопроса: «повторять», «да, повторять», «да».
+# Описание вроде «она каждую пятницу ходит в театр» повторов не включает (ЗоЗПП, ст. 16, п. 3.1).
+CONSENT = re.compile(r"^\W*(да\W*)?(повторя\w*|повтор\w*\s+нужн\w*|подписыва\w*)?\W*$", re.I)
+# Отказ от действующего поручения словами покупателя. Только пока оно действует: в обычном заказе
+# «отмените доставку» — это «заберу сам», а не отказ от списаний.
+_STOP = r"(отмен|останов|приостанов|прекрат|отключ|выключ|заверш|законч)"
+_WHAT = r"(поручени|доставк|подписк|повтор|заказ|списани|автосписани)"
+_NOT_BEFORE = r"(?<!\bне\s)(?<!\bне\sнадо\s)(?<!\bне\sнужно\s)(?<!\bне\sхочу\s)"
+REFUSED = re.compile(
+    rf"{_NOT_BEFORE}\b{_STOP}\w*\s+(?:\w+\s+){{0,2}}{_WHAT}"  # «отмените постоянное поручение»
+    rf"|\b{_WHAT}\w*\s+(?:(?!не\b)\w+\s+){{0,2}}{_STOP}"  # «доставки прекратите»; «… не отменяйте» — нет
+    rf"|\bотка[зж]\w*\s+от\s+(?:\w+\s+)?{_WHAT}"  # «отказываюсь от доставок»
+    r"|\bбольше\s+не\s+(?:\w+\s+)?(привоз|присыл|достав|вез|спис|сним|над|нуж)"  # «больше не привозите»
+    r"|\bне\s+(?:надо|нужно)\s+больше\b"  # «не надо больше»
+    r"|^\W*(стоп|stop|хватит|отмена|отмените|прекратите|остановите)\b"  # «стоп, пожалуйста», «хватит уже»
+)
+ASKS = re.compile(r"^\s*(как|где|можно\s+ли|могу\s+ли|а\s+как|что\s+будет)\b.*\?\s*$")
+
+
+def refused(text: str) -> Literal["stop", "ask"] | None:
+    """Отказ от действующего поручения («stop»), вопрос, как остановить («ask»), или ни то ни другое."""
+    normalized = " ".join(text.lower().replace("ё", "е").split())
+    if REFUSED.search(normalized) is None:
+        return None
+    return "ask" if ASKS.match(normalized) else "stop"
+
+
+def offer_text(repeat: Repeat) -> str:
+    """Вопрос о повторах: включаются они только ответом покупателя, а не описанием его недели."""
+    every = "каждую неделю" if repeat.weekday is None else _EVERY[repeat.weekday]
+    return (
+        f"Вы написали про повтор. Повторять эту доставку {every}, {_deliveries(repeat.count)}, "
+        "с автосписанием с сохранённой карты накануне каждой? Если да — напишите «повторять», и я соберу "
+        "поручение с повторами. Иначе заказ разовый."
+    )
 
 
 @dataclass(frozen=True)
@@ -447,16 +491,42 @@ class Book:
     def of_buyer(self, buyer: str) -> list[Standing]:
         return [standing for standing in self.items.values() if standing.buyer == buyer]
 
-    def revoked(self, buyer_print: str, now: datetime) -> list[str]:
-        """Покупатель отказался от списаний: все его поручения остановлены. Номера остановленных."""
-        return self._stop_buyer(buyer_print, record=True, now=now)
+    def revoked(self, buyer_print: str, now: datetime, *, quote: str = "", by: str = "buyer") -> list[str]:
+        """Покупатель отказался от списаний: все его поручения остановлены. Номера остановленных.
 
-    def _stop_buyer(self, buyer_print: str, *, record: bool, now: datetime) -> list[str]:
+        `quote` — слова отказа (покупателя или сотрудника, `by="staff"`): в журнале они — довод в споре.
+        """
+        evidence: dict[str, JsonValue] = {
+            "reason": "revoked",
+            "by": by,
+            **({"quote": quote} if quote else {}),
+        }
+        return self._stop_buyer(buyer_print, record=True, now=now, evidence=evidence)
+
+    def paid_ahead(self, buyer: str, now: datetime) -> list[str]:
+        """Доставки, уже оплаченные автосписанием, но ещё не наступившие: «доставка 2 из 4 (18.12) по M-…»."""
+        found = []
+        for standing in self.of_buyer(buyer):
+            zone = timezone(timedelta(hours=standing.terms.utc_offset_hours))
+            today = now.astimezone(zone).date()
+            for delivery, how in sorted(standing.handled.items()):
+                if how == "charged" and standing.terms.days[delivery] >= today:
+                    found.append(f"{self._label(standing, delivery)} по поручению {standing.id}")
+        return found
+
+    def _stop_buyer(
+        self,
+        buyer_print: str,
+        *,
+        record: bool,
+        now: datetime,
+        evidence: dict[str, JsonValue] | None = None,
+    ) -> list[str]:
         stopped = []
         for standing in self.items.values():
             if standing.buyer_print == buyer_print and standing.state in ("active", "paused"):
                 if record:
-                    self._log(standing, "standing.stopped", {"reason": "revoked"}, now)
+                    self._log(standing, "standing.stopped", evidence or {"reason": "revoked"}, now)
                 else:
                     standing.state = "stopped"
                     self.contacts.forget(standing.id)

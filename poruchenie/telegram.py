@@ -139,8 +139,13 @@ STAFF_HELP = (
     "/reply <номер чата> <текст> — ответить покупателю от имени магазина;\n"
     "/resume <номер чата> — вернуть разговор помощнику;\n"
     "/stock — сколько чего бот может продать сейчас: остаток каталога минус продажи и резервы;\n"
-    "/restock — числа каталога снова верны: завезли столько же, сколько записано.\n"
-    "Номер чата — в уведомлении «Покупатель зовёт сотрудника»."
+    "/restock — числа каталога снова верны: завезли столько же, сколько записано;\n"
+    "/stop <номер чата> — остановить постоянные поручения покупателя, если он отказался по телефону.\n"
+    "Номер чата — в уведомлении «Покупатель зовёт сотрудника» и в листе заказа."
+)
+STOP_HOW = (
+    "Остановить постоянное поручение просто: напишите «стоп» — новых списаний не будет. Уже оплаченную "
+    "доставку привезём в срок или вернём за неё деньги — как скажете."
 )
 NO_STAFF = (
     "ВНИМАНИЕ: чат сотрудников не задан (telegram.staff_chat_id). О «позовите человека» и тревогах "
@@ -727,6 +732,16 @@ class TelegramBot:
             chat.recent.append(text)
             self._send(chat.id, resumed)  # «продолжить» после паузы — постоянному поручению, не разговору
             return
+        said = standing.refused(text)
+        if said is not None and self._has_standing(dialog.buyer):
+            # «Отмените поручение», «больше не привозите», «стоп, пожалуйста» — отказ, пока поручение
+            # действует; вопрос «как отменить?» — ответ, а не остановка.
+            chat.recent.append(text)
+            if said == "ask":
+                self._send(chat.id, STOP_HOW)
+            else:
+                self._stop_standing(chat.id, dialog.buyer, text, by="buyer")
+            return
         paused = dialog.human_since is not None
         before = tuple(chat.recent)
         chat.recent.append(text)
@@ -1142,11 +1157,52 @@ class TelegramBot:
         """«Стоп», «отвяжите карту»: разговор записал отказ — постоянные поручения покупателя остановлены."""
         if chat.dialog.autopay.charge_allowed:
             return
-        buyer = self.journal.fingerprint("buyer", chat.dialog.buyer)
-        for mandate in self.book.revoked(buyer, self.clock()):
+        self._stop_standing(chat.id, chat.dialog.buyer, chat.recent[-1] if chat.recent else "", by="buyer")
+
+    def _has_standing(self, buyer: str) -> bool:
+        return any(item.state in ("active", "paused") for item in self.book.of_buyer(buyer))
+
+    def _stop_standing(self, chat_id: int, buyer: str, quote: str, *, by: str) -> list[str]:
+        """Отказ от постоянных поручений: списаний нет, об оплаченной доставке — покупателю и сотрудникам.
+
+        Отказаться можно в любой момент до получения (ЗоЗПП, ст. 26.1, п. 4): уже оплаченную доставку
+        бот не отменяет и денег сам не возвращает — что с ней, решает покупатель, а оформляет человек.
+        """
+        now = self.clock()
+        ahead = self.book.paid_ahead(buyer, now)
+        stopped = self.book.revoked(self.journal.fingerprint("buyer", buyer), now, quote=quote, by=by)
+        if not stopped:
+            return stopped
+        for mandate in stopped:
             self._send(
-                chat.id, f"Постоянное поручение {mandate} остановлено: списаний по нему больше не будет."
+                chat_id, f"Постоянное поручение {mandate} остановлено: списаний по нему больше не будет."
             )
+        for paid in ahead:
+            self._send(
+                chat_id,
+                f"{paid[:1].upper()}{paid[1:]} уже оплачена. Привезём её в срок, если не скажете иначе; "
+                "если она не нужна — напишите «верните деньги», сотрудник оформит возврат.",
+            )
+        who = "Сотрудник по просьбе покупателя" if by == "staff" else "Покупатель"
+        tail = (
+            f" Уже оплачено: {'; '.join(ahead)} — уточните, привезти или вернуть деньги "
+            "(вернуть — не позднее 10 дней с требования)."
+            if ahead
+            else ""
+        )
+        self._alarm(chat_id, f"{who} остановил постоянное поручение {', '.join(stopped)}: «{quote}».{tail}")
+        return stopped
+
+    def _stop(self, rest: str, user: int) -> None:
+        """«/stop 123» — покупатель отказался по телефону: списания останавливает сотрудник."""
+        match = TARGET_RE.fullmatch(rest)
+        if match is None:
+            self._to_staff("Напишите так: /stop <номер чата>. Номер чата — в листе заказа.")
+            return
+        chat_id = int(match.group(1))
+        stopped = self._stop_standing(chat_id, f"tg:{chat_id}", f"/stop сотрудника tg:{user}", by="staff")
+        if not stopped:
+            self._to_staff(f"У чата {chat_id} нет действующих постоянных поручений: списывать нечего.")
 
     # --- сотрудники -----------------------------------------------------------------------
 
@@ -1188,6 +1244,8 @@ class TelegramBot:
             self._relay(rest)
         elif name in ("stock", "restock"):
             self._stock(user, again=name == "restock")
+        elif name == "stop":
+            self._stop(rest, user)
         elif name in GREET_COMMANDS:
             self._to_staff(STAFF_HELP)
 
